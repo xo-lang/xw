@@ -12,6 +12,6 @@ $ xw --as ann msg inbox
 ```
 
 Status: early. Tasks and messages work from the command line, on one
-machine. There is no login yet, and it needs an Ambient version that is not
+machine or through a server (`xw serve`). It needs an Ambient version that is not
 released ([building](knowledgebase/infrastructure/building-and-testing.md)).
 The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).

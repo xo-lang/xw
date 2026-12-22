@@ -3,39 +3,55 @@
 use github.com/xo-lang/ambient
 use github.com/xo-lang/ambient/events
 use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/auth
 use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/messages
+use github.com/xo-lang/xw/server
 use github.com/xo-lang/xw/tasks
 
 /// `~/.config/xw/config.json`.
 pub struct Config {
   /// The database file ("": `~/.local/share/xw/xw.db`).
   pub db: Str = ""
-  /// Agents that may act on everyone's work.
+  /// On this machine's own database, the names that are leads or owners. On a
+  /// server, tokens say so instead.
   pub leads: List[Str] = []
+  pub owners: List[Str] = []
+  /// Send commands to this server instead of using a database here.
+  pub server: Str = ""
+  /// The file that holds the server token ("": `~/.config/xw/token`).
+  pub token_file: Str = ""
+  /// Allow a server address without https beyond this machine.
+  pub allow_http: Bool = false
   /// Plugins that are not mounted.
   pub disabled: List[Str] = []
 } derive Json
 
 /// Every plugin that is compiled in.
-pub const PLUGINS = ["messages", "tasks"]
+pub const PLUGINS = ["auth", "http", "messages", "tasks"]
 
 pub struct Kernel {
-  pub rt: ambient.Ambient[(net.dial, fs, clock, log)]
+  pub rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)]
   pub store: store.Store
-  pub bus: events.Bus[(net.dial, fs, clock, log)]
-  pub commands: commands.Commands[(net.dial, fs, clock, log)]
+  pub bus: events.Bus[(net.dial, net.listen, fs, clock, log, rand, env)]
+  pub commands: commands.Commands[(net.dial, net.listen, fs, clock, log, rand, env)]
 }
 
-pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], db: Str, disabled: List[Str] = []) -> Kernel ! Str uses (net.dial, fs, clock, log, sync) {
+/// The role of `who` on this machine's own database.
+pub fn (c: Config) role(who: Str) -> commands.Role {
+  if c.owners.contains(who) { return commands.Role.Owner }
+  if c.leads.contains(who) { commands.Role.Lead } else { commands.Role.Agent }
+}
+
+pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand], db: Str, disabled: List[Str] = []) -> Kernel ! Str uses (net.dial, net.listen, fs, clock, log, rand, env, sync) {
   for d in disabled {
     if !PLUGINS.contains(d) { return Err("config: no plugin '${d}' to disable (there are: ${PLUGINS.join(", ")})") }
   }
   let st = store.open(net, fs_, clock_, db)?
-  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)] = ambient.new_ambient_with()
   let bus = events.new_bus(rt, st)?
   let cmds = commands.new_commands(rt)
-  for spec in [messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds)] {
+  for spec in [auth.plugin(st, rnd, cmds), server.plugin(net, env_, bus, cmds), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds)] {
     if disabled.contains(spec.name) { continue }
     let _ = rt.mount(spec)?
   }
@@ -44,7 +60,7 @@ pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], db: Str, disabled: List[St
 
 /// Delivers every event that is due. One process does this after its command;
 /// what fails stays in the database for the next.
-pub fn (k: Kernel) deliver() -> () ! Str uses (net.dial, fs, clock, log, sync) {
+pub fn (k: Kernel) deliver() -> () ! Str uses (net.dial, net.listen, fs, clock, log, rand, env, sync) {
   while k.bus.deliver_due()? > 0 {}
   Ok(())
 }

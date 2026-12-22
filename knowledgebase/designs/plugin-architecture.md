@@ -1,7 +1,8 @@
 # Plugin architecture
 
 Status: Accepted 2026-12-22 (built on Ambient, everything is a plugin); the
-plugin list is a draft. Built so far: `tasks` and `messages`.
+plugin list is a draft. Built so far: `tasks`, `messages`,
+`auth` and `http`.
 
 | Layer | Plugins |
 | --- | --- |
@@ -28,12 +29,9 @@ with it, and its contract covers them (`cmd:NAME` for commands).
 
 ## Rules the first slice settled
 
-- **One process per command** for now: it opens the database, runs the
-  command, delivers the events that are due, and ends. A delivery that fails
-  waits for the next command. A server comes with `http`.
-- **Identity is claimed, not proven:** `--as NAME`, with leads listed in the
-  configuration. Anyone who can write the database file can be anyone. `auth`
-  must come before a server listens.
+- **With or without a server.** A command opens the database itself, delivers
+  the events that are due, and ends; or it is sent to a server, which delivers
+  events as they come. See [auth-and-server.md](auth-and-server.md).
 - **`tasks` does not know `messages`.** It publishes `tasks.assigned`;
   `messages` turns that into a message.
 - A service trusts the `by` it is given, so only plugins with a grant to

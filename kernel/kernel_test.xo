@@ -8,18 +8,18 @@ fn temp(files: Fs, clock_: Clock[clock], name: Str) -> Str ! uses (clock, fs) {
 }
 
 /// Runs a command line as `who` ("lead" is a lead), then delivers events.
-fn xw(k: Kernel, env: Env, who: Str, line: List[Str]) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) {
+fn xw(k: Kernel, env: Env, who: Str, line: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
   let args = cli.parse(cli.command("xw", "", commands: k.commands.list()), line, env) ?? e => return Err("usage: ${e.display()}")
-  let out = k.commands.run(who, who == "lead", args)
+  let out = k.commands.run(who, Config{leads: ["lead"], owners: ["own"]}.role(who), args)
   k.deliver()?
   out
 }
 
-test "a queue keeps its order through adds, moves, closes and reopening" uses (clock, fs, net.dial, log, env) {
+test "a queue keeps its order through adds, moves, closes and reopening" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "queue")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
-  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
-  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) { xw(k, os.env, who, line.fields()) }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
   expect(go("ann", "queue")) == Ok("no tasks\n")
   expect(go("ann", "task add ann write the parser")) == Ok("#1 queued at 1 for ann\n")
   expect(go("lead", "task add ann --bug fix login")) == Ok("#2 assigned at 2 for ann\n")
@@ -40,10 +40,10 @@ test "a queue keeps its order through adds, moves, closes and reopening" uses (c
   k.stop()?
 }
 
-test "agents change only their own work, and mistakes change nothing" uses (clock, fs, net.dial, log, env) {
+test "agents change only their own work, and mistakes change nothing" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "perm")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
-  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
   let _ = xw(k, os.env, "lead", ["task", "add", "ann", "one"])?
   let before = xw(k, os.env, "lead", ["task", "show", "1"])?
   for (who, line, why) in [
@@ -64,11 +64,11 @@ test "agents change only their own work, and mistakes change nothing" uses (cloc
   k.stop()?
 }
 
-test "messages thread, are read once, and stay between their agents" uses (clock, fs, net.dial, log, env) {
+test "messages thread, are read once, and stay between their agents" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "msg")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
-  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
-  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) { xw(k, os.env, who, line.fields()) }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
   expect(go("ann", "msg send bob are you free")) == Ok("message #1 sent to bob\n")
   expect(go("bob", "msg inbox --mark")) == Ok("#1 ann -> bob, 0s ago, new: are you free\n")
   expect(go("bob", "msg inbox")) == Ok("#1 ann -> bob, 0s ago, delivered: are you free\n")
@@ -83,34 +83,34 @@ test "messages thread, are read once, and stay between their agents" uses (clock
   k.stop()?
 }
 
-test "tasks work without messages, whose event arrives once it is back" uses (clock, fs, net.dial, log, env) {
+test "tasks work without messages, whose event arrives once it is back" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "off")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
   let db = "${dir}/xw.db"
-  let k = start(os.net, os.fs, os.clock, db)?
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, db)?
   let _ = xw(k, os.env, "lead", ["task", "add", "ann", "one"])?
   k.stop()?
-  let off = start(os.net, os.fs, os.clock, db, disabled: ["messages"])?
+  let off = start(os.net, os.fs, os.clock, os.env, os.rand, db, disabled: ["messages"])?
   expect(xw(off, os.env, "lead", ["task", "add", "ann", "two"])) == Ok("#2 assigned at 2 for ann\n")
   expect(xw(off, os.env, "ann", ["msg", "inbox"]).is_err()) == true
   off.stop()?
   for _ in 0..2 {
-    let on = start(os.net, os.fs, os.clock, db)?
+    let on = start(os.net, os.fs, os.clock, os.env, os.rand, db)?
     on.deliver()?
     expect(xw(on, os.env, "ann", ["msg", "inbox"])?.replace("0s ago", "now")) == "#1 lead -> ann, now, new: task #1 is yours: one\n#2 lead -> ann, now, new: task #2 is yours: two\n"
     on.stop()?
   }
   // And messages without tasks.
-  let alone = start(os.net, os.fs, os.clock, db, disabled: ["tasks"])?
+  let alone = start(os.net, os.fs, os.clock, os.env, os.rand, db, disabled: ["tasks"])?
   expect(xw(alone, os.env, "ann", ["msg", "send", "bob", "hi"])) == Ok("message #3 sent to bob\n")
   alone.stop()?
-  expect(start(os.net, os.fs, os.clock, db, disabled: ["task"]).is_err()) == true
+  expect(start(os.net, os.fs, os.clock, os.env, os.rand, db, disabled: ["task"]).is_err()) == true
 }
 
-test "other plugins use the same things as services" uses (clock, fs, net.dial, log) {
+test "other plugins use the same things as services" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "svc")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
-  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
   let add = ambient.jobj([("agent", ambient.jstr("ann")), ("title", ambient.jstr("one")), ("by", ambient.jstr("cron"))])
   expect(ambient.get_int(k.rt.call_service("tasks:add", add)?, "id", 0)) == 1
   expect(k.rt.call_service("tasks:add", ambient.jobj([("agent", ambient.jstr("ann"))])).is_err()) == true

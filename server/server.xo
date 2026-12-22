@@ -1,0 +1,103 @@
+// The server: runs command lines that agents on other machines send, as the
+// agent their token names.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/http
+use std/json
+use std/log
+
+/// What a client sends to `POST /v1/run`: the words after `xw`.
+pub struct RunRequest {
+  pub args: List[Str]
+} derive Json
+
+/// `code` is the exit code; `text` goes to stdout when it is 0, else to stderr.
+pub struct RunReply {
+  pub code: Int
+  pub text: Str
+} derive Json
+
+pub const DEFAULT_ADDR = "127.0.0.1:8470"
+const MAX_BODY = 262_144
+
+/// The `http` plugin: `xw serve`. It needs the `auth` plugin.
+pub fn plugin[fx: Effects](net: Net, env: Env, bus: events.Bus[(net.dial, net.listen, fs, clock, log, env, fx)], cmds: commands.Commands[(net.dial, net.listen, fs, clock, log, env, fx)]) -> ambient.PluginSpec[(net.dial, net.listen, fs, clock, log, env, fx)] {
+  ambient.PluginSpec{
+    name: "http",
+    contract: Some(ambient.PluginContract{
+      provides: [ambient.ServiceContract{name: "cmd:serve"}],
+      calls: [ambient.ServiceContract{name: "auth:check", input: ambient.Shape.Fields(fields: [("token", "str")]), output: ambient.Shape.Fields(fields: [("name", "str"), ("role", "str")])}],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, net.listen, fs, clock, log, env, fx)]) -> () ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) {
+      cmds.add(ctx, "serve", serve_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) {
+        if !c.local { return Err("a server is started on its own machine") }
+        if !ctx.has_service("auth:check") { return Err("the server needs the auth plugin") }
+        let addr = c.args.str("addr")
+        if !is_loopback(addr) && !c.args.bool("wide") {
+          return Err("'${addr}' can be reached from other machines, and this server speaks plain HTTP: put a TLS proxy in front of ${DEFAULT_ADDR}, or pass --wide on a network you trust")
+        }
+        let check = fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) { ctx.call_service("auth:check", v) }
+        serve(net, addr, routes(cmds, env, check), bus)?
+        Ok("")
+      })
+    },
+  }
+}
+
+fn serve_command() -> cli.Command {
+  cli.command("serve", "answer agents on other machines until stopped", flags: [
+    cli.str_flag("addr", "where to listen", default: DEFAULT_ADDR, value: "host:port"),
+    cli.bool_flag("wide", "allow an address other machines can reach"),
+  ])
+}
+
+/// Whether `host:port` names this machine only.
+pub fn is_loopback(addr: Str) -> Bool {
+  let i = addr.rfind(":") ?? return false
+  ["127.0.0.1", "[::1]", "localhost"].contains(addr[..i])
+}
+
+/// The server's pages: `GET /healthz` and `POST /v1/run`. `check` is the
+/// service `auth:check`.
+pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], env: Env, check: fn(json.Value) -> json.Value ! Str uses (sync, clock, env, fx)) -> http.Router uses (sync, clock, env, fx) {
+  // A flag's environment variable is the client's to read, not the server's.
+  let no_env = env.only([])
+  var r = http.router()
+  r.handle("GET /healthz", fn(_req) { http.text(200, "ok\n") })
+  r.handle("POST /v1/run", fn(req) {
+    // One answer for a missing, unknown and revoked token.
+    let token = req.header("Authorization").and_then(fn(h) { h.cut_prefix("Bearer ") }) ?? ""
+    let who = check(ambient.jobj([("token", ambient.jstr(token))])) ?? _ => {
+      return http.json(401, RunReply{code: 1, text: "xw: not signed in: the server does not know this token\n"})
+    }
+    let role = commands.parse_role(ambient.get_str(who, "role")) ?? return http.json(401, RunReply{code: 1, text: "xw: not signed in\n"})
+    let body = req.json[RunRequest]() ?? e => return http.json(400, RunReply{code: 2, text: "xw: bad request: ${e}\n"})
+    let root = cli.command("xw", "a work system for AI agents", commands: cmds.list())
+    let args = match cli.parse(root, body.args, no_env) {
+      Ok(a) => a
+      // --help is an "error" with exit code 0.
+      Err(e) => return http.json(200, RunReply{code: e.exit_code(), text: e.display().trim_end() + "\n"})
+    }
+    http.json(200, match cmds.run(ambient.get_str(who, "name"), role, args, local: false) {
+      Ok(text) => RunReply{code: 0, text: text}
+      Err(e) => RunReply{code: 1, text: "xw: ${e}\n"}
+    })
+  })
+  r
+}
+
+/// Serves `r` and delivers events until the process is asked to stop, then lets
+/// running requests finish.
+fn serve[fx: Effects](net: Net, addr: Str, r: http.Router, bus: events.Bus[(net.dial, net.listen, fs, clock, log, fx)]) -> () ! Str uses (net.dial, net.listen, fs, clock, log, sync, fx) {
+  let l = net.listen(addr) ?? e => return Err("${addr}: ${e}")
+  log.info("xw is listening", {"addr": l.addr()})
+  let stop = Atomic.new(false)
+  scope s {
+    s.spawn_background(fn() { bus.run(stop, fn(e: Str) { log.error("events", {"error": e}) }) })
+    let done = http.server(l, r).with_read_timeout(30s).with_idle_timeout(2m).with_max_body(MAX_BODY).serve()
+    stop.set(true)
+    done.map_err(fn(e) { "${addr}: ${e}" })
+  }
+}

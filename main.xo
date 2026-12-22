@@ -1,5 +1,6 @@
 // xw: a work system for AI agents. See knowledgebase/designs.
 use github.com/xo-lang/xw/kernel
+use github.com/xo-lang/xw/server
 use std/cli
 use std/json
 use std/path
@@ -15,32 +16,50 @@ fn read_config(files: Fs, file: Str) -> kernel.Config ! Str uses fs {
   json.decode[kernel.Config](text).map_err(fn(e) { "${file}: ${e}" })
 }
 
-fn run(os: Os) -> () ! Str {
-  let home = os.env.home() ?? e => return Err("${e}")
-  let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
+/// Runs the command line on the configured server.
+fn run_remote(os: Os, cfg: kernel.Config, address: Str, home: Str) -> server.RunReply ! Str {
+  server.check_url(address, cfg.allow_http)?
+  let token = match os.env.get("XW_TOKEN") {
+    Some(t) => t
+    None => {
+      let file = if cfg.token_file != "" { cfg.token_file } else { "${home}/.config/xw/token" }
+      os.fs.read_text(file) ?? e => return Err("no XW_TOKEN, and no token file: ${e}")
+    }
+  }
+  server.run(os.net, address, token.trim(), os.env.args())
+}
+
+/// Runs the command line on this machine's own database.
+fn run_here(os: Os, cfg: kernel.Config, home: Str) -> server.RunReply ! Str {
   let db = os.env.get("XW_DB") ?? (if cfg.db != "" { cfg.db } else { "${home}/.local/share/xw/xw.db" })
   os.fs.create_dir_all(path.dir(db)) ?? e => return Err("${db}: ${e}")
-  let k = kernel.start(os.net, os.fs, os.clock, db, disabled: cfg.disabled)?
+  let k = kernel.start(os.net, os.fs, os.clock, os.env, os.rand, db, disabled: cfg.disabled)?
   let root = cli.command("xw", "a work system for AI agents", version: VERSION, commands: k.commands.list(), flags: [
     cli.str_flag("as", "who you are", env: "XW_AS", value: "agent"),
   ])
   let args = cli.parse_or_exit(root, os.env, os.stdio, os.proc)
   let who = args.str("as")
   if who == "" { return Err("say who you are: --as NAME, or XW_AS") }
-  let out = k.commands.run(who, cfg.leads.contains(who), args)
+  let out = k.commands.run(who, cfg.role(who), args)
   // The command is saved whatever happens to the deliveries.
   k.deliver() ?? e => os.stdio.eprintln("xw: events wait for the next command: ${e}")
   k.stop()?
-  os.stdio.print(out?)
-  Ok(())
+  Ok(server.RunReply{code: 0, text: out?})
+}
+
+fn run(os: Os) -> server.RunReply ! Str {
+  let home = os.env.home() ?? e => return Err("${e}")
+  let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
+  let address = os.env.get("XW_SERVER") ?? cfg.server
+  if address != "" && os.env.args().first() != Some("serve") { run_remote(os, cfg, address, home) } else { run_here(os, cfg, home) }
 }
 
 fn main(os: Os) {
-  match run(os) {
-    Ok(_) => {}
-    Err(e) => {
-      os.stdio.eprintln("xw: ${e}")
-      os.proc.exit(1)
-    }
+  let r = run(os) ?? e => server.RunReply{code: 1, text: "xw: ${e}\n"}
+  if r.code == 0 {
+    os.stdio.print(r.text)
+  } else {
+    os.stdio.eprint(r.text)
+    os.proc.exit(r.code)
   }
 }

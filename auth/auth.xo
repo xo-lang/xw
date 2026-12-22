@@ -1,0 +1,103 @@
+// Who is calling: every agent has a token, and the database keeps only its
+// hash.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/crypto
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE auth_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('agent', 'lead', 'owner')),
+  note TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  revoked_ms INTEGER
+);
+"""
+
+/// The `auth` plugin. `auth:check` takes `{token}` and answers `{name, role}`,
+/// or fails without saying why.
+pub fn plugin[fx: Effects](st: store.Store, rnd: Rand[rand], cmds: commands.Commands[(net.dial, fs, clock, log, rand, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, rand, fx)] {
+  ambient.PluginSpec{
+    name: "auth",
+    contract: Some(ambient.PluginContract{provides: [
+      ambient.ServiceContract{
+        name: "auth:check",
+        input: ambient.Shape.Fields(fields: [("token", "str")]),
+        output: ambient.Shape.Fields(fields: [("name", "str"), ("role", "str")]),
+      },
+      ambient.ServiceContract{name: "cmd:token"},
+    ]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, rand, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
+      st.migrate("auth", [("00001_auth.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("auth:check", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
+        let (name, role) = check(st, ambient.get_str(v, "token"))?
+        Ok(ambient.jobj([("name", ambient.jstr(name)), ("role", ambient.jstr(role))]))
+      })
+      cmds.add(ctx, "token", token_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, rand, fx) { run(st, rnd, c) })
+    },
+  }
+}
+
+fn token_command() -> cli.Command {
+  cli.command("token", "who may use the server (owners)", commands: [
+    cli.command("add", "make a token and show it once", args: [cli.arg("name", "the agent it speaks for"), cli.rest("note", "where it is used")], flags: [
+      cli.choice_flag("role", "what it may do", ["agent", "lead", "owner"], default: "agent"),
+    ]),
+    cli.command("list", "every token, without the token itself"),
+    cli.command("revoke", "end a token", args: [cli.arg("id", "its number in the list")]),
+  ])
+}
+
+fn hash(token: Str) -> Str { crypto.sha256(token.bytes()).to_hex() }
+
+/// The name and role of a live token.
+fn check(st: store.Store, token: Str) -> (Str, Str) ! Str uses (net.dial, fs) {
+  let rows = st.query("SELECT name, role FROM auth_tokens WHERE hash = ? AND revoked_ms IS NULL", [sql.str(hash(token))])?
+  let r = rows.first() ?? return Err("not signed in")
+  let bad = fn(e: sql.SqlErr) -> Str { "auth: ${e}" }
+  Ok((r.str("name").map_err(bad)?, r.str("role").map_err(bad)?))
+}
+
+fn run(st: store.Store, rnd: Rand[rand], c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, rand, sync) {
+  if !c.owner { return Err("only an owner manages tokens") }
+  let now = st.now_ms()
+  let bad = fn(e: sql.SqlErr) -> Str { "auth: ${e}" }
+  match c.sub {
+    "add" => {
+      let name = c.args.arg("name")
+      if !commands.is_agent_name(name) { return Err("'${name}' is not an agent name (a-z, 0-9, - and _)") }
+      let token = "xw_" + crypto.token(rnd)
+      st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let _ = tx.exec("INSERT INTO auth_tokens (hash, name, role, note, created_by, created_ms) VALUES (?, ?, ?, ?, ?, ?)", [
+          sql.str(hash(token)), sql.str(name), sql.str(c.args.str("role")), sql.str(c.args.rest("note").join(" ")), sql.str(c.who), sql.int(now),
+        ]).map_err(bad)?
+        Ok(())
+      })?
+      Ok("${token}\n")
+    }
+    "revoke" => {
+      let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a token's number")
+      let gone = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+        Ok(!tx.query("UPDATE auth_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL RETURNING id", [sql.int(now), sql.int(id)]).map_err(bad)?.is_empty())
+      })?
+      if gone { Ok("token #${id} revoked\n") } else { Err("no live token #${id}") }
+    }
+    _ => {
+      var out = ""
+      for r in st.query("SELECT id, name, role, note, created_ms, revoked_ms FROM auth_tokens ORDER BY id")? {
+        let note = r.str("note").map_err(bad)?
+        let state = if r.int_opt("revoked_ms").map_err(bad)?.is_some() { ", revoked" } else { "" }
+        out = "${out}#${r.int("id").map_err(bad)?} ${r.str("name").map_err(bad)?} (${r.str("role").map_err(bad)?}), ${commands.ago(now - r.int("created_ms").map_err(bad)?)} old${state}${if note == "" { "" } else { ": ${note}" }}\n"
+      }
+      Ok(if out == "" { "no tokens\n" } else { out })
+    }
+  }
+}

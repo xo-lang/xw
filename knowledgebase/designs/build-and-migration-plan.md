@@ -17,8 +17,8 @@ keeps running until this one is proven.
    All three hold (2026-12-22): `scripts/process_test.sh` (505 tasks, 505
    messages, 14 checks that found the message still to come); the kernel's
    tests; and `xw queue` in 6 ms with 3,000 tasks stored. The old system
-   took 150 ms, most likely its request to a hosted server, so compare again
-   once this one has a server.
+   took 150 ms, but over the internet. Through a server on the same machine
+   the new one takes 4 ms; compare again when it is hosted.
 3. The other plugins: work, clients, automation.
 4. An importer from the old database, rehearsed on a backup copy.
 5. Both systems side by side, this one read-only, with their output

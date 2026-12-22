@@ -8,6 +8,10 @@ pub struct Call {
   pub who: Str
   /// `who` may act on everyone's work, not only their own.
   pub lead: Bool
+  /// `who` decides who may do what (an owner is a lead too).
+  pub owner: Bool
+  /// Typed on the machine that holds the database, not sent to a server.
+  pub local: Bool
   pub args: cli.Parsed
   /// The words after the command's own name: "add" for `xw task add`.
   pub sub: Str
@@ -55,11 +59,28 @@ pub fn (c: Commands[fx]) list() -> List[cli.Command] uses sync {
   c.entries.with(fn(l: List[Entry[fx]]) -> List[Entry[fx]] { l }).sort_by(fn(e) { e.name }).map(fn(e) { e.command })
 }
 
+/// What a caller may do. Every owner is a lead.
+pub enum Role {
+  Agent
+  Lead
+  Owner
+}
+
+pub fn parse_role(s: Str) -> Role? {
+  match s {
+    "agent" => Some(Role.Agent)
+    "lead" => Some(Role.Lead)
+    "owner" => Some(Role.Owner)
+    _ => None
+  }
+}
+
 /// Runs the command `args` selected.
-pub fn (c: Commands[fx]) run(who: Str, lead: Bool, args: cli.Parsed) -> Str ! Str uses (sync, fx) {
+pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool = true) -> Str ! Str uses (sync, fx) {
   let words = args.command().fields()
   if words.is_empty() { return Err("no command given (xw --help lists them)") }
   let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
   let e = found ?? return Err("no command '${words[0]}'")
-  (e.run)(Call{who: who, lead: lead, args: args, sub: words[1..].join(" ")})
+  if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
+  (e.run)(Call{who: who, lead: role != Role.Agent, owner: role == Role.Owner, local: local, args: args, sub: words[1..].join(" ")})
 }

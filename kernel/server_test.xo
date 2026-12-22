@@ -1,0 +1,71 @@
+use github.com/xo-lang/xw/server
+use std/http
+use std/json
+
+/// Mints a token as the owner.
+fn mint(k: Kernel, env: Env, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+  Ok(xw(k, env, "own", "token add ${line}".fields())?.trim())
+}
+
+test "the server runs commands as the token's agent, and nothing without one" uses (clock, fs, net, log, env, rand, sync) {
+  let dir = temp(os.fs, os.clock, "http")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let ann = mint(k, os.env, "ann laptop")?
+  let lead = mint(k, os.env, "boss --role lead")?
+  let own = mint(k, os.env, "me --role owner")?
+  let l = os.net.listen("127.0.0.1:0")?
+  let url = "http://${l.addr()}"
+  let stopper = http.stopper()
+  let routes = server.routes(k.commands, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) })
+  let go = fn(token: Str, line: Str) -> (Int, Str) ! Str uses net.dial {
+    let r = server.run(os.net, url, token, line.fields())?
+    Ok((r.code, r.text))
+  }
+  scope s {
+    s.spawn(fn() { let _ = http.server(l, routes).with_stopper(stopper).serve().ignore_err("the test ends it") })
+    defer { stopper.stop() }
+    expect(go(ann, "task add ann write it")?) == (0, "#1 queued at 1 for ann\n")
+    expect(go(ann, "task add bob x")?) == (1, "xw: only a lead adds tasks for someone else\n")
+    expect(go(lead, "task add ann more")?) == (0, "#2 assigned at 2 for ann\n")
+    expect(go(ann, "queue")?.1.contains("#2 [assigned] more")) == true
+    // Nobody chooses who they are, and local commands stay local.
+    expect(go(ann, "--as boss queue")?.0) == 2
+    expect(go(own, "serve")?) == (1, "xw: a server is started on its own machine\n")
+    expect(go(ann, "queue --help")?.0) == 0
+    expect(go(ann, "nonsense")?.0) == 2
+    // Only owners manage tokens.
+    expect(go(lead, "token list")?) == (1, "xw: only an owner manages tokens\n")
+    expect(go(own, "token list")?.1.contains(ann)) == false
+    expect(go(own, "token revoke 1")?) == (0, "token #1 revoked\n")
+    for bad in [ann, "", "xw_wrong", ann.to_upper()] {
+      expect(go(bad, "queue")?) == (1, "xw: not signed in: the server does not know this token\n")
+    }
+    expect(http.client(os.net).get("${url}/healthz")?.status) == 200
+    expect(http.client(os.net).send(http.new_request("POST", "${url}/v1/run", body: b"{\"args\":[\"queue\"]}"))?.status) == 401
+    expect(http.client(os.net).send(http.new_request("POST", "${url}/v1/run", headers: {"Authorization": "Bearer ${own}"}, body: b"{"))?.status) == 400
+  }
+  // The database holds no token, only hashes.
+  for r in k.store.query("SELECT hash, name, note FROM auth_tokens")? {
+    for t in [ann, lead, own] { expect("${r.str("hash")?} ${r.str("name")?} ${r.str("note")?}".contains(t)) == false }
+  }
+  k.stop()?
+}
+
+test "a token is never sent in the clear, nor the server opened by accident" uses (clock, fs, net, log, env, rand) {
+  for (url, ok) in [("https://xw.example.com", true), ("http://127.0.0.1:8470", true), ("http://localhost:1", true), ("http://xw.example.com", false), ("ftp://x", false), ("nope", false), ("http://127.0.0.1.example.com", false)] {
+    expect((url, server.check_url(url, false).is_ok())) == (url, ok)
+  }
+  expect(server.check_url("http://xw.example.com", true).is_ok()) == true
+  let dir = temp(os.fs, os.clock, "wide")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  for addr in ["0.0.0.0:0", ":8470", "192.0.2.1:80", "127.0.0.1.example.com:80"] {
+    expect(xw(k, os.env, "own", ["serve", "--addr", addr]).is_err()) == true
+  }
+  expect(xw(k, os.env, "lead", ["token", "list"])) == Err("only an owner manages tokens")
+  k.stop()?
+  let bare = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db", disabled: ["auth"])?
+  expect(xw(bare, os.env, "own", ["serve"])) == Err("the server needs the auth plugin")
+  bare.stop()?
+}

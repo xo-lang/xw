@@ -18,8 +18,11 @@ xo check ./...
 xo test --real ./...
 xo build --release -o bin/xw .
 scripts/process_test.sh     # real processes, started together and killed; about 15 s
+scripts/server_test.sh      # a real server, killed under load; about 5 s
 scripts/leakcheck.sh        # before every commit and push
 ```
 
 `XW_DB` and `XW_CONFIG` point the program at another database and
 configuration, `XW_AS` is the default for `--as`.
+`XW_SERVER` and `XW_TOKEN` send it to a server; an empty `XW_SERVER` keeps it
+here whatever the configuration says.

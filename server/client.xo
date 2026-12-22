@@ -1,0 +1,20 @@
+// The other end: sends a command line to a server.
+use std/http
+use std/json
+
+/// Refuses an address that would send the token over the network unencrypted.
+pub fn check_url(server: Str, allow_http: Bool) -> () ! Str {
+  let u = http.parse_url(server) ?? e => return Err("server '${server}': ${e}")
+  if u.scheme == "https" { return Ok(()) }
+  if u.scheme != "http" { return Err("server '${server}': use https://") }
+  if ["127.0.0.1", "::1", "[::1]", "localhost"].contains(u.host) || allow_http { return Ok(()) }
+  Err("server '${server}': http would send your token unencrypted; use https, or set \"allow_http\" for a network you trust")
+}
+
+/// Runs `args` on the server as the token's agent.
+pub fn run(net: Net, server: Str, token: Str, args: List[Str]) -> RunReply ! Str uses net.dial {
+  let req = http.new_request("POST", server.trim_end_chars("/") + "/v1/run", headers: {"Authorization": "Bearer ${token}", "Content-Type": "application/json"}, body: json.encode(RunRequest{args: args}))
+  // Never follow a redirect: it could carry the token elsewhere.
+  let resp = http.client(net, timeout: 30s).with_redirects(0).send(req) ?? e => return Err("${server}: ${e}")
+  resp.decode_json[RunReply]() ?? _ => return Err("${server}: unexpected answer (HTTP ${resp.status})")
+}
