@@ -2,14 +2,15 @@
 
 Status: Accepted 2026-12-22 (built on Ambient, everything is a plugin); the
 plugin list is a draft. Built so far: `tasks`, `messages`,
-`auth`, `http`, `agents`, `decisions`, `asks` and `import`.
+`auth`, `http`, `agents`, `decisions`, `asks`, `import`, `sessions`,
+`schedule`, `alerts` and `status`.
 
 | Layer | Plugins |
 | --- | --- |
 | Base | `store.sqlite`, `auth`, `http`, `cli`, `events`, `policy` |
 | Work | `tasks`, `decisions`, `asks`, `messages`, `claims`, `agents` |
 | Automation | `schedule`, `jobs`, `alerts`, `status`, `notify` |
-| Clients | `harness.claude`, `harness.agy`, `harness.hxo`, `mcp`, `web` |
+| Clients | `sessions` (all harnesses, [why](sessions-and-harnesses.md)), `mcp`, `web` |
 
 - These are compiled in. An organization's own operations (its build
   gates, hosts and releases) are a separate plugin that runs as its own

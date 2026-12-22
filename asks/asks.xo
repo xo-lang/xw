@@ -39,6 +39,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       provides: [
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")]), output: ambient.Shape.Fields(fields: [("id", "int"), ("open", "bool"), ("decider", "str")])},
         ambient.ServiceContract{name: "asks:import"},
+        ambient.ServiceContract{name: "status:asks"},
         ambient.ServiceContract{name: "cmd:ask"},
         ambient.ServiceContract{name: "cmd:asks"},
         ambient.ServiceContract{name: "cmd:answer"},
@@ -53,6 +54,11 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         Ok(ambient.jobj([("id", ambient.jint(a.id)), ("open", ambient.jbool(a.answered_ms.is_none())), ("decider", ambient.jstr(a.decider))]))
       })
       let _ = ctx.provide_fn("asks:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, v) })
+      let _ = ctx.provide_fn("status:asks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        let open = read_all(st.query("SELECT ${COLS} FROM asks WHERE answered_ms IS NULL ORDER BY id", [])?)?
+        Ok(json.to_value(commands.Section{title: "questions", lines: open.map(fn(a) { "#${a.id} for the ${a.decider}, from ${a.by} ${commands.ago(now - a.at_ms)} ago: ${commands.clip(a.text, 160)}" })}))
+      })
       cmds.add(ctx, "ask", cli.command("ask", "ask the owner, or a lead, to decide", args: [cli.rest("text", "the question", min: 2)], flags: [
         cli.str_flag("options", "the choices: \"ship now | wait\""),
         cli.str_flag("recommend", "your pick: a choice's number, or text"),

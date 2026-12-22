@@ -1,0 +1,170 @@
+// Alerts: what is wrong now. Plugins say what they see; this one remembers since
+// when, shows each alert to the leads, and hides what a lead has dealt with.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  text TEXT NOT NULL,
+  raised_by TEXT NOT NULL DEFAULT '',
+  first_ms INTEGER NOT NULL,
+  cleared_ms INTEGER,
+  resolved_by TEXT NOT NULL DEFAULT '',
+  resolved_ms INTEGER,
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX alerts_open ON alerts (key) WHERE cleared_ms IS NULL;
+CREATE INDEX alerts_key ON alerts (key, resolved_ms);
+CREATE TABLE alerts_pass (one INTEGER PRIMARY KEY CHECK (one = 1), at_ms INTEGER NOT NULL);
+INSERT INTO alerts_pass VALUES (1, 0);
+"""
+
+/// The checks run when someone looks, at most this often for a hook.
+const PASS_MS = 60_000
+/// A resolved problem that comes back within this time stays hidden.
+const HOLD_MS = 604_800_000
+/// The most alerts put into a lead's context at a time.
+const SHOWN = 10
+
+struct Alert {
+  id: Int
+  kind: Str
+  text: Str
+  raised_by: Str
+  first_ms: Int
+  resolved: Str
+}
+
+fn db_err(e: sql.SqlErr) -> Str { "alerts: ${e}" }
+
+/// The `alerts` plugin. A plugin reports problems by providing `check:NAME`,
+/// which answers a list of `{key, kind, agent, text}`: everything wrong now.
+pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "alerts",
+    contract: Some(ambient.PluginContract{
+      provides: ["inbox:alerts", "status:alerts", "cmd:alerts", "cmd:alert"].map(fn(n) { ambient.ServiceContract{name: n} }),
+      calls: [ambient.ServiceContract{name: "check:*"}],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("alerts", [("00001_alerts.sql", SCHEMA)])?
+      let look = fn(max_age: Int) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let last = st.query("SELECT at_ms FROM alerts_pass", [])?.first().or_err("alerts: no pass")?.int("at_ms").map_err(db_err)?
+        let now = st.now_ms()
+        // A clock that was set back must not stop the checks.
+        if now >= last && now - last < max_age { return Ok(()) }
+        var found: List[commands.Problem] = []
+        for s in rt.active_services().filter(fn(n) { n.starts_with("check:") }).sort() {
+          let seen = match ctx.call_service(s, ambient.jobj([])) {
+            Ok(v) => json.from_value[List[commands.Problem]](v).map_err(fn(e) { "${e}" })
+            Err(e) => Err(e)
+          }
+          match seen {
+            Ok(ps) => { for p in ps { found.push(p) } }
+            // One broken check must not hide the others, nor itself.
+            Err(e) => found.push(commands.Problem{key: "broken:${s}", kind: "broken-check", agent: "", text: "${s} fails: ${commands.clip(e, 200)}"})
+          }
+        }
+        record(st, found)
+      }
+      let _ = ctx.provide_fn("inbox:alerts", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        if !ambient.get_bool(v, "lead", false) { return Ok(ambient.jlist([])) }
+        look(PASS_MS)?
+        let l = open(st)?.filter(fn(a) { a.resolved == "" })
+        let newest = if l.len() > SHOWN { l[l.len() - SHOWN..] } else { l }
+        Ok(json.to_value(newest.map(fn(a) { commands.Item{key: "a${a.id}", text: "alert #${a.id} ${a.kind}: ${a.text}\n  (act on it, or: xw alert resolve ${a.id} REASON)"} })))
+      })
+      let _ = ctx.provide_fn("status:alerts", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        look(0)?
+        let now = st.now_ms()
+        Ok(json.to_value(commands.Section{title: "alerts", lines: open(st)?.filter(fn(a) { a.resolved == "" }).map(fn(a) { line(a, now) })}))
+      })
+      cmds.add(ctx, "alerts", cli.command("alerts", "what is wrong now", flags: [cli.bool_flag("all", "also the resolved ones that go on")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        look(0)?
+        let now = st.now_ms()
+        let l = open(st)?.filter(fn(a) { c.args.bool("all") || a.resolved == "" })
+        Ok(if l.is_empty() { "no alerts\n" } else { l.map(fn(a) { line(a, now) + "\n" }).join("") })
+      })?
+      cmds.add(ctx, "alert", alert_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn alert_command() -> cli.Command {
+  cli.command("alert", "resolve an alert, or raise one from a script", commands: [
+    cli.command("resolve", "hide it: it is dealt with (leads)", args: [cli.arg("id", "the alert's number"), cli.rest("reason", "what you did", min: 1)]),
+    cli.command("raise", "report a problem until it is cleared", args: [cli.arg("key", "names the problem: the same key is the same alert"), cli.rest("text", "what is wrong", min: 1)]),
+    cli.command("clear", "the problem you raised is over", args: [cli.arg("key", "its name")]),
+  ])
+}
+
+fn line(a: Alert, now: Int) -> Str {
+  "#${a.id} ${a.kind}, ${commands.ago(now - a.first_ms)}: ${a.text}${if a.raised_by != "" { " (raised by ${a.raised_by})" } else { "" }}${if a.resolved != "" { " (resolved: ${a.resolved})" } else { "" }}"
+}
+
+fn open(st: store.Store) -> List[Alert] ! Str uses (net.dial, fs) {
+  var out: List[Alert] = []
+  for r in st.query("SELECT id, kind, text, raised_by, first_ms, CASE WHEN resolved_ms IS NULL THEN '' ELSE resolved_by || ': ' || reason END AS resolved FROM alerts WHERE cleared_ms IS NULL ORDER BY id", [])? {
+    out.push(Alert{
+      id: r.int("id").map_err(db_err)?, kind: r.str("kind").map_err(db_err)?, text: r.str("text").map_err(db_err)?,
+      raised_by: r.str("raised_by").map_err(db_err)?, first_ms: r.int("first_ms").map_err(db_err)?, resolved: r.str("resolved").map_err(db_err)?,
+    })
+  }
+  Ok(out)
+}
+
+/// Opens or refreshes the alert `p`. When a lead resolved the same problem
+/// lately, it starts resolved.
+fn put(tx: sql.Tx[fs], now: Int, p: commands.Problem, by: Str) -> () ! Str uses (net.dial, fs) {
+  let _ = tx.exec("""
+    INSERT INTO alerts (key, kind, agent, text, raised_by, first_ms, resolved_by, resolved_ms, reason)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(o.resolved_by, ''), o.resolved_ms, coalesce(o.reason, '')
+    FROM (SELECT 1) LEFT JOIN (SELECT * FROM alerts WHERE key = ?1 AND resolved_ms > ?7 ORDER BY id DESC LIMIT 1) o ON true
+    ON CONFLICT (key) WHERE cleared_ms IS NULL DO UPDATE SET text = ?4, agent = ?3
+  """, [sql.str(p.key), sql.str(p.kind), sql.str(p.agent), sql.str(p.text), sql.str(by), sql.int(now), sql.int(now - HOLD_MS)]).map_err(db_err)?
+  Ok(())
+}
+
+/// Makes the open alerts of the checks exactly `found`.
+fn record(st: store.Store, found: List[commands.Problem]) -> () ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("UPDATE alerts_pass SET at_ms = ?", [sql.int(now)]).map_err(db_err)?
+    let _ = tx.exec("UPDATE alerts SET cleared_ms = ? WHERE cleared_ms IS NULL AND raised_by = '' AND key NOT IN (SELECT value FROM json_each(?))", [sql.int(now), sql.json(found.map(fn(p) { p.key }))]).map_err(db_err)?
+    for p in found { put(tx, now, p, "")? }
+    Ok(())
+  })
+}
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  if c.sub == "resolve" {
+    if !c.lead { return Err("only a lead resolves alerts") }
+    let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not an alert's number")
+    let done = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+      Ok(!tx.query("UPDATE alerts SET resolved_by = ?, resolved_ms = ?, reason = ? WHERE id = ? AND cleared_ms IS NULL RETURNING id", [sql.str(c.who), sql.int(now), sql.str(commands.clip(c.args.rest("reason").join(" "), 1000)), sql.int(id)]).map_err(db_err)?.is_empty())
+    })?
+    return if done { Ok("#${id} is resolved\n") } else { Err("no open alert #${id}") }
+  }
+  let name = c.args.arg("key")
+  if name == "" || name.len() > 100 { return Err("a key has 1 to 100 bytes") }
+  // What scripts raise can never pose as a check's alert.
+  let key = "raised:${name}"
+  if c.sub == "raise" {
+    st.tx(fn(tx: sql.Tx[fs]) -> () ! Str { put(tx, now, commands.Problem{key: key, kind: name, agent: c.who, text: commands.clip(c.args.rest("text").join(" "), 1000)}, c.who) })?
+    return Ok("${name} is raised\n")
+  }
+  let done = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+    Ok(!tx.query("UPDATE alerts SET cleared_ms = ? WHERE key = ? AND cleared_ms IS NULL AND (raised_by = ? OR ?) RETURNING id", [sql.int(now), sql.str(key), sql.str(c.who), sql.int(if c.lead { 1 } else { 0 })]).map_err(db_err)?.is_empty())
+  })?
+  Ok(if done { "${name} is cleared\n" } else { "${name} was not raised by you\n" })
+}

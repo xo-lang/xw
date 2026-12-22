@@ -7,3 +7,5 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [build-and-migration-plan.md](build-and-migration-plan.md): the order of work, from the Ambient changes to the public release (Accepted).
 - [auth-and-server.md](auth-and-server.md): tokens, roles, and why the command line is the API (Built).
 - [team-plugins.md](team-plugins.md): `agents`, `decisions`, `asks`, how plugins cooperate, and the import (Built).
+- [sessions-and-harnesses.md](sessions-and-harnesses.md): how Claude Code and Hxo tell an agent what is new (Built).
+- [schedule-alerts-status.md](schedule-alerts-status.md): repeated jobs, what is wrong now, and the overview (Built).

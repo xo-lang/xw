@@ -31,7 +31,6 @@ No plugin reads another's tables. Each works with all the others off (tested).
   them as a line in the task's history.
 - Refusing a block reason that mentions the owner without naming a question:
   a rule for `policy`.
-- Alerts about idle agents and unconfirmed decisions: `alerts`.
 
 ## The import
 
@@ -40,7 +39,8 @@ the old file read-only and gives each plugin its rows, which it takes only
 while it is empty. Each plugin's part is all or nothing, the whole is not: when
 one fails, delete the new database and start again.
 
-Rehearsed on a copy of a real old database from 2026-12-04: 1,411 tasks, 13,903
-history lines, 470 decisions, 767 confirmations and 231 questions in 0.1 s, and
-every field and time compared equal. That copy had no messages; only the test's
-made-up data covers those. Tokens are not imported: agents get new ones.
+Rehearsed on a copy of the live old database on 2026-12-22: 2,588 tasks, 25,228
+history lines, 2,886 messages, 669 decisions, 1,129 confirmations and 298
+questions in 0.15 s. Every field and time compared equal, and so did the order
+of the queues. Agents then get a message for each task they have not taken and
+each decision of the last week they have not confirmed (10). Tokens are not imported: agents get new ones.

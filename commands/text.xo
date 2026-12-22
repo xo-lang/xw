@@ -16,3 +16,43 @@ pub fn is_agent_name(s: Str) -> Bool {
   }
   true
 }
+
+/// Something an agent should know: `key` names it, so a session sees it once.
+pub struct Item {
+  pub key: Str
+  pub text: Str
+} derive Json
+
+/// Something wrong. The same `key` is the same problem, seen again.
+pub struct Problem {
+  pub key: Str
+  pub kind: Str
+  /// Whose problem it is, or "".
+  pub agent: Str
+  pub text: Str
+} derive Json
+
+/// One part of `xw status`. An empty one is not shown.
+pub struct Section {
+  pub title: Str
+  pub lines: List[Str]
+} derive Json
+
+/// A session of an agent, as `sessions:list` tells it.
+pub struct Session {
+  pub agent: Str
+  /// `working`, `idle` or `gone`.
+  pub state: Str
+  /// When it last changed state or did something, unix milliseconds.
+  pub seen_ms: Int
+  pub since_ms: Int
+} derive Json
+
+/// `s` cut to at most `n` bytes, with `...` when something is missing.
+pub fn clip(s: Str, n: Int) -> Str {
+  if s.len() <= n { return s }
+  let b = s.bytes()
+  var end = n
+  while end > 0 && (b[end] & 0xC0) == 0x80 { end -= 1 }
+  s[..end] + "..."
+}

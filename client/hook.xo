@@ -1,0 +1,72 @@
+// The part that runs beside the harness: turns what it says about a step into
+// `xw hook` words. Only the step and the session's id leave the machine, never
+// the prompt or a tool's output.
+use std/json
+
+/// A step of a session.
+pub struct Step {
+  /// start, prompt, tool, stop or end.
+  pub event: Str
+  pub harness: Str
+  pub session: Str
+  /// This stop follows one that a hook prevented.
+  pub again: Bool
+}
+
+pub fn (s: Step) args() -> List[Str] {
+  var out = ["hook", s.event, "--harness=${s.harness}", "--session=${s.session}"]
+  if s.again { out.push("--again") }
+  out
+}
+
+fn text(v: json.Value, key: Str) -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+/// Claude Code: JSON on standard input. None for a step xw does not follow.
+pub fn claude_step(input: Str) -> Step? {
+  let v = json.parse_value(input) ?? _ => return None
+  let event = match text(v, "hook_event_name") {
+    "SessionStart" => "start"
+    "UserPromptSubmit" => "prompt"
+    "PostToolUse" => "tool"
+    "Stop" => "stop"
+    "SessionEnd" => "end"
+    _ => return None
+  }
+  let id = text(v, "session_id")
+  // A subagent's steps are not the session's.
+  if id == "" || text(v, "agent_id") != "" { return None }
+  Some(Step{event: event, harness: "claude", session: id, again: v.get("stop_hook_active") == Some(json.Value.Bool(true))})
+}
+
+/// Hxo: environment variables.
+pub fn hxo_step(event: Str, id: Str) -> Step? {
+  let e = match event {
+    "before_turn" | "user_prompt" => "prompt"
+    "on_finish" => "stop"
+    _ => return None
+  }
+  if id == "" { return None }
+  Some(Step{event: e, harness: "hxo", session: id, again: false})
+}
+
+/// The configuration that makes a harness run `xw hook-run HARNESS`.
+pub fn hook_config(harness: Str, xw: Str) -> Str ! Str {
+  let q = json.encode_str("${xw} hook-run ${harness}")
+  match harness {
+    "claude" => {
+      let one = "[{\"hooks\": [{\"type\": \"command\", \"command\": ${q}, \"timeout\": 10}]}]"
+      let rows = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"].map(fn(e) { "    \"${e}\": ${one}" })
+      Ok("Add this to .claude/settings.json (or your user settings), and set XW_AS to the agent's name:\n\n{\n  \"hooks\": {\n${rows.join(",\n")}\n  }\n}\n")
+    }
+    "hxo" => {
+      let rows = ["before_turn", "on_finish"].map(fn(e) { "    {\"event\": \"${e}\", \"command\": ${q}, \"timeout_s\": 10}" })
+      Ok("Add these to the \"hooks\" of your Hxo profile. A session is the agent of its name:\n\n{\n  \"hooks\": [\n${rows.join(",\n")}\n  ]\n}\n")
+    }
+    _ => Err("there is setup for claude and hxo, not for '${harness}'")
+  }
+}

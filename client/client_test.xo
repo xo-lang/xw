@@ -1,0 +1,43 @@
+use std/time
+
+test "a schedule file with a mistake is refused" {
+  let bad = [
+    ("{\"jobs\": [{\"name\": \"A b\", \"run\": [\"x\"], \"every\": \"1h\"}]}", "'A b' is not a job's name (a-z, 0-9, - and _)"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [], \"every\": \"1h\"}]}", "a: nothing to run"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"]}]}", "a: give either every or at"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"], \"every\": \"1h\", \"at\": [\"05:00\"]}]}", "a: give either every or at"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"], \"every\": \"soon\"}]}", "a: every 'soon' is not a time span like 30m or 8h"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"], \"at\": [\"25:00\"]}]}", "a: '25:00' is not a time like 05:00"),
+    ("{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"], \"every\": \"1h\"}, {\"name\": \"a\", \"run\": [\"x\"], \"every\": \"1h\"}]}", "a is there twice"),
+  ]
+  for (text, why) in bad { expect(parse_jobs(text.bytes())) == Err(why) }
+  expect(parse_jobs(b"{\"jobs\": [{\"name\": \"a\", \"run\": [\"x\"], \"evry\": \"1h\"}]}").is_err()) == true
+}
+
+test "fixed times are local, also when the clocks change" {
+  let zone = time.zone("America/New_York")?
+  let at = fn(s: Str) -> Time ! Str { time.parse(s, "{year}-{month}-{day} {hour}:{minute}", zone).map_err(fn(e) { "${e}" }) }
+  let ms = fn(s: Str) -> Int ! Str { Ok(at(s)?.unix_millis()) }
+  expect(slots(at("2026-06-10 12:00")?, zone, ["05:00", "17:00"])) == (ms("2026-06-10 05:00")?, ms("2026-06-10 17:00")?)
+  expect(slots(at("2026-06-10 17:00")?, zone, ["17:00", "05:00"])) == (ms("2026-06-10 17:00")?, ms("2026-06-11 05:00")?)
+  expect(slots(at("2026-06-10 01:00")?, zone, ["05:00"])) == (ms("2026-06-09 05:00")?, ms("2026-06-10 05:00")?)
+  // 02:30 does not exist on 2026-03-08.
+  expect(slots(at("2026-03-08 12:00")?, zone, ["05:00"])) == (ms("2026-03-08 05:00")?, ms("2026-03-09 05:00")?)
+  let (last, next) = slots(at("2026-03-08 00:30")?, zone, ["02:30"])
+  expect(last) == ms("2026-03-07 02:30")?
+  expect(next > last) == true
+}
+
+test "a hook says which step it is, and nothing the user wrote" {
+  let s = claude_step("{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"s1\",\"prompt\":\"my secret\"}") ?? return Err("no step")
+  expect(s.args()) == ["hook", "prompt", "--harness=claude", "--session=s1"]
+  let again = claude_step("{\"hook_event_name\":\"Stop\",\"session_id\":\"s1\",\"stop_hook_active\":true}") ?? return Err("no step")
+  expect(again.args()) == ["hook", "stop", "--harness=claude", "--session=s1", "--again"]
+  for none in ["", "[]", "{\"hook_event_name\":\"Stop\"}", "{\"hook_event_name\":\"PreCompact\",\"session_id\":\"s\"}", "{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"s\",\"agent_id\":\"sub\"}"] {
+    expect(claude_step(none).is_none()) == true
+  }
+  expect(hxo_step("before_turn", "h1").map(fn(x) { x.event })) == Some("prompt")
+  expect(hxo_step("before_tool", "h1").is_none()) == true
+  expect(is_mine(["--as", "ann", "hook-run", "claude"])) == true
+  expect(is_mine(["--as=ann", "queue"])) == false
+}

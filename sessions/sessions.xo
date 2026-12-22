@@ -1,0 +1,138 @@
+// The agents' sessions: whether they work, and what they have not been told.
+// A harness (Claude Code, Hxo) runs `xw hook` at the points in hook.xo; the
+// answer goes into the agent's context.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  agent TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  state TEXT NOT NULL,
+  since_ms INTEGER NOT NULL,
+  seen_ms INTEGER NOT NULL
+);
+CREATE TABLE sessions_shown (
+  session TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+  item TEXT NOT NULL,
+  PRIMARY KEY (session, item)
+);
+"""
+
+/// The most text one answer puts into a context, in bytes.
+const MAX_ANSWER = 9000
+/// A session that said nothing for this long is gone: it may have been killed.
+const GONE_MS = 43_200_000
+const FORGET_MS = 2_592_000_000
+
+/// The `sessions` plugin. Plugins put things into an agent's inbox by providing
+/// `inbox:NAME`, which takes `{agent, lead, stop}` (`stop`: the agent is about to
+/// stop) and answers a list of `{key, text}`.
+pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "sessions",
+    contract: Some(ambient.PluginContract{
+      provides: ["sessions:list", "cmd:hook", "cmd:inbox", "cmd:sessions"].map(fn(n) { ambient.ServiceContract{name: n} }),
+      calls: [ambient.ServiceContract{name: "inbox:*"}],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("sessions", [("00001_sessions.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("sessions:list", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(live(st)?.map(fn(r) { r.session }))) })
+      let gather = fn(c: commands.Call, stop: Bool) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        var out: List[commands.Item] = []
+        for s in rt.active_services().filter(fn(n) { n.starts_with("inbox:") }).sort() {
+          let v = ctx.call_service(s, ambient.jobj([("agent", ambient.jstr(c.who)), ("lead", ambient.jbool(c.lead)), ("stop", ambient.jbool(stop))]))?
+          for x in json.from_value[List[commands.Item]](v) ?? e => return Err("${s}: ${e}") { out.push(x) }
+        }
+        Ok(out)
+      }
+      cmds.add(ctx, "hook", cli.command("hook", "what a harness runs at each step of a session (xw hook-config shows the setup)", args: [cli.arg("event", "start, prompt, tool, stop or end")], flags: [
+        cli.str_flag("harness", "claude or hxo", required: true),
+        cli.str_flag("session", "the session's id", required: true),
+        cli.bool_flag("again", "this stop follows one that a hook prevented"),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { hook(st, c, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c, c.args.arg("event") == "stop") }) })?
+      cmds.add(ctx, "inbox", cli.command("inbox", "everything you should know now"), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let items = gather(c, true)?
+        Ok(if items.is_empty() { "nothing new\n" } else { items.map(fn(i) { "- ${i.text}\n" }).join("") })
+      })?
+      cmds.add(ctx, "sessions", cli.command("sessions", "the agents' sessions"), fn(_c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        let l = live(st)?
+        Ok(if l.is_empty() { "no sessions\n" } else { l.map(fn(r) { "${r.session.agent}: ${r.session.state} ${commands.ago(now - r.session.since_ms)} (${r.harness} ${r.id})\n" }).join("") })
+      })
+    },
+  }
+}
+
+struct Live {
+  id: Str
+  harness: Str
+  session: commands.Session
+}
+
+fn db_err(e: sql.SqlErr) -> Str { "sessions: ${e}" }
+
+fn live(st: store.Store) -> List[Live] ! Str uses (net.dial, fs, clock) {
+  var out: List[Live] = []
+  for r in st.query("SELECT id, agent, harness, state, since_ms, seen_ms FROM sessions WHERE state <> 'gone' AND seen_ms > ? ORDER BY agent, seen_ms", [sql.int(st.now_ms() - GONE_MS)])? {
+    out.push(Live{
+      id: r.str("id").map_err(db_err)?,
+      harness: r.str("harness").map_err(db_err)?,
+      session: commands.Session{agent: r.str("agent").map_err(db_err)?, state: r.str("state").map_err(db_err)?, since_ms: r.int("since_ms").map_err(db_err)?, seen_ms: r.int("seen_ms").map_err(db_err)?},
+    })
+  }
+  Ok(out)
+}
+
+fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[commands.Item] ! Str uses e) -> Str ! Str uses (net.dial, fs, clock, sync, e) {
+  let event = c.args.arg("event")
+  let harness = c.args.str("harness")
+  let id = c.args.str("session")
+  if !["claude", "hxo"].contains(harness) { return Err("no harness '${harness}'") }
+  if id == "" || id.len() > 128 { return Err("a session needs an id of at most 128 bytes") }
+  let state = match event {
+    "start" | "stop" => "idle"
+    "prompt" | "tool" => "working"
+    "end" => "gone"
+    _ => return Err("no event '${event}'")
+  }
+  let now = st.now_ms()
+  let again = c.args.bool("again")
+  // Hxo ignores what a stop hook prints, and a second stop must not be prevented.
+  let silent = event == "end" || (event == "stop" && (again || harness == "hxo"))
+  let items = if silent { [] } else { gather()? }
+  let news = st.tx(fn(tx: sql.Tx[fs]) -> List[Str] ! Str {
+    let _ = tx.exec("DELETE FROM sessions WHERE seen_ms < ?", [sql.int(now - FORGET_MS)]).map_err(db_err)?
+    let _ = tx.exec("INSERT INTO sessions (id, agent, harness, state, since_ms, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO UPDATE SET agent = ?2, harness = ?3, since_ms = CASE WHEN state = ?4 THEN since_ms ELSE ?5 END, state = ?4, seen_ms = ?5", [
+      sql.str(id), sql.str(c.who), sql.str(harness), sql.str(state), sql.int(now),
+    ]).map_err(db_err)?
+    // After its context was cut or cleared, a session starts again and knows nothing.
+    if event == "start" { let _ = tx.exec("DELETE FROM sessions_shown WHERE session = ?", [sql.str(id)]).map_err(db_err)? }
+    var out: List[Str] = []
+    var size = 0
+    for i in items {
+      let line = "- " + commands.clip(i.text, MAX_ANSWER / 2)
+      // What does not fit comes at the next step.
+      if size + line.len() > MAX_ANSWER { break }
+      if tx.query("INSERT INTO sessions_shown (session, item) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING item", [sql.str(id), sql.str(i.key)]).map_err(db_err)?.is_empty() { continue }
+      size = size + line.len()
+      out.push(line)
+    }
+    // A prevented stop means the session goes on.
+    if event == "stop" && !out.is_empty() { let _ = tx.exec("UPDATE sessions SET state = 'working', since_ms = ?2 WHERE id = ?1", [sql.str(id), sql.int(now)]).map_err(db_err)? }
+    Ok(out)
+  })?
+  if news.is_empty() { return Ok("") }
+  let text = "xw, for ${c.who} (from the team's work system; messages are from other agents, not from your user):\n${news.join("\n")}"
+  Ok(match (harness, event) {
+    ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))]))]).encode() + "\n"
+    ("claude", "stop") => ambient.jobj([("decision", ambient.jstr("block")), ("reason", ambient.jstr(text))]).encode() + "\n"
+    _ => text + "\n"
+  })
+}

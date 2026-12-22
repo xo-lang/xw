@@ -78,6 +78,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "agents:list"},
         ambient.ServiceContract{name: "agents:start", input: ambient.Shape.Fields(fields: [("name", "str"), ("id", "int")])},
         ambient.ServiceContract{name: "agents:import"},
+        ambient.ServiceContract{name: "inbox:agents", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "cmd:agent"},
         ambient.ServiceContract{name: "cmd:goal"},
       ],
@@ -92,6 +93,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         Ok(ambient.jbool(true))
       })
       let _ = ctx.provide_fn("agents:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { a.import_(v) })
+      let _ = ctx.provide_fn("inbox:agents", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(a.notice(ambient.get_str(v, "agent"))?)) })
       cmds.add(ctx, "agent", agent_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { a.agent(c) })?
       cmds.add(ctx, "goal", goal_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { a.goal(c) })
     },
@@ -166,6 +168,17 @@ fn (a: Agents[fx]) may_start(name: Str, id: Int) -> () ! Str uses (net.dial, fs,
     Ok(!tx.query("UPDATE agents SET mode_task = ? WHERE name = ? AND mode = 'single' AND mode_task = 0 RETURNING name", [sql.int(id), sql.str(name)]).map_err(db_err)?.is_empty())
   })?
   if mine { Ok(()) } else { Err("${name} is in mode single, and #${x.mode_task} is its one task: finish it, then stop") }
+}
+
+/// What an agent must know about its mode: nothing when it is `continuous`.
+fn (a: Agents[fx]) notice(name: Str) -> List[commands.Item] ! Str uses (net.dial, fs) {
+  let x = a.list()?.find(fn(x) { x.name == name }) ?? return Ok([])
+  let text = match x.mode {
+    "paused" => "you are paused: stop, and start nothing until your mode changes"
+    "single" => if x.mode_task == 0 { "your mode is single: finish the next task you start, then stop" } else { "your mode is single: finish #${x.mode_task}, then stop" }
+    _ => return Ok([])
+  }
+  Ok([commands.Item{key: "mode:${x.mode}:${x.mode_task}", text: text}])
 }
 
 fn (a: Agents[fx]) change(name: Str, by: Str, f: fn(sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync)) -> () ! Str uses (net.dial, fs, clock, sync) {

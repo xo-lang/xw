@@ -1,0 +1,198 @@
+// Jobs that run again and again. The machine that runs them keeps their
+// commands (client/jobs.xo) and asks here which are due: this side knows only
+// names and times, so nobody can make a machine run something through xw.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE schedule (
+  name TEXT PRIMARY KEY,
+  runner TEXT NOT NULL,
+  every_ms INTEGER NOT NULL,
+  slot_ms INTEGER NOT NULL,
+  next_ms INTEGER NOT NULL,
+  paused INTEGER NOT NULL DEFAULT 0,
+  asked INTEGER NOT NULL DEFAULT 0,
+  started_ms INTEGER,
+  ended_ms INTEGER,
+  code INTEGER,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE schedule_runners (name TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL);
+"""
+
+/// A runner that was not heard of for this long is gone.
+const SILENT_MS = 600_000
+
+/// A job as its runner tells it: `every_ms` after its last start, or (0) at
+/// fixed times, of which `slot_ms` is the last and `next_ms` the next.
+pub struct Job {
+  pub name: Str
+  pub every_ms: Int
+  pub slot_ms: Int
+  pub next_ms: Int
+} derive Json
+
+struct Row {
+  name: Str
+  runner: Str
+  every_ms: Int
+  slot_ms: Int
+  next_ms: Int
+  paused: Bool
+  asked: Bool
+  started_ms: Int?
+  ended_ms: Int?
+  code: Int
+  note: Str
+}
+
+fn db_err(e: sql.SqlErr) -> Str { "schedule: ${e}" }
+
+/// The `schedule` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "schedule",
+    contract: Some(ambient.PluginContract{
+      provides: ["check:schedule", "status:schedule", "cmd:schedule"].map(fn(n) { ambient.ServiceContract{name: n} }),
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("schedule", [("00001_schedule.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("check:schedule", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st)?)) })
+      let _ = ctx.provide_fn("status:schedule", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        Ok(json.to_value(commands.Section{title: "schedule", lines: rows(st)?.map(fn(r) { line(r, now) })}))
+      })
+      cmds.add(ctx, "schedule", schedule_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn schedule_command() -> cli.Command {
+  let name = cli.arg("name", "the job's name")
+  cli.command("schedule", "jobs that run again and again (xw schedule-run runs them)", commands: [
+    cli.command("list", "the jobs, and how their last runs ended"),
+    cli.command("pause", "start it no more (leads, or its runner)", args: [name]),
+    cli.command("resume", "start it again from its next time (leads, or its runner)", args: [name]),
+    cli.command("now", "start it once, soon (leads, or its runner)", args: [name]),
+    cli.command("beat", "what a runner calls: which jobs to start", flags: [cli.str_flag("jobs", "its jobs, as JSON", required: true), cli.str_flag("running", "the names of those that run")]),
+    cli.command("ended", "what a runner calls: a job ended", args: [name], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it")]),
+  ])
+}
+
+fn rows(st: store.Store) -> List[Row] ! Str uses (net.dial, fs) { read_all(st.query("SELECT * FROM schedule ORDER BY name", [])?).map_err(db_err) }
+
+fn read_all(rs: List[sql.Row]) -> List[Row] ! sql.SqlErr {
+  var out: List[Row] = []
+  for r in rs {
+    out.push(Row{
+      name: r.str("name")?, runner: r.str("runner")?, every_ms: r.int("every_ms")?, slot_ms: r.int("slot_ms")?, next_ms: r.int("next_ms")?,
+      paused: r.int("paused")? != 0, asked: r.int("asked")? != 0, started_ms: r.int_opt("started_ms")?, ended_ms: r.int_opt("ended_ms")?,
+      code: r.int_opt("code")? ?? 0, note: r.str("note")?,
+    })
+  }
+  Ok(out)
+}
+
+fn (r: Row) running() -> Bool { r.started_ms.is_some() && r.ended_ms.is_none() }
+
+fn (r: Row) how() -> Str { if r.note != "" { r.note } else { "exit code ${r.code}" } }
+
+fn line(r: Row, now: Int) -> Str {
+  let last = match (r.started_ms, r.ended_ms) {
+    (Some(s), None) => "running for ${commands.ago(now - s)}"
+    (Some(s), Some(e)) => "${if r.code == 0 { "ok" } else { "FAILED (${r.how()})" }} ${commands.ago(now - e)} ago, took ${commands.ago(e - s)}"
+    _ => "never ran"
+  }
+  let due = if r.every_ms == 0 { r.next_ms } else { (r.started_ms ?? now) + r.every_ms }
+  let next = if r.paused { "paused" } else if r.asked || due <= now { "next: soon" } else { "next in ${commands.ago(due - now)}" }
+  "${r.name} (${r.runner}): ${last}, ${next}"
+}
+
+fn problems(st: store.Store) -> List[commands.Problem] ! Str uses (net.dial, fs, clock) {
+  let now = st.now_ms()
+  let all = rows(st)?
+  var out: List[commands.Problem] = []
+  for r in all {
+    // A failure stands until the job passes, also while it runs again.
+    if r.code != 0 && !r.paused { out.push(commands.Problem{key: "job:${r.name}", kind: "job-failed", agent: r.runner, text: "${r.name} failed on ${r.runner}: ${r.how()}"}) }
+  }
+  for s in st.query("SELECT name, seen_ms FROM schedule_runners WHERE seen_ms < ? ORDER BY name", [sql.int(now - SILENT_MS)])? {
+    let name = s.str("name").map_err(db_err)?
+    let n = all.filter(fn(r) { r.runner == name && !r.paused }).len()
+    if n > 0 { out.push(commands.Problem{key: "runner:${name}", kind: "runner-gone", agent: name, text: "nothing runs the ${n} job(s) of ${name} since ${commands.ago(now - s.int("seen_ms").map_err(db_err)?)}"}) }
+  }
+  Ok(out)
+}
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  if c.sub == "list" {
+    let l = rows(st)?
+    return Ok(if l.is_empty() { "no jobs\n" } else { l.map(fn(r) { line(r, now) + "\n" }).join("") })
+  }
+  if c.sub == "beat" {
+    let jobs = json.decode[List[Job]](c.args.str("jobs").bytes()) ?? e => return Err("--jobs: ${e}")
+    return Ok(json.encode(beat(st, c.who, jobs, c.args.str("running").split(",").filter(fn(s) { s != "" }))?).to_str_lossy() + "\n")
+  }
+  let name = c.args.arg("name")
+  let r = rows(st)?.find(fn(r) { r.name == name }) ?? {
+    // A runner repeats a report until it is taken: there is nothing left to do.
+    if c.sub == "ended" { return Ok("no job '${name}' any more\n") }
+    return Err("no job '${name}' (xw schedule list)")
+  }
+  if r.runner != c.who && !c.lead { return Err("job '${name}' is ${r.runner}'s") }
+  if c.sub == "ended" && r.runner != c.who { return Err("only ${r.runner} runs '${name}'") }
+  let (set, args) = match c.sub {
+    "pause" => ("paused = 1, asked = 0", [])
+    "resume" => ("paused = 0", [])
+    "now" => ("asked = 1", [])
+    // A run that was already counted as lost did end after all.
+    _ => ("ended_ms = ?, code = ?, note = ?", [sql.int(now), sql.int(c.args.int("code")), sql.str(commands.clip(c.args.str("note"), 200))])
+  }
+  var all = args
+  all.push(sql.str(name))
+  st.tx(fn(tx: sql.Tx[fs]) -> () ! Str { let _ = tx.exec("UPDATE schedule SET ${set} WHERE name = ?", all).map_err(db_err)?; Ok(()) })?
+  Ok(line(rows(st)?.find(fn(r) { r.name == name }).or_err("no job '${name}'")?, now) + "\n")
+}
+
+/// Takes the runner's list of jobs and answers which to start now; those count
+/// as started, so two runners never both get one.
+fn beat(st: store.Store, runner: Str, jobs: List[Job], running: List[Str]) -> List[Str] ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  st.tx(fn(tx: sql.Tx[fs]) -> List[Str] ! Str {
+    let _ = tx.exec("INSERT INTO schedule_runners VALUES (?1, ?2) ON CONFLICT DO UPDATE SET seen_ms = ?2", [sql.str(runner), sql.int(now)]).map_err(db_err)?
+    let _ = tx.exec("DELETE FROM schedule WHERE runner = ? AND name NOT IN (SELECT value FROM json_each(?)) AND name NOT IN (SELECT value FROM json_each(?))", [sql.str(runner), sql.json(jobs.map(fn(j) { j.name })), sql.json(running)]).map_err(db_err)?
+    // Started once, but its runner does not know of it: the runner was restarted.
+    let _ = tx.exec("UPDATE schedule SET ended_ms = ?, code = -1, note = 'its runner ended before it did' WHERE runner = ? AND started_ms IS NOT NULL AND ended_ms IS NULL AND name NOT IN (SELECT value FROM json_each(?))", [sql.int(now), sql.str(runner), sql.json(running)]).map_err(db_err)?
+    let known = read_all(tx.query("SELECT * FROM schedule", []).map_err(db_err)?).map_err(db_err)?
+    var start: List[Str] = []
+    for j in jobs {
+      if !commands.is_agent_name(j.name) { return Err("'${j.name}' is not a job's name (a-z, 0-9, - and _)") }
+      let old = known.find(fn(r) { r.name == j.name })
+      let due = match old {
+        Some(r) => {
+          if r.runner != runner { return Err("${r.runner} already runs a job '${j.name}'") }
+          let time = if j.every_ms == 0 { j.slot_ms > r.slot_ms } else { r.started_ms.map(fn(s) { now - s >= j.every_ms }) ?? true }
+          !r.running() && (r.asked || (time && !r.paused))
+        }
+        // A new job with fixed times waits for the next of them.
+        None => j.every_ms != 0
+      }
+      // A job that still runs at its next time starts late; a paused one skips it.
+      let skip = due || (old.map(fn(r) { r.paused }) ?? true)
+      let _ = tx.exec("""
+        INSERT INTO schedule (name, runner, every_ms, slot_ms, next_ms, started_ms) VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?6 THEN ?7 END)
+        ON CONFLICT (name) DO UPDATE SET every_ms = ?3, next_ms = ?5, slot_ms = CASE WHEN ?8 THEN ?4 ELSE slot_ms END,
+          started_ms = CASE WHEN ?6 THEN ?7 ELSE started_ms END, ended_ms = CASE WHEN ?6 THEN NULL ELSE ended_ms END, asked = CASE WHEN ?6 THEN 0 ELSE asked END
+      """, [sql.str(j.name), sql.str(runner), sql.int(j.every_ms), sql.int(j.slot_ms), sql.int(j.next_ms), sql.int(if due { 1 } else { 0 }), sql.int(now), sql.int(if skip { 1 } else { 0 })]).map_err(db_err)?
+      if due { start.push(j.name) }
+    }
+    Ok(start)
+  })
+}

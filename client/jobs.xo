@@ -1,0 +1,70 @@
+// The schedule file of the machine that runs the jobs.
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/schedule
+use std/json
+use std/time
+
+/// `{"jobs": [...]}`.
+struct File {
+  jobs: List[Spec]
+} derive Json
+
+/// One job: `every` ("30m"), or `at` (["05:00", "17:00"], local time).
+pub struct Spec {
+  pub name: Str
+  /// The program and its arguments; no shell.
+  pub run: List[Str]
+  pub every: Str = ""
+  pub at: List[Str] = []
+  /// Where it runs ("": where the runner was started).
+  pub dir: Str = ""
+  /// When it is stopped.
+  pub timeout: Str = "1h"
+} derive Json
+
+fn span(s: Str) -> Duration ! Str {
+  let d = Duration.parse(s) ?? _ => return Err("'${s}' is not a time span like 30m or 8h")
+  if d < 1s { Err("'${s}' is under a second") } else { Ok(d) }
+}
+
+/// The jobs in `text`; every mistake is an error, for a job that silently never
+/// runs is worse than a runner that does not start.
+pub fn parse_jobs(text: Bytes) -> List[Spec] ! Str {
+  let f = json.decode[File](text) ?? e => return Err("${e}")
+  var seen: List[Str] = []
+  for j in f.jobs {
+    if !commands.is_agent_name(j.name) { return Err("'${j.name}' is not a job's name (a-z, 0-9, - and _)") }
+    if seen.contains(j.name) { return Err("${j.name} is there twice") }
+    seen.push(j.name)
+    if j.run.is_empty() || j.run[0] == "" { return Err("${j.name}: nothing to run") }
+    if (j.every == "") == j.at.is_empty() { return Err("${j.name}: give either every or at") }
+    let _ = span(j.timeout).map_err(fn(e) { "${j.name}: timeout ${e}" })?
+    if j.every != "" { let _ = span(j.every).map_err(fn(e) { "${j.name}: every ${e}" })? }
+    for t in j.at { let _ = time.parse("2000-01-01 ${t}", "{year}-{month}-{day} {hour}:{minute}", time.utc()) ?? _ => return Err("${j.name}: '${t}' is not a time like 05:00") }
+  }
+  Ok(f.jobs)
+}
+
+/// The last of the local times `at` that is not after `now`, and the next.
+pub fn slots(now: Time, zone: time.Zone, at: List[Str]) -> (Int, Int) {
+  let t0 = now.unix_millis()
+  var last = 0
+  var next = 0
+  for day in [-1, 0, 1, 2] {
+    let date = time.format(now + Duration.from_secs_int(86_400 * day), zone, "{year}-{month}-{day}")
+    for m in at {
+      // A time that a clock change skips does not exist on that day.
+      let t = (time.parse("${date} ${m}", "{year}-{month}-{day} {hour}:{minute}", zone) ?? _ => continue).unix_millis()
+      if t <= t0 && t > last { last = t }
+      if t > t0 && (next == 0 || t < next) { next = t }
+    }
+  }
+  (last, next)
+}
+
+/// What the server is told about `j`: never its command.
+pub fn as_job(j: Spec, now: Time, zone: time.Zone) -> schedule.Job {
+  if j.every != "" { return schedule.Job{name: j.name, every_ms: (Duration.parse(j.every) ?? _ => 1h).millis(), slot_ms: 0, next_ms: 0} }
+  let (last, next) = slots(now, zone, j.at)
+  schedule.Job{name: j.name, every_ms: 0, slot_ms: last, next_ms: next}
+}

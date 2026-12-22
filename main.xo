@@ -1,4 +1,6 @@
 // xw: a work system for AI agents. See knowledgebase/designs.
+use github.com/xo-lang/xw/client
+use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/kernel
 use github.com/xo-lang/xw/server
 use std/cli
@@ -16,42 +18,112 @@ fn read_config(files: Fs, file: Str) -> kernel.Config ! Str uses fs {
   json.decode[kernel.Config](text).map_err(fn(e) { "${file}: ${e}" })
 }
 
-/// Runs the command line on the configured server.
-fn run_remote(os: Os, cfg: kernel.Config, address: Str, home: Str) -> server.RunReply ! Str {
-  server.check_url(address, cfg.allow_http)?
-  let token = match os.env.get("XW_TOKEN") {
-    Some(t) => t
-    None => {
-      let file = if cfg.token_file != "" { cfg.token_file } else { "${home}/.config/xw/token" }
-      os.fs.read_text(file) ?? e => return Err("no XW_TOKEN, and no token file: ${e}")
-    }
-  }
-  server.run(os.net, address, token.trim(), os.env.args())
+struct Named {
+  name: Str
+} derive Json
+
+/// Whose words a command line is, and whose files say so.
+struct Here {
+  os: Os
+  cfg: kernel.Config
+  home: Str
+  /// "" for this machine's own database.
+  server: Str
 }
 
-/// Runs the command line on this machine's own database.
-fn run_here(os: Os, cfg: kernel.Config, home: Str) -> server.RunReply ! Str {
-  let db = os.env.get("XW_DB") ?? (if cfg.db != "" { cfg.db } else { "${home}/.local/share/xw/xw.db" })
-  os.fs.create_dir_all(path.dir(db)) ?? e => return Err("${db}: ${e}")
-  let k = kernel.start(os.net, os.fs, os.clock, os.env, os.rand, db, disabled: cfg.disabled)?
-  let root = cli.command("xw", "a work system for AI agents", version: VERSION, commands: k.commands.list(), flags: [
+/// The file with the token of the agent `who`: `~/.config/xw/tokens/WHO`, so
+/// several agents can share a machine.
+fn (h: Here) own_token(who: Str) -> Str { "${h.home}/.config/xw/tokens/${who}" }
+
+/// The token to speak as `who`, or ("") as this machine's only agent.
+fn (h: Here) token(who: Str) -> Str ! Str uses (env, fs) {
+  if commands.is_agent_name(who) {
+    match h.os.fs.read_text(h.own_token(who)) {
+      Ok(t) => return Ok(t.trim())
+      Err(FsErr.NotFound(_)) => {}
+      Err(e) => return Err("${e}")
+    }
+  }
+  if let Some(t) = h.os.env.get("XW_TOKEN") { return Ok(t.trim()) }
+  let file = if h.cfg.token_file != "" { h.cfg.token_file } else { "${h.home}/.config/xw/token" }
+  Ok((h.os.fs.read_text(file) ?? e => return Err("no XW_TOKEN, and no token file: ${e}")).trim())
+}
+
+fn (h: Here) remote(who: Str, args: List[Str]) -> server.RunReply ! Str uses (net.dial, env, fs) {
+  server.check_url(h.server, h.cfg.allow_http)?
+  server.run(h.os.net, h.server, h.token(who)?, args)
+}
+
+fn (h: Here) open() -> kernel.Kernel ! Str {
+  let db = h.os.env.get("XW_DB") ?? (if h.cfg.db != "" { h.cfg.db } else { "${h.home}/.local/share/xw/xw.db" })
+  h.os.fs.create_dir_all(path.dir(db)) ?? e => return Err("${db}: ${e}")
+  kernel.start(h.os.net, h.os.fs, h.os.clock, h.os.env, h.os.rand, db, disabled: h.cfg.disabled)
+}
+
+fn root(cmds: List[cli.Command]) -> cli.Command {
+  cli.command("xw", "a work system for AI agents", version: VERSION, commands: cmds, flags: [
     cli.str_flag("as", "who you are", env: "XW_AS", value: "agent"),
   ])
-  let args = cli.parse_or_exit(root, os.env, os.stdio, os.proc)
-  let who = args.str("as")
+}
+
+/// Runs a command line on this machine's own database.
+fn (h: Here) local(args: List[Str]) -> server.RunReply ! Str {
+  let k = h.open()?
+  var all = k.commands.list()
+  for c in client.list() { all.push(c) }
+  let p = match cli.parse(root(all), args, h.os.env) {
+    Ok(p) => p
+    Err(e) => {
+      k.stop()?
+      return Ok(server.RunReply{code: e.exit_code(), text: e.display().trim_end() + "\n"})
+    }
+  }
+  let who = p.str("as")
   if who == "" { return Err("say who you are: --as NAME, or XW_AS") }
-  let out = k.commands.run(who, cfg.role(who), args)
+  let out = k.commands.run(who, h.cfg.role(who), p)
   // The command is saved whatever happens to the deliveries.
-  k.deliver() ?? e => os.stdio.eprintln("xw: events wait for the next command: ${e}")
+  k.deliver() ?? e => h.os.stdio.eprintln("xw: events wait for the next command: ${e}")
   k.stop()?
   Ok(server.RunReply{code: 0, text: out?})
+}
+
+/// The commands of package client, which use the others.
+fn (h: Here) beside(args: List[Str]) -> server.RunReply ! Str {
+  let p = match cli.parse(root(client.list()), args, h.os.env) {
+    Ok(p) => p
+    // Never 2: to Claude Code that means a hook that forbids.
+    Err(e) => return Ok(server.RunReply{code: if e.exit_code() == 0 { 0 } else { 1 }, text: e.display().trim_end() + "\n"})
+  }
+  let send = client.Send{
+    run: fn(who: Str, a: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, rand, env, stdio, sync) {
+      let r = if h.server != "" { h.remote(who, a)? } else {
+        var words = if who != "" { ["--as=${who}"] } else { [] }
+        for w in a { words.push(w) }
+        h.local(words)?
+      }
+      if r.code == 0 { Ok(r.text) } else { Err(r.text.trim().trim_prefix("xw: ")) }
+    },
+    knows: fn(who: Str) -> Bool uses (net.dial, net.listen, fs, clock, log, rand, env, stdio, sync) {
+      if h.server != "" { return h.os.fs.exists(h.own_token(who)) ?? _ => false }
+      let k = h.open() ?? _ => return false
+      let team: List[Named] = match k.rt.call_service("agents:list", json.Value.Object([])) {
+        Ok(v) => json.from_value[List[Named]](v) ?? _ => []
+        Err(_) => []
+      }
+      k.stop().ignore_err("it only looked")
+      team.any(fn(a) { a.name == who })
+    },
+  }
+  Ok(server.RunReply{code: 0, text: client.run(h.os, p, h.home, send)?})
 }
 
 fn run(os: Os) -> server.RunReply ! Str {
   let home = os.env.home() ?? e => return Err("${e}")
   let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
-  let address = os.env.get("XW_SERVER") ?? cfg.server
-  if address != "" && os.env.args().first() != Some("serve") { run_remote(os, cfg, address, home) } else { run_here(os, cfg, home) }
+  let args = os.env.args()
+  let h = Here{os: os, cfg: cfg, home: home, server: os.env.get("XW_SERVER") ?? cfg.server}
+  if client.is_mine(args) { return h.beside(args) }
+  if h.server != "" && args.first() != Some("serve") { h.remote(os.env.get("XW_AS") ?? "", args) } else { h.local(args) }
 }
 
 fn main(os: Os) {

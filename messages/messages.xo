@@ -24,6 +24,12 @@ CREATE INDEX messages_unread ON messages (recipient, id) WHERE read_ms IS NULL;
 CREATE INDEX messages_thread ON messages (thread, id);
 """
 
+const ABOUT = """
+-- +goose Up
+ALTER TABLE messages ADD COLUMN about TEXT NOT NULL DEFAULT '';
+CREATE INDEX messages_about ON messages (about) WHERE read_ms IS NULL AND about <> '';
+"""
+
 /// The longest body, in bytes.
 pub const MAX_BODY = 8000
 
@@ -38,6 +44,8 @@ pub struct Message {
   /// When its recipient's harness took it, and when it was marked read.
   pub delivered_ms: Int?
   pub read_ms: Int?
+  /// `task:N` or `decision:N` when it only tells of one, else "".
+  pub about: Str
 } derive Json
 
 pub struct Messages {
@@ -46,7 +54,8 @@ pub struct Messages {
 
 /// The `messages` plugin. Besides what agents send, it tells them about a task
 /// they were given, a decision they must confirm, and an answer to a question.
-/// It works without the plugins those come from.
+/// The first two are marked read by themselves, once the agent takes the task or
+/// confirms the decision. It works without the plugins those come from.
 pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
   ambient.PluginSpec{
     name: "messages",
@@ -59,25 +68,39 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         },
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:import"},
+        ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "cmd:msg"},
       ],
-      listens: ["tasks.assigned", "decisions.made", "asks.answered"],
+      listens: ["tasks.assigned", "tasks.state", "decisions.made", "decisions.confirmed", "asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("messages", [("00001_messages.sql", SCHEMA)])?
+      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT)])?
       let m = Messages{store: st}
       bus.subscribe(ctx, "tasks.assigned", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ev.payload
-        let _ = insert(tx, m.store.now_ms(), ambient.get_str(p, "by"), ambient.get_str(p, "agent"), "task #${ambient.get_int(p, "id", 0)} is yours: ${ambient.get_str(p, "title")}", 0)?
+        let about = "task:${ambient.get_int(p, "id", 0)}"
+        // It may have been someone else's until now.
+        settle(tx, m.store.now_ms(), about)?
+        let _ = insert(tx, m.store.now_ms(), ambient.get_str(p, "by"), ambient.get_str(p, "agent"), "task #${ambient.get_int(p, "id", 0)} is yours: ${ambient.get_str(p, "title")}", 0, about: about)?
         Ok(())
       })?
+      bus.subscribe(ctx, "tasks.state", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        if ambient.get_str(ev.payload, "state") == "assigned" { return Ok(()) }
+        settle(tx, m.store.now_ms(), "task:${ambient.get_int(ev.payload, "id", 0)}")
+      })?
+      bus.subscribe(ctx, "decisions.confirmed", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        settle(tx, m.store.now_ms(), "decision:${ambient.get_int(ev.payload, "id", 0)}", agent: ambient.get_str(ev.payload, "agent"))
+      })?
+      let _ = ctx.provide_fn("inbox:messages", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(m.inbox(ambient.get_str(v, "agent"), mark: true)?.map(item)))
+      })
       for (topic, say) in [
-        ("decisions.made", fn(n: Notice) -> Str { "decision #${n.id}: ${n.text}\n(confirm it: xw ack ${n.id})" }),
+        ("decisions.made", fn(n: Notice) -> Str { "decision #${n.id}: ${n.text}" }),
         ("asks.answered", fn(n: Notice) -> Str { "question #${n.id} is answered: ${n.answer}\n(it was: ${n.text})" }),
       ] {
         bus.subscribe(ctx, topic, fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
           let n = json.from_value[Notice](ev.payload) ?? e => return Err("${topic}: ${e}")
-          for a in n.agents { let _ = insert(tx, m.store.now_ms(), n.by, a, say(n), 0)? }
+          for a in n.agents { let _ = insert(tx, m.store.now_ms(), n.by, a, say(n), 0, about: if topic == "decisions.made" { "decision:${n.id}" } else { "" })? }
           Ok(())
         })?
       }
@@ -157,7 +180,7 @@ fn text(ms: List[Message], now: Int) -> Str {
   out
 }
 
-const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms"
+const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms, about"
 
 fn read(r: sql.Row) -> Message ! sql.SqlErr {
   Ok(Message{
@@ -169,6 +192,7 @@ fn read(r: sql.Row) -> Message ! sql.SqlErr {
     body: r.str("body")?,
     delivered_ms: r.int_opt("delivered_ms")?,
     read_ms: r.int_opt("read_ms")?,
+    about: r.str("about")?,
   })
 }
 
@@ -178,13 +202,30 @@ fn read_all(rows: List[sql.Row]) -> List[Message] ! Str {
   Ok(out)
 }
 
-fn insert(tx: sql.Tx[fs], now: Int, from: Str, to: Str, body: Str, thread: Int) -> Int ! Str uses (net.dial, fs) {
+fn insert(tx: sql.Tx[fs], now: Int, from: Str, to: Str, body: Str, thread: Int, about: Str = "") -> Int ! Str uses (net.dial, fs) {
   let bad = fn(e: sql.SqlErr) -> Str { "messages: ${e}" }
-  let id = tx.query_one("INSERT INTO messages (at_ms, thread, sender, recipient, body) VALUES (?, ?, ?, ?, ?) RETURNING id", [
-    sql.int(now), sql.int(thread), sql.str(from), sql.str(to), sql.str(body),
+  let id = tx.query_one("INSERT INTO messages (at_ms, thread, sender, recipient, body, about) VALUES (?, ?, ?, ?, ?, ?) RETURNING id", [
+    sql.int(now), sql.int(thread), sql.str(from), sql.str(to), sql.str(body), sql.str(about),
   ]).map_err(bad)?.int("id").map_err(bad)?
   if thread == 0 { let _ = tx.exec("UPDATE messages SET thread = id WHERE id = ?", [sql.int(id)]).map_err(bad)? }
   Ok(id)
+}
+
+/// Marks read what tells of something that is settled: for `agent`, or ("") for
+/// everyone.
+fn settle(tx: sql.Tx[fs], now: Int, about: Str, agent: Str = "") -> () ! Str uses (net.dial, fs) {
+  let _ = tx.exec("UPDATE messages SET read_ms = ?1, delivered_ms = coalesce(delivered_ms, ?1) WHERE about = ?2 AND read_ms IS NULL AND (?3 = '' OR recipient = ?3)", [sql.int(now), sql.str(about), sql.str(agent)]) ?? e => return Err("messages: ${e}")
+  Ok(())
+}
+
+/// A message with what to do about it.
+fn item(x: Message) -> commands.Item {
+  let next = match x.about.cut(":") {
+    Some(("task", id)) => "take it: xw task ack ${id}"
+    Some(("decision", id)) => "confirm it: xw ack ${id}"
+    _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
+  }
+  commands.Item{key: "m${x.id}", text: "message #${x.id} from ${x.sender}: ${x.body}\n  (${next})"}
 }
 
 /// Sends a message and returns its number. `reply` is a message `from` sent

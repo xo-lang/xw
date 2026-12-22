@@ -1,0 +1,202 @@
+use std/json
+use std/sql
+
+test "a session hears each thing once, and is sent on to its next task" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "hook")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let _ = go("lead", "agent set ann")?
+  let _ = go("lead", "task add ann --ok fix the build")?
+  let _ = go("lead", "decide --to ann no force pushes")?
+  let _ = go("bob", "msg send ann hello")?
+  let hello = go("ann", "hook start --harness claude --session s1")?
+  for part in ["task #1 is yours: fix the build", "xw task ack 1", "decision #1: no force pushes", "xw ack 1", "from bob: hello", "--reply 3"] { expect((part, hello.contains(part))) == (part, true) }
+  expect(go("ann", "hook prompt --harness claude --session s1")) == Ok("")
+  expect(go("ann", "hook tool --harness claude --session s1")) == Ok("")
+  // Taking the task and confirming the decision settle their messages.
+  let _ = go("ann", "task ack 1")?
+  let _ = go("ann", "ack 1")?
+  expect(go("ann", "msg inbox")?.lines().len()) == 1
+  // About to stop: there is work, said once; then it may stop.
+  let stop = json.parse_value(go("ann", "hook stop --harness claude --session s1")?)?
+  expect(stop.get("decision")) == Some(json.Value.Str("block"))
+  let _ = go("lead", "task title 1 fix it all")?
+  expect(go("ann", "hook stop --harness claude --session s1")) == Ok("")
+  expect(go("ann", "sessions")?.starts_with("ann: idle 0s (claude s1)")) == true
+  // A message in the middle of work arrives with the next tool.
+  let _ = go("bob", "msg send ann look at \"this\"")?
+  let tool = json.parse_value(go("ann", "hook tool --harness claude --session s1")?)?
+  expect(json.encode(tool).to_str_lossy().contains("PostToolUse")) == true
+  let _ = go("bob", "msg send ann last one")?
+  // A stop that follows a prevented one is never prevented, and loses nothing.
+  expect(go("ann", "hook stop --again --harness claude --session s1")) == Ok("")
+  expect(go("ann", "hook prompt --harness claude --session s1")?.contains("last one")) == true
+  // After its context was cleared, it hears all that is open again.
+  expect(go("ann", "hook start --harness claude --session s1")?.contains("last one")) == true
+  // Paused: no next task, but the reason.
+  let _ = go("lead", "agent mode ann paused")?
+  let paused = go("ann", "hook stop --harness claude --session s1")?
+  expect((paused.contains("you are paused"), paused.contains("your next task"))) == (true, false)
+  // Hxo gets plain text before a turn, and its stops are only noted.
+  expect(go("ann", "hook prompt --harness hxo --session h1")?.starts_with("xw, for ann")) == true
+  expect(go("ann", "hook stop --harness hxo --session h1")) == Ok("")
+  let _ = go("ann", "hook end --harness claude --session s1")?
+  expect(go("ann", "sessions")?.contains("s1")) == false
+  expect(go("ann", "hook start --harness vim --session s1")) == Err("no harness 'vim'")
+  k.stop()?
+}
+
+test "what is too long for one answer comes at the next step" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "long")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, words: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, words) }
+  for i in 1..=4 { let _ = go("bob", ["msg", "send", "ann", "${i}" + "é".repeat(1900)])? }
+  let hook = ["hook", "prompt", "--harness=hxo", "--session=h"]
+  let a = go("ann", hook)?
+  let b = go("ann", hook)?
+  let marks = fn(s: Str) -> List[Int] { [1, 2, 3, 4].filter(fn(i) { s.contains("bob: ${i}é") }) }
+  expect((marks(a), marks(b))) == ([1, 2], [3, 4])
+  expect(a.len() < 10_000) == true
+  k.stop()?
+}
+
+test "alerts come, are resolved, and clear" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "alert")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  // Moves everything that happened so far into the past.
+  let hours = fn(n: Int) -> () ! Str uses (net.dial, fs, sync) {
+    let ms = n * 3_600_000
+    k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      for q in ["UPDATE tasks SET updated_ms = updated_ms - ${ms}", "UPDATE sessions SET since_ms = since_ms - ${ms}, seen_ms = seen_ms - ${ms}", "UPDATE decisions SET at_ms = at_ms - ${ms}", "UPDATE alerts SET first_ms = first_ms - ${ms}, resolved_ms = resolved_ms - ${ms}, cleared_ms = cleared_ms - ${ms}"] {
+        let _ = tx.exec(q) ?? e => return Err("${e}")
+      }
+      Ok(())
+    })
+  }
+  let _ = go("lead", "agent set ann")?
+  let _ = go("lead", "task add ann --ok wait for parts")?
+  let _ = go("lead", "decide --to ann no force pushes")?
+  let _ = go("ann", "hook start --harness claude --session s1")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  // Nobody can be late while away.
+  hours(1)?
+  expect(go("lead", "alerts")?.contains("untaken")) == false
+  let _ = go("ann", "hook prompt --harness claude --session s1")?
+  let late = go("lead", "alerts")?
+  expect(late.contains("untaken, 0s: ann has not taken #1 wait for parts for 1h00m")) == true
+  expect(late.contains("unconfirmed, 0s: decision #1 waits for ann since 1h00m: no force pushes")) == true
+  let _ = go("ann", "ack 1")?
+  let _ = go("ann", "task block 1 no parts")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  hours(3)?
+  let blocked = go("lead", "alerts")?
+  expect(blocked.contains("#1 wait for parts (ann) is blocked for 3h00m: no parts")) == true
+  let id = blocked[1..(blocked.find(" ") ?? 1)]
+  // A lead hears of it once in its context; an agent never.
+  expect(go("lead", "hook prompt --harness claude --session l1")?.contains("alert #${id} blocked")) == true
+  expect(go("lead", "hook prompt --harness claude --session l1")) == Ok("")
+  expect(go("ann", "hook prompt --harness claude --session s1")?.contains("alert")) == false
+  expect(go("ann", "alert resolve ${id} x")) == Err("only a lead resolves alerts")
+  let _ = go("lead", "alert resolve ${id} parts are ordered")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  expect(go("lead", "alerts --all")?.contains("(resolved: lead: parts are ordered)")) == true
+  // It ends and comes back within a week: still dealt with. Later it is news.
+  let _ = go("ann", "task queue 1")?
+  expect(go("lead", "alerts --all")) == Ok("no alerts\n")
+  let _ = go("ann", "task block 1 no parts")?
+  hours(3)?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  let _ = go("ann", "task queue 1")?
+  let _ = go("lead", "alerts")?
+  let _ = go("ann", "task block 1 no parts")?
+  hours(200)?
+  expect(go("lead", "alerts")?.contains("blocked")) == true
+  let _ = go("ann", "task queue 1")?
+  // Idle with work waiting.
+  let _ = go("ann", "hook stop --again --harness claude --session s1")?
+  hours(1)?
+  expect(go("lead", "alerts")?.contains("ann is idle for 1h00m, and #1 wait for parts waits")) == true
+  let _ = go("lead", "agent mode ann paused")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  // A script's alert stands until it is cleared, and cannot pose as a check's.
+  let _ = go("ann", "alert raise disk nearly full")?
+  let _ = go("ann", "alert raise disk full")?
+  let raised = go("lead", "alerts")?
+  expect((raised.contains("disk, 0s: full (raised by ann)"), raised.lines().len())) == (true, 1)
+  expect(go("bob", "alert clear disk")) == Ok("disk was not raised by you\n")
+  expect(go("ann", "alert clear disk")) == Ok("disk is cleared\n")
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  k.stop()?
+}
+
+test "a job starts when due, once, and its failure stands until it passes" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "sched")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, words: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, words) }
+  let beat = fn(who: Str, slot: Int, running: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    go(who, ["schedule", "beat", "--jobs=[{\"name\":\"often\",\"every_ms\":3600000,\"slot_ms\":0,\"next_ms\":0},{\"name\":\"daily\",\"every_ms\":0,\"slot_ms\":${slot},\"next_ms\":99}]", "--running=${running}"])
+  }
+  // A job with a period starts at once, one with fixed times at its next time.
+  expect(beat("mac", 10, "")) == Ok("[\"often\"]\n")
+  expect(beat("mac", 10, "often")) == Ok("[]\n")
+  expect(beat("mac", 20, "often")) == Ok("[\"daily\"]\n")
+  expect(beat("mac", 20, "often,daily")) == Ok("[]\n")
+  expect(beat("other", 20, "")) == Err("mac already runs a job 'often'")
+  let _ = go("mac", ["schedule", "ended", "often", "--code=3"])?
+  expect(go("lead", ["alerts"])?.contains("job-failed, 0s: often failed on mac: exit code 3")) == true
+  expect(go("bob", ["schedule", "now", "often"])) == Err("job 'often' is mac's")
+  expect(go("lead", ["schedule", "ended", "often", "--code=0"])) == Err("only mac runs 'often'")
+  let _ = go("lead", ["schedule", "now", "often"])?
+  // Its time comes again while it runs: it starts late, not twice.
+  expect(beat("mac", 30, "daily")) == Ok("[\"often\"]\n")
+  expect(go("lead", ["alerts"])?.contains("job-failed")) == true
+  let _ = go("mac", ["schedule", "ended", "often", "--code=0"])?
+  expect(go("lead", ["alerts"])) == Ok("no alerts\n")
+  let _ = go("mac", ["schedule", "ended", "daily", "--code=0"])?
+  expect(beat("mac", 30, "")) == Ok("[\"daily\"]\n")
+  // The runner came back and does not know of it.
+  expect(beat("mac", 30, "")) == Ok("[]\n")
+  expect(go("lead", ["schedule", "list"])?.contains("daily (mac): FAILED (its runner ended before it did)")) == true
+  // A paused job skips its times.
+  let _ = go("lead", ["schedule", "pause", "daily"])?
+  expect(beat("mac", 40, "")) == Ok("[]\n")
+  let _ = go("lead", ["schedule", "resume", "daily"])?
+  expect(beat("mac", 40, "")) == Ok("[]\n")
+  expect(beat("mac", 50, "")) == Ok("[\"daily\"]\n")
+  // Silence is an alert.
+  k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { let _ = tx.exec("UPDATE schedule_runners SET seen_ms = seen_ms - 3600000") ?? e => return Err("${e}"); Ok(()) })?
+  expect(go("lead", ["alerts"])?.contains("nothing runs the 2 job(s) of mac since 1h00m")) == true
+  let _ = go("ann", ["ask", "ship", "it?"])?
+  let _ = go("ann", ["task", "add", "ann", "test it"])?
+  let status = go("lead", ["status"])?
+  for part in ["alerts:\n", "questions:\n  #1 for the owner, from ann 0s ago: ship it?\n", "schedule:\n  daily (mac): running for 0s", "agents:\n  ann: away, 1 open\n"] { expect((part, status.contains(part))) == (part, true) }
+  // A job that left the file is forgotten once it has ended; its report is taken.
+  let _ = go("mac", ["schedule", "beat", "--jobs=[]", "--running=daily"])?
+  expect(go("lead", ["schedule", "list"])?.lines().len()) == 1
+  let _ = go("mac", ["schedule", "ended", "daily", "--code=0"])?
+  let _ = go("mac", ["schedule", "beat", "--jobs=[]"])?
+  expect(go("lead", ["schedule", "list"])) == Ok("no jobs\n")
+  expect(go("mac", ["schedule", "ended", "daily", "--code=0"])) == Ok("no job 'daily' any more\n")
+  k.stop()?
+}
+
+test "every plugin can be left out" uses (clock, fs, net, log, env, rand) {
+  for off in PLUGINS {
+    let dir = temp(os.fs, os.clock, "off")?
+    defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+    let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db", disabled: [off])?
+    for line in ["task add ann x", "status", "alerts", "inbox", "hook stop --harness claude --session s"] {
+      match xw(k, os.env, "ann", line.fields()) {
+        Ok(_) => {}
+        // Only a command of the plugin that is gone may be missing.
+        Err(e) => expect((off, line, e.starts_with("usage: "), e)) == (off, line, true, e)
+      }
+    }
+    k.stop()?
+  }
+}

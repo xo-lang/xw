@@ -66,11 +66,15 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "tasks:get", input: str(["id"])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "tasks:import"},
+        ambient.ServiceContract{name: "check:tasks"},
+        ambient.ServiceContract{name: "status:tasks"},
+        ambient.ServiceContract{name: "inbox:tasks", input: ambient.Shape.Fields(fields: [("agent", "str"), ("stop", "bool")])},
         ambient.ServiceContract{name: "cmd:task"},
         ambient.ServiceContract{name: "cmd:queue"},
       ],
       calls: [
         ambient.ServiceContract{name: "agents:list"},
+        ambient.ServiceContract{name: "sessions:list"},
         ambient.ServiceContract{name: "agents:start", input: ambient.Shape.Fields(fields: [("name", "str"), ("id", "int")])},
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
       ],
@@ -92,6 +96,11 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         Ok(json.to_value(t.queue(ambient.get_str(v, "agent"), ambient.get_bool(v, "done", false))?))
       })
       let _ = ctx.provide_fn("tasks:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { t.import_(v) })
+      let _ = ctx.provide_fn("check:tasks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(t.problems()?)) })
+      let _ = ctx.provide_fn("status:tasks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(t.status()?)) })
+      let _ = ctx.provide_fn("inbox:tasks", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(if ambient.get_bool(v, "stop", false) { t.next(ambient.get_str(v, "agent"))? } else { [] }))
+      })
       bus.subscribe(ctx, "decisions.made", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) { t.put_first(tx, ev) })?
       bus.subscribe(ctx, "agents.mode", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
         if ambient.get_str(ev.payload, "mode") != "paused" { return Ok(()) }
@@ -390,14 +399,17 @@ fn (t: Tasks[fx]) put_back(tx: sql.Tx[fs], agent: Str, by: Str) -> () ! Str uses
   Ok(())
 }
 
-/// Takes `tasks` and `log` rows into an empty plugin.
-fn (t: Tasks[fx]) import_(v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+/// Takes `tasks` and `log` rows into an empty plugin, and tells the agents about
+/// the tasks they have not taken yet.
+fn (t: Tasks[fx]) import_(v: json.Value) -> json.Value ! Str uses (net.dial, fs, clock, sync) {
   t.store.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
     let some = tx.query("SELECT 1 FROM tasks LIMIT 1") ?? e => return Err("tasks: ${e}")
     if !some.is_empty() { return Err("tasks: there are tasks already") }
     let data = [sql.str(v.encode())]
     exec(tx, "INSERT INTO tasks (id, agent, pos, title, state, kind, reason, goal, ask, ok_by, sha, created_by, created_ms, updated_ms, done_ms) SELECT value->>'id', value->>'agent', value->>'pos', value->>'title', value->>'state', value->>'kind', value->>'reason', value->>'goal', value->>'ask', value->>'ok_by', value->>'sha', value->>'created_by', value->>'created_ms', value->>'updated_ms', value->>'done_ms' FROM json_each(?, '$.tasks')", data)?
     exec(tx, "INSERT INTO tasks_log (task_id, at_ms, by, state, note) SELECT value->>'task_id', value->>'at_ms', value->>'by', value->>'state', value->>'note' FROM json_each(?, '$.log')", data)?
+    let waiting = tx.query("SELECT ${COLS} FROM tasks WHERE state = 'assigned' ORDER BY id") ?? e => return Err("tasks: ${e}")
+    for x in read_all(waiting)? { t.tell(tx, "tasks.assigned", x, if x.created_by == "" { "import" } else { x.created_by }, [])? }
     Ok(ambient.jbool(true))
   })
 }

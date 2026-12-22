@@ -1,0 +1,109 @@
+// What `xw alerts` and `xw status` learn from the queues.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/json
+
+const UNTAKEN_MS = 900_000
+const BLOCKED_MS = 7_200_000
+const IDLE_MS = 1_800_000
+/// The states of a task that its agent could start now.
+const READY = ["queued", "assigned", "acked"]
+
+/// How `agents:list` says an agent works.
+struct Mode {
+  name: Str
+  mode: Str
+  retired: Bool
+} derive Json
+
+fn (t: Tasks[fx]) sessions() -> List[commands.Session] ! Str uses (sync, fx) {
+  if !t.ctx.has_service("sessions:list") { return Ok([]) }
+  json.from_value[List[commands.Session]](t.ctx.call_service("sessions:list", ambient.jobj([]))?).map_err(fn(e) { "sessions:list: ${e}" })
+}
+
+fn (t: Tasks[fx]) modes() -> List[Mode] ! Str uses (sync, fx) {
+  if !t.ctx.has_service("agents:list") { return Ok([]) }
+  json.from_value[List[Mode]](t.ctx.call_service("agents:list", ambient.jobj([]))?).map_err(fn(e) { "agents:list: ${e}" })
+}
+
+fn mode_of(modes: List[Mode], agent: Str) -> Str {
+  modes.find(fn(m) { m.name == agent }).map(fn(m) { if m.retired { "retired" } else { m.mode } }) ?? "continuous"
+}
+
+/// The task an agent that is about to stop could do next: none while one of its
+/// tasks runs, and none when its mode says to stop.
+fn (t: Tasks[fx]) next(agent: Str) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let mine = t.queue(agent)?
+  if mine.any(fn(x) { ["working", "gating"].contains(x.state) }) || mode_of(t.modes()?, agent) != "continuous" { return Ok([]) }
+  let team = t.team()?
+  match mine.find(fn(x) { READY.contains(x.state) && !off_charter(x, team) }) {
+    Some(x) => Ok([commands.Item{key: "next:${x.id}", text: "your next task is #${x.id}: ${x.title}\n  (start it: xw task start ${x.id})"}])
+    None => Ok([])
+  }
+}
+
+fn (t: Tasks[fx]) problems() -> List[commands.Problem] ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let now = t.store.now_ms()
+  let team = t.team()?
+  let live = t.sessions()?
+  let open = t.queue()?
+  let modes = t.modes()?
+  var out: List[commands.Problem] = []
+  for x in open {
+    let what = "#${x.id} ${commands.clip(x.title, 100)}"
+    let age = now - x.updated_ms
+    // An agent that is away cannot take a task: only one at work is late.
+    if x.state == "assigned" && live.any(fn(s) { s.agent == x.agent && s.seen_ms > x.updated_ms + UNTAKEN_MS }) {
+      out.push(commands.Problem{key: "untaken:${x.id}:${x.agent}", kind: "untaken", agent: x.agent, text: "${x.agent} has not taken ${what} for ${commands.ago(age)}"})
+    }
+    // A task that waits for an open question is on the asks list instead.
+    if x.state == "blocked" && age > BLOCKED_MS && !t.waits(x)? {
+      out.push(commands.Problem{key: "blocked:${x.id}", kind: "blocked", agent: x.agent, text: "${what} (${x.agent}) is blocked for ${commands.ago(age)}: ${commands.clip(x.reason, 160)}"})
+    }
+    if off_charter(x, team) {
+      out.push(commands.Problem{key: "off-charter:${x.id}:${x.agent}", kind: "off-charter", agent: x.agent, text: "${what} serves none of ${x.agent}'s goals (allow it: xw task ok ${x.id})"})
+    }
+  }
+  for s in live {
+    if s.state != "idle" || now - s.since_ms < IDLE_MS || mode_of(modes, s.agent) != "continuous" { continue }
+    // Another session of the same agent may be at work.
+    if live.any(fn(o) { o.agent == s.agent && (o.state == "working" || o.since_ms > s.since_ms) }) { continue }
+    match open.find(fn(x) { x.agent == s.agent && READY.contains(x.state) }) {
+      Some(x) => out.push(commands.Problem{key: "idle:${s.agent}", kind: "idle", agent: s.agent, text: "${s.agent} is idle for ${commands.ago(now - s.since_ms)}, and #${x.id} ${commands.clip(x.title, 100)} waits"})
+      None => {}
+    }
+  }
+  Ok(out)
+}
+
+/// Whether the question `x` is blocked on is still open.
+fn (t: Tasks[fx]) waits(x: Task) -> Bool ! Str uses (sync, fx) {
+  let ask = x.ask ?? return Ok(false)
+  if !t.ctx.has_service("asks:get") { return Ok(true) }
+  Ok(ambient.get_bool(t.ctx.call_service("asks:get", ambient.jobj([("id", ambient.jint(ask))]))?, "open", false))
+}
+
+/// A line for each agent with work or a session: what it is doing.
+fn (t: Tasks[fx]) status() -> commands.Section ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let now = t.store.now_ms()
+  let live = t.sessions()?
+  let open = t.queue()?
+  var names: List[Str] = []
+  for n in open.map(fn(x) { x.agent }).sort() { if !names.contains(n) { names.push(n) } }
+  for s in live { if !names.contains(s.agent) { names.push(s.agent) } }
+  var lines: List[Str] = []
+  for n in names.sort() {
+    let mine = open.filter(fn(x) { x.agent == n })
+    let here = live.filter(fn(s) { s.agent == n }).sort_by(fn(s) { s.seen_ms }).last()
+    let state = match here {
+      Some(s) => "${s.state} ${commands.ago(now - s.since_ms)}"
+      None => "away"
+    }
+    let now_on = match mine.find(fn(x) { ["working", "gating"].contains(x.state) }) {
+      Some(x) => ", on #${x.id} ${commands.clip(x.title, 80)}"
+      None => ""
+    }
+    lines.push("${n}: ${state}, ${mine.len()} open${now_on}")
+  }
+  Ok(commands.Section{title: "agents", lines: lines})
+}

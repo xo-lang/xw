@@ -19,8 +19,11 @@ keeps running until this one is proven.
    tests; and `xw queue` in 6 ms with 3,000 tasks stored. The old system
    took 150 ms, but over the internet. Through a server on the same machine
    the new one takes 4 ms; compare again when it is hosted.
-3. The other plugins: work, clients, automation.
-4. An importer from the old database, rehearsed on a backup copy.
+3. The other plugins. Enough for step 5 since 2026-12-22: the work plugins,
+   `sessions`, `schedule`, `alerts` and `status`. Still to come: `jobs`,
+   `notify`, `claims`, `policy`, `mcp`, `web`.
+4. Done: an importer from the old database, rehearsed on that day's data
+   ([result](team-plugins.md)).
 5. Both systems side by side, this one read-only, with their output
    compared.
 6. The switch, in a quiet window, with the old system ready to return to.

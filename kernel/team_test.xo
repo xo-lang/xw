@@ -67,7 +67,7 @@ test "a decision reaches its agents, orders their tasks, and waits for each" use
   // 9 names no task, which is no reason to ignore the rest.
   expect(go("lead", "decide --to all --order 3,9,1 ship on friday")) == Ok("decision #1 for ann, bob\n")
   expect(go("ann", "queue ann")) == Ok("ann:\n  1. #3 [queued] three\n  2. #1 [queued] one\n  3. #2 [queued] two\n")
-  expect(go("ann", "msg inbox")?.contains("decision #1: ship on friday\n(confirm it: xw ack 1)")) == true
+  expect(go("ann", "msg inbox")?.contains("decision #1: ship on friday")) == true
   expect(go("cy", "msg inbox")) == Ok("no unread messages\n")
   expect(go("ann", "ack 1")) == Ok("decision #1 confirmed\n")
   expect(go("ann", "ack 1")) == Err("decision #1 is not waiting for you")

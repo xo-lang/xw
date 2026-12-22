@@ -1,0 +1,132 @@
+// `xw schedule-run`: runs the jobs of this machine's schedule file.
+use std/json
+use std/log
+use std/task
+use std/time
+
+/// The most a job's log holds, in bytes.
+const MAX_LOG = 20_000_000
+
+struct Ended {
+  name: Str
+  code: Int
+  note: Str
+}
+
+/// Starts the due jobs of `file` until asked to stop. `call` runs an xw command
+/// line. A job writes to `logs`/NAME.log; only its exit code goes to xw.
+pub fn run_jobs[e: Effects](os: Os, file: Str, logs: Str, beat: Duration, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, clock, env, proc, sync, log, e) {
+  let _ = read_jobs(os.fs, file)?
+  os.fs.create_dir_all(logs) ?? e => return Err("${e}")
+  let lock = (os.fs.try_lock("${logs}/.lock") ?? e => return Err("${e}")) ?? return Err("another runner uses ${logs}")
+  defer { lock.unlock() }
+  let zone = time.local(os.env) ?? e => return Err("${e}")
+  let running: Mutex[List[Str]] = Mutex.new([])
+  let ended: Mutex[List[Ended]] = Mutex.new([])
+  log.info("running jobs", {"file": file, "logs": logs})
+  scope s {
+    while !task.stop_requested() {
+      // A report that fails is sent again before anything else.
+      report(ended, running, call)
+      // The file is read each time; while it is broken, nothing new starts.
+      let specs = read_jobs(os.fs, file) ?? e => {
+        log.error("the schedule file", {"error": e})
+        pause(os.clock, beat)
+        continue
+      }
+      let names = due(specs, os.clock.now(), zone, running.with(fn(r) { r.join(",") }), call) ?? e => {
+        log.error("no answer about the schedule", {"error": e})
+        []
+      }
+      for n in names {
+        let j = specs.find(fn(j) { j.name == n }) ?? continue
+        running.with(fn(var r) { r.push(n) })
+        s.spawn(fn() {
+          let (code, note) = run_one(os, j, logs)
+          log.info("job ended", {"job": n, "code": code})
+          ended.with(fn(var l) { l.push(Ended{name: n, code: code, note: note}) })
+        })
+      }
+      pause(os.clock, beat)
+    }
+    // Asked to stop: run_one ends the jobs, and the last reports go out below.
+  }
+  report(ended, running, call)
+  Ok(())
+}
+
+fn read_jobs(files: Fs, file: Str) -> List[Spec] ! Str uses fs {
+  parse_jobs(files.read(file) ?? e => return Err("${e}")).map_err(fn(e) { "${file}: ${e}" })
+}
+
+/// Asks xw which of `specs` to start now.
+fn due[e: Effects](specs: List[Spec], now: Time, zone: time.Zone, running: Str, call: fn(List[Str]) -> Str ! Str uses e) -> List[Str] ! Str uses e {
+  let jobs = json.encode(specs.map(fn(j) { as_job(j, now, zone) })).to_str_lossy()
+  json.decode[List[Str]](call(["schedule", "beat", "--jobs=${jobs}", "--running=${running}"])?.bytes()).map_err(fn(e) { "${e}" })
+}
+
+fn pause(clock_: Clock, d: Duration) uses clock {
+  let until = clock_.now() + d
+  while !task.stop_requested() && clock_.now() < until { clock_.sleep(100ms) }
+}
+
+fn report[e: Effects](ended: Mutex[List[Ended]], running: Mutex[List[Str]], call: fn(List[Str]) -> Str ! Str uses e) uses (sync, log, e) {
+  for x in ended.with(fn(l) { l[..] }) {
+    match call(["schedule", "ended", x.name, "--code=${x.code}", "--note=${x.note}"]) {
+      Ok(_) => {}
+      Err(e) => {
+        log.error("a job's end is not reported yet", {"job": x.name, "error": e})
+        return
+      }
+    }
+    ended.with(fn(var l) { let _ = l.remove_at(0) })
+    running.with(fn(var r) { if let Some(i) = r.index_of(x.name) { let _ = r.remove_at(i) } })
+  }
+}
+
+/// Runs a job to its end or its timeout: its exit code, and why when it is not
+/// its own.
+fn run_one(os: Os, j: Spec, logs: Str) -> (Int, Str) uses (proc, fs, clock, sync) {
+  let out = os.fs.create("${logs}/${j.name}.log") ?? e => return (-1, "its log: ${e}")
+  defer { out.close().ignore_err("the log is only for reading") }
+  var c = os.proc.cmd(j.run[0], j.run[1..]).merge_stderr().new_group()
+  if j.dir != "" { c = c.dir(j.dir) }
+  let child = c.spawn() ?? e => return (-1, "it did not start: ${e}")
+  child.close_stdin()
+  let limit = os.clock.now() + (Duration.parse(j.timeout) ?? _ => 1h)
+  let done = Atomic.new(false)
+  let late = Atomic.new(false)
+  let stopped = Atomic.new(false)
+  scope s {
+    s.spawn(fn() {
+      while !done.get() {
+        if os.clock.now() >= limit || task.stop_requested() {
+          if os.clock.now() >= limit { late.set(true) } else { stopped.set(true) }
+          // The whole group: a job's own children must not outlive it.
+          child.kill_group().ignore_err("it may just have ended")
+          let hard = os.clock.now() + 5s
+          while !done.get() && os.clock.now() < hard { os.clock.sleep(50ms) }
+          child.kill_group("KILL").ignore_err("it may be gone")
+          return
+        }
+        os.clock.sleep(100ms)
+      }
+    })
+    s.spawn(fn() {
+      var size = 0
+      while let Some(b) = child.read(65_536) ?? _ => None {
+        size = size + b.len()
+        // Keep reading past the limit, or the job would wait for ever.
+        if size <= MAX_LOG { out.write(b).ignore_err("a full disk must not stop the job") }
+      }
+    })
+    let code = child.wait() ?? _ => -1
+    done.set(true)
+    // What it left behind would keep its output open.
+    child.kill_group("KILL").ignore_err("nothing is left")
+    child.set_read_deadline(os.clock, Some(os.clock.now() + 2s))
+    if late.get() { return (if code == 0 { -1 } else { code }, "stopped after ${j.timeout}") }
+    if stopped.get() { return (if code == 0 { -1 } else { code }, "stopped with its runner") }
+    (code, "")
+  }
+}

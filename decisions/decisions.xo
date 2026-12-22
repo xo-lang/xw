@@ -30,23 +30,26 @@ CREATE INDEX decisions_open ON decisions_agents (agent) WHERE acked_ms IS NULL;
 const MAX_TEXT = 7000
 
 /// The `decisions` plugin. The event `decisions.made` has `id`, `by`, `text`,
-/// `agents` (who must confirm it), and `order` (tasks to do first, in order).
+/// `agents` (who must confirm it), and `order` (tasks to do first, in order);
+/// `decisions.confirmed` has `id` and `agent`.
 pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
   ambient.PluginSpec{
     name: "decisions",
     contract: Some(ambient.PluginContract{
       provides: [
         ambient.ServiceContract{name: "decisions:import"},
+        ambient.ServiceContract{name: "check:decisions"},
         ambient.ServiceContract{name: "cmd:decide"},
         ambient.ServiceContract{name: "cmd:decisions"},
         ambient.ServiceContract{name: "cmd:ack"},
       ],
-      calls: [ambient.ServiceContract{name: "agents:list"}],
-      emits: ["decisions.made"],
+      calls: [ambient.ServiceContract{name: "agents:list"}, ambient.ServiceContract{name: "sessions:list"}],
+      emits: ["decisions.made", "decisions.confirmed"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("decisions", [("00001_decisions.sql", SCHEMA)])?
-      let _ = ctx.provide_fn("decisions:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, v) })
+      let _ = ctx.provide_fn("decisions:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, bus, ctx, v) })
+      let _ = ctx.provide_fn("check:decisions", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st, ctx)?)) })
       cmds.add(ctx, "decide", cli.command("decide", "record a decision and tell the agents it concerns (leads)", args: [cli.rest("text", "the decision", min: 1)], flags: [
         cli.str_flag("to", "who must confirm it: ann,bob or all", required: true),
         cli.str_flag("tasks", "the tasks it is about: 3,4"),
@@ -61,7 +64,9 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a decision's number")
         let now = st.now_ms()
         let done = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
-          Ok(!tx.query("UPDATE decisions_agents SET acked_ms = ? WHERE decision = ? AND agent = ? AND acked_ms IS NULL RETURNING agent", [sql.int(now), sql.int(id), sql.str(c.who)]).map_err(db_err)?.is_empty())
+          if tx.query("UPDATE decisions_agents SET acked_ms = ? WHERE decision = ? AND agent = ? AND acked_ms IS NULL RETURNING agent", [sql.int(now), sql.int(id), sql.str(c.who)]).map_err(db_err)?.is_empty() { return Ok(false) }
+          let _ = bus.publish(ctx, tx, "decisions.confirmed", ambient.jobj([("id", ambient.jint(id)), ("agent", ambient.jstr(c.who))]))?
+          Ok(true)
         })?
         if done { Ok("decision #${id} confirmed\n") } else { Err("decision #${id} is not waiting for you") }
       })
@@ -137,13 +142,40 @@ ORDER BY id DESC""", [sql.int(now - c.args.int("days") * 86_400_000), sql.str(wh
   Ok(if out == "" { "no decisions\n" } else { out })
 }
 
-/// Takes `decisions` and `agents` rows into an empty plugin.
-fn import_(st: store.Store, v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+const LATE_MS = 900_000
+
+/// Decisions of the last week that an agent at work has not confirmed.
+fn problems[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> List[commands.Problem] ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  if !ctx.has_service("sessions:list") { return Ok([]) }
+  let live = json.from_value[List[commands.Session]](ctx.call_service("sessions:list", ambient.jobj([]))?) ?? e => return Err("sessions:list: ${e}")
+  let now = st.now_ms()
+  var out: List[commands.Problem] = []
+  for r in st.query("SELECT a.decision, a.agent, d.at_ms, d.text FROM decisions_agents a JOIN decisions d ON d.id = a.decision WHERE a.acked_ms IS NULL AND d.at_ms BETWEEN ? AND ? ORDER BY 1, 2", [sql.int(now - 7 * 86_400_000), sql.int(now - LATE_MS)])? {
+    let agent = r.str("agent").map_err(db_err)?
+    // It had time to see it only while it was there.
+    let at = r.int("at_ms").map_err(db_err)?
+    if !live.any(fn(s) { s.agent == agent && s.seen_ms > at + LATE_MS }) { continue }
+    let id = r.int("decision").map_err(db_err)?
+    out.push(commands.Problem{key: "decision:${id}:${agent}", kind: "unconfirmed", agent: agent, text: "decision #${id} waits for ${agent} since ${commands.ago(now - at)}: ${commands.clip(r.str("text").map_err(db_err)?, 120)}"})
+  }
+  Ok(out)
+}
+
+/// Takes `decisions` and `agents` rows into an empty plugin, and tells the agents
+/// about those of the last week that they have not confirmed.
+fn import_[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], ctx: ambient.Context[(net.dial, fs, clock, log, fx)], v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let since = st.now_ms() - 7 * 86_400_000
   st.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
     if !tx.query("SELECT 1 FROM decisions LIMIT 1").map_err(db_err)?.is_empty() { return Err("decisions: there are decisions already") }
     let data = sql.str(v.encode())
     let _ = tx.exec("INSERT INTO decisions (id, at_ms, by, text, tasks, task_order) SELECT value->>'id', value->>'at_ms', value->>'by', value->>'text', value->>'tasks', value->>'task_order' FROM json_each(?, '$.decisions')", [data]).map_err(db_err)?
     let _ = tx.exec("INSERT INTO decisions_agents (decision, agent, acked_ms) SELECT value->>'decision', value->>'agent', value->>'acked_ms' FROM json_each(?, '$.agents')", [data]).map_err(db_err)?
+    for r in tx.query("SELECT d.id, d.by, d.text, json_group_array(a.agent) AS agents FROM decisions d JOIN decisions_agents a ON a.decision = d.id WHERE a.acked_ms IS NULL AND d.at_ms > ? GROUP BY d.id ORDER BY d.id", [sql.int(since)]).map_err(db_err)? {
+      let _ = bus.publish(ctx, tx, "decisions.made", ambient.jobj([
+        ("id", ambient.jint(r.int("id").map_err(db_err)?)), ("by", ambient.jstr(r.str("by").map_err(db_err)?)), ("text", ambient.jstr(commands.clip(r.str("text").map_err(db_err)?, MAX_TEXT))),
+        ("agents", json.to_value(r.json[List[Str]]("agents").map_err(db_err)?)), ("order", ambient.jlist([])),
+      ]))?
+    }
     Ok(ambient.jbool(true))
   })
 }
