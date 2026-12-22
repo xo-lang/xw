@@ -29,6 +29,7 @@ gitleaks dir --no-banner --redact --log-level error "$tmp/tree" >"$tmp/gl" 2>&1 
 
 # Every commit's message and patch, one file a commit, named by its hash.
 mkdir "$tmp/hist"
+commits=$(git rev-list --all --count)
 for c in $(git rev-list --all); do git show --format=%B --text "$c" > "$tmp/hist/$c"; done
 
 home='/(Users|home)/[a-z][a-z0-9_-]+/'
@@ -45,4 +46,4 @@ for where in tree hist; do
 	[ -z "$hit" ] || { echo "leakcheck: a public IPv4 address is in ($where):"; echo "$hit"; bad=1; }
 done
 [ "$bad" = 0 ] || exit 1
-echo "ok: leakcheck passed ($(git rev-list --all --count) commits)"
+echo "ok: leakcheck passed ($commits commits)"

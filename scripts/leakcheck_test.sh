@@ -15,6 +15,7 @@ want() { # NAME RC
 }
 u=Users
 new; want clean 0
+grep -q "passed (1 commits)" "$t/out" || { echo "FAIL clean: no commit count"; cat "$t/out"; exit 1; }
 new; echo "ssh Zebra-Private-Host" > b; want untracked-private-string 1
 new; echo zebra-private-host > b; git add b; git commit -qm b; git rm -q b; git commit -qm gone; want deleted-but-in-history 1
 new; git commit -q --allow-empty -m "moved off zebra-private-host"; want commit-message 1
