@@ -1,0 +1,149 @@
+// Decisions: what a lead settled, who must know, and who has confirmed it.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  text TEXT NOT NULL,
+  tasks TEXT NOT NULL DEFAULT '[]',
+  task_order TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE decisions_agents (
+  decision INTEGER NOT NULL REFERENCES decisions (id),
+  agent TEXT NOT NULL,
+  acked_ms INTEGER,
+  PRIMARY KEY (decision, agent)
+);
+CREATE INDEX decisions_open ON decisions_agents (agent) WHERE acked_ms IS NULL;
+"""
+
+/// The longest text, in bytes: it must fit in a message with its heading.
+const MAX_TEXT = 7000
+
+/// The `decisions` plugin. The event `decisions.made` has `id`, `by`, `text`,
+/// `agents` (who must confirm it), and `order` (tasks to do first, in order).
+pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "decisions",
+    contract: Some(ambient.PluginContract{
+      provides: [
+        ambient.ServiceContract{name: "decisions:import"},
+        ambient.ServiceContract{name: "cmd:decide"},
+        ambient.ServiceContract{name: "cmd:decisions"},
+        ambient.ServiceContract{name: "cmd:ack"},
+      ],
+      calls: [ambient.ServiceContract{name: "agents:list"}],
+      emits: ["decisions.made"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("decisions", [("00001_decisions.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("decisions:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, v) })
+      cmds.add(ctx, "decide", cli.command("decide", "record a decision and tell the agents it concerns (leads)", args: [cli.rest("text", "the decision", min: 1)], flags: [
+        cli.str_flag("to", "who must confirm it: ann,bob or all", required: true),
+        cli.str_flag("tasks", "the tasks it is about: 3,4"),
+        cli.str_flag("order", "tasks to do first, in this order: 4,3"),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { decide(st, bus, ctx, c) })?
+      cmds.add(ctx, "decisions", cli.command("decisions", "recent decisions, newest first", flags: [
+        cli.bool_flag("open", "only those someone has not confirmed"),
+        cli.bool_flag("mine", "only those that concern you"),
+        cli.int_flag("days", "how far back", default: 7),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { list(st, c) })?
+      cmds.add(ctx, "ack", cli.command("ack", "confirm that you know a decision", args: [cli.arg("id", "its number")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a decision's number")
+        let now = st.now_ms()
+        let done = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+          Ok(!tx.query("UPDATE decisions_agents SET acked_ms = ? WHERE decision = ? AND agent = ? AND acked_ms IS NULL RETURNING agent", [sql.int(now), sql.int(id), sql.str(c.who)]).map_err(db_err)?.is_empty())
+        })?
+        if done { Ok("decision #${id} confirmed\n") } else { Err("decision #${id} is not waiting for you") }
+      })
+    },
+  }
+}
+
+/// What `--to all` needs of `agents:list`.
+struct Member {
+  name: Str
+  retired: Bool
+} derive Json
+
+fn db_err(e: sql.SqlErr) -> Str { "decisions: ${e}" }
+
+fn numbers(s: Str) -> List[Int] ! Str {
+  var out: List[Int] = []
+  for w in s.split(",") {
+    if w.trim() == "" { continue }
+    out.push(Int.parse(w.trim().trim_prefix("#")) ?? return Err("'${w}' is not a task's number"))
+  }
+  Ok(out)
+}
+
+fn decide[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  if !c.lead { return Err("only a lead decides (ask with xw ask)") }
+  let text = c.args.rest("text").join(" ").trim()
+  if text == "" { return Err("say what was decided") }
+  if text.len() > MAX_TEXT { return Err("the decision is ${text.len()} bytes; the most is ${MAX_TEXT}") }
+  let tasks = numbers(c.args.str("tasks"))?
+  let order = numbers(c.args.str("order"))?
+  var to: List[Str] = []
+  if c.args.str("to") == "all" {
+    if !ctx.has_service("agents:list") { return Err("--to all needs the agents plugin: name them instead") }
+    let team = json.from_value[List[Member]](ctx.call_service("agents:list", ambient.jobj([]))?) ?? e => return Err("agents:list: ${e}")
+    to = team.filter(fn(m) { !m.retired && m.name != c.who }).map(fn(m) { m.name })
+  } else {
+    for w in c.args.str("to").split(",") {
+      if !commands.is_agent_name(w.trim()) { return Err("'${w}' is not an agent name (a-z, 0-9, - and _)") }
+      if !to.contains(w.trim()) { to.push(w.trim()) }
+    }
+  }
+  if to.is_empty() { return Err("there is nobody to tell") }
+  let now = st.now_ms()
+  let id = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+    let id = tx.query_one("INSERT INTO decisions (at_ms, by, text, tasks, task_order) VALUES (?, ?, ?, ?, ?) RETURNING id", [
+      sql.int(now), sql.str(c.who), sql.str(text), sql.json(tasks), sql.json(order),
+    ]).map_err(db_err)?.int("id").map_err(db_err)?
+    for a in to { let _ = tx.exec("INSERT INTO decisions_agents (decision, agent) VALUES (?, ?)", [sql.int(id), sql.str(a)]).map_err(db_err)? }
+    let _ = bus.publish(ctx, tx, "decisions.made", ambient.jobj([
+      ("id", ambient.jint(id)), ("by", ambient.jstr(c.who)), ("text", ambient.jstr(text)),
+      ("agents", ambient.jlist(to.map(fn(a) { ambient.jstr(a) }))), ("order", ambient.jlist(order.map(fn(n) { ambient.jint(n) }))),
+    ]))?
+    Ok(id)
+  })?
+  Ok("decision #${id} for ${to.join(", ")}\n")
+}
+
+fn list(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  let who = if c.args.bool("mine") { c.who } else { "" }
+  var out = ""
+  for r in st.query("""
+SELECT id, at_ms, by, text,
+  (SELECT group_concat(agent || CASE WHEN acked_ms IS NULL THEN '' ELSE ' (confirmed)' END, ', ' ORDER BY agent) FROM decisions_agents WHERE decision = id) AS who
+FROM decisions d
+WHERE at_ms > ?1
+  AND (?2 = '' OR EXISTS (SELECT 1 FROM decisions_agents WHERE decision = d.id AND agent = ?2))
+  AND (NOT ?3 OR EXISTS (SELECT 1 FROM decisions_agents WHERE decision = d.id AND acked_ms IS NULL AND (?2 = '' OR agent = ?2)))
+ORDER BY id DESC""", [sql.int(now - c.args.int("days") * 86_400_000), sql.str(who), sql.bool(c.args.bool("open"))])? {
+    out = "${out}#${r.int("id").map_err(db_err)?} ${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago: ${r.str("text").map_err(db_err)?}\n  for ${r.str_opt("who").map_err(db_err)? ?? "nobody"}\n"
+  }
+  Ok(if out == "" { "no decisions\n" } else { out })
+}
+
+/// Takes `decisions` and `agents` rows into an empty plugin.
+fn import_(st: store.Store, v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+  st.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+    if !tx.query("SELECT 1 FROM decisions LIMIT 1").map_err(db_err)?.is_empty() { return Err("decisions: there are decisions already") }
+    let data = sql.str(v.encode())
+    let _ = tx.exec("INSERT INTO decisions (id, at_ms, by, text, tasks, task_order) SELECT value->>'id', value->>'at_ms', value->>'by', value->>'text', value->>'tasks', value->>'task_order' FROM json_each(?, '$.decisions')", [data]).map_err(db_err)?
+    let _ = tx.exec("INSERT INTO decisions_agents (decision, agent, acked_ms) SELECT value->>'decision', value->>'agent', value->>'acked_ms' FROM json_each(?, '$.agents')", [data]).map_err(db_err)?
+    Ok(ambient.jbool(true))
+  })
+}

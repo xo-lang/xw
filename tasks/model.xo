@@ -12,6 +12,12 @@ pub struct Task {
   pub kind: Str
   /// Why it is blocked, dropped or parked.
   pub reason: Str
+  /// The goal it serves (the `agents` plugin's number).
+  pub goal: Int?
+  /// The open question a blocked task waits for (the `asks` plugin's number).
+  pub ask: Int?
+  /// The lead who allowed it although its goal is not one of the agent's.
+  pub ok_by: Str
   /// The commit it was pushed as.
   pub sha: Str
   pub created_by: Str
@@ -37,15 +43,42 @@ fn state_of(verb: Str) -> Str? {
   }
 }
 
-fn row_text(t: Task) -> Str {
+/// What `agents:list` says that a queue needs.
+pub struct Charter {
+  pub name: Str
+  pub goals: List[Int]
+} derive Json
+
+/// Whether `t` serves none of its agent's goals and nobody allowed it. Bug fixes
+/// need no goal, and an agent without a charter has no limits.
+pub fn off_charter(t: Task, team: List[Charter]) -> Bool {
+  if t.ok_by != "" || t.kind == "bug" { return false }
+  let c = team.find(fn(c) { c.name == t.agent }) ?? return false
+  if c.goals.is_empty() { return false }
+  match t.goal {
+    Some(g) => !c.goals.contains(g)
+    None => true
+  }
+}
+
+fn row_text(t: Task, team: List[Charter] = []) -> Str {
   let kind = if t.kind == "bug" { " bug:" } else { "" }
   let why = if t.reason != "" { " ${t.state}: ${t.reason}" } else { "" }
   let sha = if t.sha != "" { " ${first_bytes(t.sha, 9)}" } else { "" }
-  "  ${t.pos}. #${t.id} [${t.state}]${kind} ${t.title}${why}${sha}"
+  let goal = match t.goal {
+    Some(g) => " (goal #${g})"
+    None => ""
+  }
+  let ask = match t.ask {
+    Some(a) => " (question #${a})"
+    None => ""
+  }
+  let off = if off_charter(t, team) { "  OFF-CHARTER" } else { "" }
+  "  ${t.pos}. #${t.id} [${t.state}]${kind} ${t.title}${goal}${why}${ask}${sha}${off}"
 }
 
 /// The queue as text, a heading for each agent.
-pub fn queue_text(ts: List[Task]) -> Str {
+pub fn queue_text(ts: List[Task], team: List[Charter] = []) -> Str {
   if ts.is_empty() { return "no tasks\n" }
   var out: List[Str] = []
   var agent = ""
@@ -54,7 +87,7 @@ pub fn queue_text(ts: List[Task]) -> Str {
       agent = t.agent
       out.push("${agent}:")
     }
-    out.push(row_text(t))
+    out.push(row_text(t, team))
   }
   out.join("\n") + "\n"
 }

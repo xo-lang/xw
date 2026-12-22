@@ -3,8 +3,8 @@
 Last verified: 2026-12-22, with xo 0.63.2.
 
 xw needs a version of [Ambient](https://github.com/xo-lang/ambient) that is
-not released yet. Until it is, `xo.work` (ignored by git) points at a local
-checkout of its development branch:
+not released yet. Until it is, check out its branch `effects-prototype`, and
+point `xo.work` (ignored by git) at it:
 
 ```
 xo preview

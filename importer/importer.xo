@@ -1,0 +1,96 @@
+// Brings over the database of the system xw replaces. It reads that file and
+// hands each plugin its rows, so no plugin's tables are touched from outside.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+use std/sqlite
+
+const TARGETS = ["agents", "tasks", "messages", "decisions", "asks"]
+
+/// The `import` plugin: `xw import FILE`, once, into a new database.
+pub fn plugin[fx: Effects](net: Net, files: Fs, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "import",
+    contract: Some(ambient.PluginContract{
+      provides: [ambient.ServiceContract{name: "cmd:import"}],
+      calls: TARGETS.map(fn(t) { ambient.ServiceContract{name: "${t}:import"} }),
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      cmds.add(ctx, "import", cli.command("import", "bring over the old system's database, once (owners)", args: [cli.arg("file", "a copy of it, not the live file")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        if !c.owner || !c.local { return Err("an owner imports, on the machine that holds the database") }
+        for t in TARGETS {
+          if !ctx.has_service("${t}:import") { return Err("the import needs the plugin '${t}'") }
+        }
+        let file = c.args.arg("file")
+        if (files.stat(file) ?? e => return Err("${file}: ${e}")).is_none() { return Err("${file}: no such file") }
+        if file.contains("?") || file.contains("%") { return Err("${file}: rename it without ? and %") }
+        let old = sql.open_driver(net, sqlite.driver(files), "file:${file}?mode=ro", max_open: 1) ?? e => return Err("${file}: ${e}")
+        defer { let _ = old.close().ignore_err("it was only read") }
+        // Read everything before writing anything.
+        var all: List[(Str, json.Value, Str)] = []
+        for (target, parts) in PARTS {
+          var fields: List[(Str, json.Value)] = []
+          var counts: List[Str] = []
+          for (name, q) in parts {
+            let rows = old.query(q) ?? e => return Err("${file}: ${name}: ${e}")
+            var items: List[json.Value] = []
+            for r in rows { items.push(json.parse_value(r.str("j") ?? e => return Err("${name}: ${e}")) ?? e => return Err("${name}: ${e}")) }
+            counts.push("${items.len()} ${name}")
+            fields.push((name, ambient.jlist(items)))
+          }
+          all.push((target, ambient.jobj(fields), counts.join(", ")))
+        }
+        var out = ""
+        for (target, rows, count) in all {
+          let _ = ctx.call_service("${target}:import", rows) ?? e => return Err("${out}stopped: ${e}\nDelete the new database and start again: each plugin takes its rows once.")
+          out = "${out}${target}: ${count}\n"
+        }
+        Ok(out)
+      })
+    },
+  }
+}
+
+/// For each plugin, its rows' names and the query that makes them, one JSON
+/// object a row. The old times are text (`2026-01-02T03:04:05.678901Z`), the new
+/// ones milliseconds.
+/// An agent marked `outside` (nobody waits for it) gets the mode `external`.
+const PARTS = [
+  ("agents", [
+    ("goals", "SELECT json_object('id', id, 'rank', rank, 'title', title, 'state', state, 'updated_by', updated_by, 'updated_ms', unixepoch(substr(updated_at, 1, 19)) * 1000 + substr(updated_at, 21, 3)) AS j FROM goals ORDER BY id"),
+    ("agents", """
+WITH m AS (SELECT substr(key, 6) AS agent, value AS v FROM ingest_state WHERE key LIKE 'mode:%'),
+names AS (SELECT agent FROM charters UNION SELECT agent FROM agent_stop WHERE retired UNION SELECT agent FROM m)
+SELECT json_object('name', n.agent, 'area', coalesce(c.area, ''), 'notes', coalesce(c.notes, ''),
+  'mode', coalesce(substr(m.v, 1, instr(m.v, char(9)) - 1), CASE WHEN c.outside THEN 'external' ELSE 'continuous' END),
+  'mode_task', CASE WHEN m.v LIKE 'single' || char(9) || '%' THEN CAST(substr(m.v, 8) AS INTEGER) ELSE 0 END,
+  'retired', coalesce(s.retired, 0), 'updated_by', coalesce(c.updated_by, s.by, 'import'),
+  'updated_ms', coalesce(unixepoch(c.updated_at), unixepoch(s.at), 0) * 1000) AS j
+FROM names n LEFT JOIN charters c ON c.agent = n.agent LEFT JOIN agent_stop s ON s.agent = n.agent LEFT JOIN m ON m.agent = n.agent ORDER BY n.agent"""),
+    ("charter", "SELECT DISTINCT json_object('agent', c.agent, 'goal', g.value) AS j FROM charters c, json_each(c.goals) g WHERE g.value IN (SELECT id FROM goals)"),
+  ]),
+  ("tasks", [
+    ("tasks", "SELECT json_object('id', id, 'agent', agent, 'pos', pos, 'title', title, 'state', state, 'kind', kind, 'reason', reason, 'goal', goal_id, 'ask', block_ask, 'ok_by', ok_by, 'sha', sha, 'created_by', created_by, 'created_ms', unixepoch(substr(created_at, 1, 19)) * 1000 + substr(created_at, 21, 3), 'updated_ms', unixepoch(substr(updated_at, 1, 19)) * 1000 + substr(updated_at, 21, 3), 'done_ms', unixepoch(substr(done_at, 1, 19)) * 1000 + substr(done_at, 21, 3)) AS j FROM tasks ORDER BY id"),
+    // What the new tasks have no place for is kept in their history.
+    ("log", """
+SELECT json_object('task_id', task_id, 'at_ms', unixepoch(substr(at, 1, 19)) * 1000 + substr(at, 21, 3), 'by', by, 'state', state, 'note', note) AS j FROM (
+  SELECT id, 0 AS late, task_id, at, by, state, note FROM task_log
+  UNION ALL
+  SELECT id, 1, id, updated_at, 'import', 'imported', trim(
+    CASE WHEN after_job <> '' THEN 'after job ' || after_job || '; ' ELSE '' END ||
+    CASE WHEN shipped <> '' THEN 'shipped in ' || shipped || '; ' ELSE '' END ||
+    CASE WHEN found_by <> '' THEN 'found by ' || found_by || '; ' ELSE '' END ||
+    CASE WHEN wt <> '' THEN 'worktree ' || wt || '; ' ELSE '' END ||
+    CASE WHEN branch <> '' THEN 'branch ' || branch ELSE '' END, '; ')
+  FROM tasks WHERE after_job || shipped || found_by || wt || branch <> ''
+) ORDER BY late, id"""),
+  ]),
+  ("messages", [("messages", "SELECT json_object('id', id, 'at_ms', unixepoch(substr(at, 1, 19)) * 1000 + substr(at, 21, 3), 'thread', CASE WHEN thread = 0 THEN id ELSE thread END, 'sender', from_agent, 'recipient', to_agent, 'body', body, 'delivered_ms', unixepoch(substr(delivered_at, 1, 19)) * 1000 + substr(delivered_at, 21, 3), 'read_ms', unixepoch(substr(acked_at, 1, 19)) * 1000 + substr(acked_at, 21, 3)) AS j FROM messages ORDER BY id")]),
+  ("decisions", [
+    ("decisions", "SELECT json_object('id', id, 'at_ms', unixepoch(substr(at, 1, 19)) * 1000 + substr(at, 21, 3), 'by', by, 'text', text, 'tasks', tasks, 'task_order', ord) AS j FROM decisions WHERE kind = 'decision' ORDER BY id"),
+    ("agents", "SELECT json_object('decision', decision_id, 'agent', agent, 'acked_ms', unixepoch(substr(acked_at, 1, 19)) * 1000 + substr(acked_at, 21, 3)) AS j FROM decision_agents WHERE decision_id IN (SELECT id FROM decisions WHERE kind = 'decision') ORDER BY decision_id, agent"),
+  ]),
+  ("asks", [("asks", "SELECT json_object('id', id, 'at_ms', unixepoch(substr(at, 1, 19)) * 1000 + substr(at, 21, 3), 'by', by, 'text', text, 'options', options, 'recommend', recommend, 'decider', decider, 'task', (SELECT value FROM json_each(tasks) ORDER BY key LIMIT 1), 'answer', answer, 'answered_by', answered_by, 'answered_ms', unixepoch(substr(answered_at, 1, 19)) * 1000 + substr(answered_at, 21, 3)) AS j FROM decisions WHERE kind = 'ask' ORDER BY id")]),
+]

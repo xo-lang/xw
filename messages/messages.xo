@@ -44,8 +44,9 @@ pub struct Messages {
   store: store.Store
 }
 
-/// The `messages` plugin. It listens to `tasks.assigned`, which may never come:
-/// it works without the `tasks` plugin.
+/// The `messages` plugin. Besides what agents send, it tells them about a task
+/// they were given, a decision they must confirm, and an answer to a question.
+/// It works without the plugins those come from.
 pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
   ambient.PluginSpec{
     name: "messages",
@@ -57,9 +58,10 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
           output: ambient.Shape.Fields(fields: [("id", "int")]),
         },
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "cmd:msg"},
       ],
-      listens: ["tasks.assigned"],
+      listens: ["tasks.assigned", "decisions.made", "asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("messages", [("00001_messages.sql", SCHEMA)])?
@@ -69,6 +71,17 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         let _ = insert(tx, m.store.now_ms(), ambient.get_str(p, "by"), ambient.get_str(p, "agent"), "task #${ambient.get_int(p, "id", 0)} is yours: ${ambient.get_str(p, "title")}", 0)?
         Ok(())
       })?
+      for (topic, say) in [
+        ("decisions.made", fn(n: Notice) -> Str { "decision #${n.id}: ${n.text}\n(confirm it: xw ack ${n.id})" }),
+        ("asks.answered", fn(n: Notice) -> Str { "question #${n.id} is answered: ${n.answer}\n(it was: ${n.text})" }),
+      ] {
+        bus.subscribe(ctx, topic, fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+          let n = json.from_value[Notice](ev.payload) ?? e => return Err("${topic}: ${e}")
+          for a in n.agents { let _ = insert(tx, m.store.now_ms(), n.by, a, say(n), 0)? }
+          Ok(())
+        })?
+      }
+      let _ = ctx.provide_fn("messages:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { m.import_(v) })
       let _ = ctx.provide_fn("messages:send", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let id = m.send(ambient.get_str(v, "from"), ambient.get_str(v, "to"), ambient.get_str(v, "body"), reply: ambient.get_int(v, "reply", 0))?
         Ok(ambient.jobj([("id", ambient.jint(id))]))
@@ -79,6 +92,25 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { m.command(c) })
     },
   }
+}
+
+/// What `decisions.made` and `asks.answered` have in common.
+struct Notice {
+  id: Int
+  by: Str
+  text: Str
+  agents: List[Str]
+  answer: Str = ""
+} derive Json
+
+/// Takes `messages` rows into an empty plugin.
+fn (m: Messages) import_(v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+  m.store.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+    let some = tx.query("SELECT 1 FROM messages LIMIT 1") ?? e => return Err("messages: ${e}")
+    if !some.is_empty() { return Err("messages: there are messages already") }
+    let _ = tx.exec("INSERT INTO messages (id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms) SELECT value->>'id', value->>'at_ms', value->>'thread', value->>'sender', value->>'recipient', value->>'body', value->>'delivered_ms', value->>'read_ms' FROM json_each(?, '$.messages')", [sql.str(v.encode())]) ?? e => return Err("messages: ${e}")
+    Ok(ambient.jbool(true))
+  })
 }
 
 fn msg_command() -> cli.Command {

@@ -1,0 +1,206 @@
+// Questions for the owner or a lead: open until answered, and the answer goes
+// back to whoever asked.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE asks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  text TEXT NOT NULL,
+  options TEXT NOT NULL DEFAULT '[]',
+  recommend TEXT NOT NULL DEFAULT '',
+  decider TEXT NOT NULL CHECK (decider IN ('owner', 'lead')),
+  task INTEGER,
+  answer TEXT NOT NULL DEFAULT '',
+  answered_by TEXT NOT NULL DEFAULT '',
+  relayed INTEGER NOT NULL DEFAULT 0,
+  answered_ms INTEGER
+);
+CREATE INDEX asks_open ON asks (id) WHERE answered_ms IS NULL;
+"""
+
+const MAX_TEXT = 4000
+
+/// The `asks` plugin. `asks:get` takes `{id}` and answers `{id, open, decider}`.
+/// The event `asks.answered` has `id`, `by`, `text`, `answer` and `agents`: who
+/// asked, and whose task it was about.
+pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "asks",
+    contract: Some(ambient.PluginContract{
+      provides: [
+        ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")]), output: ambient.Shape.Fields(fields: [("id", "int"), ("open", "bool"), ("decider", "str")])},
+        ambient.ServiceContract{name: "asks:import"},
+        ambient.ServiceContract{name: "cmd:ask"},
+        ambient.ServiceContract{name: "cmd:asks"},
+        ambient.ServiceContract{name: "cmd:answer"},
+      ],
+      calls: [ambient.ServiceContract{name: "tasks:get", input: ambient.Shape.Fields(fields: [("id", "int")])}],
+      emits: ["asks.answered"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("asks", [("00001_asks.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("asks:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let a = get(st, ambient.get_int(v, "id", 0))?
+        Ok(ambient.jobj([("id", ambient.jint(a.id)), ("open", ambient.jbool(a.answered_ms.is_none())), ("decider", ambient.jstr(a.decider))]))
+      })
+      let _ = ctx.provide_fn("asks:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, v) })
+      cmds.add(ctx, "ask", cli.command("ask", "ask the owner, or a lead, to decide", args: [cli.rest("text", "the question", min: 2)], flags: [
+        cli.str_flag("options", "the choices: \"ship now | wait\""),
+        cli.str_flag("recommend", "your pick: a choice's number, or text"),
+        cli.choice_flag("for", "who decides", ["owner", "lead"], default: "owner"),
+        cli.int_flag("task", "the task it is about"),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { ask(st, ctx, c) })?
+      cmds.add(ctx, "asks", cli.command("asks", "open questions, oldest first", args: [cli.arg("id", "only this one, answered or not", optional: true)], flags: [cli.choice_flag("for", "only those one of them decides", ["owner", "lead"])]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        match c.args.arg_opt("id") {
+          Some(id) => Ok(text(get(st, number(id)?)?, now))
+          None => {
+            let open = read_all(st.query("SELECT ${COLS} FROM asks WHERE answered_ms IS NULL AND (?1 = '' OR decider = ?1) ORDER BY id", [sql.str(c.args.str("for"))])?)?
+            Ok(if open.is_empty() { "no open questions\n" } else { open.map(fn(a) { text(a, now) }).join("") })
+          }
+        }
+      })?
+      cmds.add(ctx, "answer", cli.command("answer", "answer a question", args: [cli.arg("id", "its number"), cli.rest("text", "a choice's number, or the answer", min: 1)], flags: [
+        cli.bool_flag("from-owner", "you are a lead writing down what the owner said"),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { answer(st, bus, ctx, c) })
+    },
+  }
+}
+
+struct Ask {
+  id: Int
+  at_ms: Int
+  by: Str
+  text: Str
+  options: List[Str]
+  recommend: Str
+  decider: Str
+  task: Int?
+  answer: Str
+  answered_by: Str
+  relayed: Bool
+  answered_ms: Int?
+}
+
+const COLS = "id, at_ms, by, text, options, recommend, decider, task, answer, answered_by, relayed, answered_ms"
+
+fn db_err(e: sql.SqlErr) -> Str { "asks: ${e}" }
+
+fn number(s: Str) -> Int ! Str { Int.parse(s.trim_prefix("#")).or_err("'${s}' is not a question's number") }
+
+fn read_all(rows: List[sql.Row]) -> List[Ask] ! Str {
+  var out: List[Ask] = []
+  for r in rows {
+    out.push(Ask{
+      id: r.int("id").map_err(db_err)?,
+      at_ms: r.int("at_ms").map_err(db_err)?,
+      by: r.str("by").map_err(db_err)?,
+      text: r.str("text").map_err(db_err)?,
+      options: r.json[List[Str]]("options").map_err(db_err)?,
+      recommend: r.str("recommend").map_err(db_err)?,
+      decider: r.str("decider").map_err(db_err)?,
+      task: r.int_opt("task").map_err(db_err)?,
+      answer: r.str("answer").map_err(db_err)?,
+      answered_by: r.str("answered_by").map_err(db_err)?,
+      relayed: r.int("relayed").map_err(db_err)? != 0,
+      answered_ms: r.int_opt("answered_ms").map_err(db_err)?,
+    })
+  }
+  Ok(out)
+}
+
+fn get(st: store.Store, id: Int) -> Ask ! Str uses (net.dial, fs) {
+  read_all(st.query("SELECT ${COLS} FROM asks WHERE id = ?", [sql.int(id)])?)?.first().or_err("no question #${id}")
+}
+
+/// A number from 1 names a choice; anything else stands as written.
+fn pick(options: List[Str], s: Str) -> Str {
+  let n = Int.parse(s.trim()) ?? 0
+  if n >= 1 && n <= options.len() { options[n - 1] } else { s.trim() }
+}
+
+fn text(a: Ask, now: Int) -> Str {
+  let about = match a.task {
+    Some(t) => ", about task #${t}"
+    None => ""
+  }
+  var out = "#${a.id} ${a.by} asks the ${a.decider}, ${commands.ago(now - a.at_ms)} ago${about}: ${a.text}\n"
+  for (i, o) in a.options.indexed() { out = "${out}  ${i + 1}. ${o}${if o == a.recommend { " (recommended)" } else { "" }}\n" }
+  if a.recommend != "" && !a.options.contains(a.recommend) { out = "${out}  recommended: ${a.recommend}\n" }
+  if a.answered_ms.is_some() { out = "${out}  answered by ${a.answered_by}${if a.relayed { " for the owner" } else { "" }}: ${a.answer}\n" }
+  out
+}
+
+fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let q = c.args.rest("text").join(" ").trim()
+  if q.len() > MAX_TEXT { return Err("the question is ${q.len()} bytes; the most is ${MAX_TEXT}") }
+  let options = c.args.str("options").split("|").map(fn(o) { o.trim() }).filter(fn(o) { o != "" })
+  let task = c.args.int_opt("task")
+  match task {
+    Some(t) => if ctx.has_service("tasks:get") { let _ = ctx.call_service("tasks:get", ambient.jobj([("id", ambient.jint(t))]))? }
+    None => {}
+  }
+  let now = st.now_ms()
+  let id = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+    tx.query_one("INSERT INTO asks (at_ms, by, text, options, recommend, decider, task) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id", [
+      sql.int(now), sql.str(c.who), sql.str(q), sql.json(options), sql.str(pick(options, c.args.str("recommend"))), sql.str(c.args.str("for")),
+      match task {
+        Some(t) => sql.int(t)
+        None => sql.null()
+      },
+    ]).map_err(db_err)?.int("id").map_err(db_err)
+  })?
+  Ok("question #${id} for the ${c.args.str("for")}\n")
+}
+
+fn answer[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let a = get(st, number(c.args.arg("id"))?)?
+  if !c.lead { return Err("question #${a.id} is the ${a.decider}'s to answer") }
+  let relayed = a.decider == "owner" && !c.owner
+  if relayed && !c.args.bool("from-owner") { return Err("question #${a.id} is the owner's; pass --from-owner when you write down what the owner said") }
+  let said = pick(a.options, c.args.rest("text").join(" "))
+  if said == "" { return Err("say what the answer is") }
+  if said.len() > MAX_TEXT / 2 { return Err("the answer is ${said.len()} bytes; the most is ${MAX_TEXT / 2}") }
+  var to = [a.by]
+  match a.task {
+    // The task may be gone, or the tasks plugin off: the asker still hears.
+    Some(t) => if ctx.has_service("tasks:get") {
+      let agent = match ctx.call_service("tasks:get", ambient.jobj([("id", ambient.jint(t))])) {
+        Ok(v) => ambient.get_str(v, "agent")
+        Err(_) => ""
+      }
+      if agent != "" && !to.contains(agent) { to.push(agent) }
+    }
+    None => {}
+  }
+  to = to.filter(fn(x) { x != c.who })
+  let now = st.now_ms()
+  st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let mine = tx.query("UPDATE asks SET answer = ?, answered_by = ?, relayed = ?, answered_ms = ? WHERE id = ? AND answered_ms IS NULL RETURNING id", [sql.str(said), sql.str(c.who), sql.bool(relayed), sql.int(now), sql.int(a.id)]).map_err(db_err)?
+    if mine.is_empty() { return Err("question #${a.id} is answered already (xw asks ${a.id})") }
+    let _ = bus.publish(ctx, tx, "asks.answered", ambient.jobj([
+      ("id", ambient.jint(a.id)), ("by", ambient.jstr(c.who)), ("text", ambient.jstr(a.text)), ("answer", ambient.jstr(said)),
+      ("agents", ambient.jlist(to.map(fn(x) { ambient.jstr(x) }))),
+    ]))?
+    Ok(())
+  })?
+  Ok("question #${a.id} answered: ${said}\n")
+}
+
+/// Takes `asks` rows into an empty plugin.
+fn import_(st: store.Store, v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+  st.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+    if !tx.query("SELECT 1 FROM asks LIMIT 1").map_err(db_err)?.is_empty() { return Err("asks: there are questions already") }
+    let _ = tx.exec("INSERT INTO asks (id, at_ms, by, text, options, recommend, decider, task, answer, answered_by, answered_ms) SELECT value->>'id', value->>'at_ms', value->>'by', value->>'text', value->>'options', value->>'recommend', value->>'decider', value->>'task', value->>'answer', value->>'answered_by', value->>'answered_ms' FROM json_each(?, '$.asks')", [sql.str(v.encode())]).map_err(db_err)?
+    Ok(ambient.jbool(true))
+  })
+}

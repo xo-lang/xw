@@ -2,7 +2,7 @@
 
 Status: Accepted 2026-12-22 (built on Ambient, everything is a plugin); the
 plugin list is a draft. Built so far: `tasks`, `messages`,
-`auth` and `http`.
+`auth`, `http`, `agents`, `decisions`, `asks` and `import`.
 
 | Layer | Plugins |
 | --- | --- |

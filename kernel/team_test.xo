@@ -1,0 +1,158 @@
+use std/sql
+use std/sqlite
+
+test "goals and charters flag work nobody asked for" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "team")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  expect(go("lead", "goal add fast builds")) == Ok("1. #1 fast builds\n")
+  expect(go("lead", "goal add --rank 1 no data loss")) == Ok("1. #2 no data loss\n2. #1 fast builds\n")
+  expect(go("lead", "goal add docs")?.contains("3. #3 docs")) == true
+  expect(go("lead", "goal state 1 done")) == Ok("1. #2 no data loss\n2. #3 docs\ndone: #1 fast builds\n")
+  expect(go("lead", "goal move 3 1")) == Ok("1. #3 docs\n2. #2 no data loss\ndone: #1 fast builds\n")
+  expect(go("ann", "goal add mine")) == Err("only a lead changes goals")
+  expect(go("lead", "agent set ann --area storage --goals 2")) == Ok("ann: continuous, goals #2: storage\n")
+  expect(go("lead", "agent set ann --goals 2,9")) == Err("no goal #9")
+  expect(go("lead", "agent list")) == Ok("ann: continuous, goals #2: storage\n")
+  let _ = go("ann", "task add ann --goal 2 check backups")?
+  let _ = go("ann", "task add ann --goal 3 write guide")?
+  let _ = go("ann", "task add ann --bug crash on start")?
+  let _ = go("lead", "task add ann --ok tidy up")?
+  let _ = go("bob", "task add bob anything")?
+  expect(go("ann", "queue")) == Ok("ann:\n  1. #1 [queued] check backups (goal #2)\n  2. #2 [queued] write guide (goal #3)  OFF-CHARTER\n  3. #3 [queued] bug: crash on start\n  4. #4 [assigned] tidy up\nbob:\n  1. #5 [queued] anything\n")
+  expect(go("ann", "task ok 2")) == Err("only a lead allows a task")
+  let _ = go("lead", "task ok 2")?
+  expect(go("ann", "queue")?.contains("OFF-CHARTER")) == false
+  k.stop()?
+}
+
+test "modes and retirement decide who starts what" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "mode")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  for t in ["one", "two", "three"] { let _ = go("ann", "task add ann ${t}")? }
+  expect(go("bob", "agent mode ann paused")) == Err("only a lead changes agents")
+  let _ = go("ann", "task start 1")?
+  // Pausing puts the running task back.
+  expect(go("lead", "agent mode ann paused")) == Ok("ann: paused\n")
+  expect(go("ann", "queue")?.contains("1. #1 [queued] one")) == true
+  expect(go("ann", "task start 1")) == Err("ann is paused: start nothing until its mode changes")
+  expect(go("ann", "agent mode ann single")) == Ok("ann: single\n")
+  let _ = go("ann", "task start 2")?
+  expect(go("ann", "task start 1")) == Err("ann is in mode single, and #2 is its one task: finish it, then stop")
+  let _ = go("ann", "task done 2")?
+  expect(go("ann", "task start 1").is_err()) == true
+  expect(go("lead", "agent mode ann continuous")) == Ok("ann: continuous\n")
+  let _ = go("ann", "task start 1")?
+  let _ = go("lead", "agent retire bob")?
+  expect(go("lead", "task add bob x")) == Err("bob is retired: give the task to someone else")
+  expect(go("lead", "task assign 1 bob")) == Err("bob is retired: give the task to someone else")
+  let _ = go("lead", "agent return bob")?
+  expect(go("lead", "task assign 1 bob")) == Ok("#1 assigned at 1 for bob\n")
+  k.stop()?
+}
+
+test "a decision reaches its agents, orders their tasks, and waits for each" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "dec")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  for t in ["one", "two", "three"] { let _ = go("ann", "task add ann ${t}")? }
+  let _ = go("lead", "agent set ann")?
+  let _ = go("lead", "agent set bob")?
+  let _ = go("lead", "agent retire cy")?
+  expect(go("ann", "decide --to bob x")) == Err("only a lead decides (ask with xw ask)")
+  // 9 names no task, which is no reason to ignore the rest.
+  expect(go("lead", "decide --to all --order 3,9,1 ship on friday")) == Ok("decision #1 for ann, bob\n")
+  expect(go("ann", "queue ann")) == Ok("ann:\n  1. #3 [queued] three\n  2. #1 [queued] one\n  3. #2 [queued] two\n")
+  expect(go("ann", "msg inbox")?.contains("decision #1: ship on friday\n(confirm it: xw ack 1)")) == true
+  expect(go("cy", "msg inbox")) == Ok("no unread messages\n")
+  expect(go("ann", "ack 1")) == Ok("decision #1 confirmed\n")
+  expect(go("ann", "ack 1")) == Err("decision #1 is not waiting for you")
+  expect(go("ann", "decisions --open --mine")) == Ok("no decisions\n")
+  expect(go("lead", "decisions --open")) == Ok("#1 lead, 0s ago: ship on friday\n  for ann (confirmed), bob\n")
+  k.stop()?
+}
+
+test "a question is answered once, by who may, and the answer gets back" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "ask")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line) }
+  let _ = go("bob", "task add bob pay the bill".fields())?
+  expect(go("ann", ["ask", "--options", "now | later", "--recommend", "2", "--task", "1", "pay", "now?"])) == Ok("question #1 for the owner\n")
+  expect(go("ann", ["ask", "--task", "7", "what", "now?"])) == Err("no task #7")
+  expect(go("bob", "task block 1 --ask 1 waits for money".fields())) == Ok("#1 blocked at 1 for bob\n")
+  expect(go("bob", ["queue"])?.contains("blocked: waits for money (question #1)")) == true
+  expect(go("bob", ["asks"])) == Ok("#1 ann asks the owner, 0s ago, about task #1: pay now?\n  1. now\n  2. later (recommended)\n")
+  expect(go("ann", ["answer", "1", "1"])) == Err("question #1 is the owner's to answer")
+  expect(go("lead", ["answer", "1", "1"])) == Err("question #1 is the owner's; pass --from-owner when you write down what the owner said")
+  expect(go("lead", ["answer", "--from-owner", "1", "1"])) == Ok("question #1 answered: now\n")
+  expect(go("own", ["answer", "1", "2"])) == Err("question #1 is answered already (xw asks 1)")
+  expect(go("own", ["asks", "1"])?.contains("answered by lead for the owner: now")) == true
+  for who in ["ann", "bob"] { expect(go(who, ["msg", "inbox"])?.contains("question #1 is answered: now")) == true }
+  expect(go("bob", "task block 1 --ask 1 still".fields())) == Err("question #1 is answered (xw asks 1)")
+  expect(go("ann", ["asks"])) == Ok("no open questions\n")
+  k.stop()?
+}
+
+test "each plugin works with all the others off" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "alone")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  for (only, line) in [("agents", "agent set ann --area x"), ("asks", "ask --task 4 may I?"), ("auth", "token list"), ("decisions", "decide --to ann ok"), ("messages", "msg send ann hi"), ("tasks", "task add ann --goal 3 one")] {
+    let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/${only}.db", disabled: PLUGINS.filter(fn(p) { p != only }))?
+    expect((only, xw(k, os.env, "own", line.fields()).is_ok())) == (only, true)
+    if only == "tasks" { expect(xw(k, os.env, "ann", ["task", "start", "1"]).is_ok()) == true }
+    k.stop()?
+  }
+}
+
+/// The old system's tables, with a row for each thing the import must get right.
+const OLD = [
+  "CREATE TABLE goals (id INTEGER PRIMARY KEY, rank INTEGER, title TEXT, state TEXT, updated_by TEXT, updated_at TEXT)",
+  "CREATE TABLE charters (agent TEXT PRIMARY KEY, area TEXT, goals TEXT, notes TEXT, updated_by TEXT, updated_at TEXT, outside BOOLEAN)",
+  "CREATE TABLE agent_stop (agent TEXT PRIMARY KEY, reason TEXT, by TEXT, at TEXT, retired BOOLEAN)",
+  "CREATE TABLE ingest_state (key TEXT PRIMARY KEY, value TEXT)",
+  "CREATE TABLE tasks (id INTEGER PRIMARY KEY, agent TEXT, pos INTEGER, goal_id INTEGER, title TEXT, state TEXT, ok_by TEXT, reason TEXT, sha TEXT, created_by TEXT, created_at TEXT, updated_at TEXT, done_at TEXT, kind TEXT, after_job TEXT, shipped TEXT, found_by TEXT, wt TEXT, branch TEXT, block_ask INTEGER)",
+  "CREATE TABLE task_log (id INTEGER PRIMARY KEY, task_id INTEGER, at TEXT, by TEXT, state TEXT, note TEXT)",
+  "CREATE TABLE messages (id INTEGER PRIMARY KEY, at TEXT, thread INTEGER, from_agent TEXT, to_agent TEXT, body TEXT, delivered_at TEXT, acked_at TEXT)",
+  "CREATE TABLE decisions (id INTEGER PRIMARY KEY, at TEXT, by TEXT, text TEXT, tasks TEXT, kind TEXT, answer TEXT, answered_by TEXT, answered_at TEXT, options TEXT, recommend TEXT, decider TEXT, ord TEXT)",
+  "CREATE TABLE decision_agents (decision_id INTEGER, agent TEXT, acked_at TEXT)",
+  "INSERT INTO goals VALUES (2, 1, 'no \"data\" loss', 'active', 'lead', '2026-01-02T03:04:05.678901Z')",
+  "INSERT INTO charters VALUES ('ann', 'storage', '[2,77]', '', 'lead', '2026-01-02T03:04:05.678901Z', false), ('dee', '', '[]', '', 'lead', '2026-01-02T03:04:05.678901Z', true)",
+  "INSERT INTO agent_stop VALUES ('bob', 'left', 'lead', '2026-01-02T03:04:05.678901Z', true), ('cy', 'break', 'lead', '2026-01-02T03:04:05.678901Z', false)",
+  "INSERT INTO ingest_state VALUES ('mode:ann', 'single' || char(9) || '4' || char(9) || '1' || char(9) || 'lead' || char(9) || 'continuous'), ('other', 'x')",
+  "INSERT INTO tasks VALUES (4, 'ann', 1, 2, 'fix: ünïcode', 'blocked', '', 'why', '', 'lead', '2026-01-02T03:04:05.678901Z', '2026-01-02T03:04:05.678901Z', NULL, 'bug', '', 'v1.2.0', 'user', '', '', 6), (5, 'bob', 1, NULL, 'old', 'done', 'lead', '', 'abc', 'bob', '2026-01-02T03:04:05.678901Z', '2026-01-02T03:04:05.678901Z', '2026-01-02T03:04:05.999700Z', 'work', '', '', '', '', '', NULL)",
+  "INSERT INTO task_log VALUES (1, 4, '2026-01-02T03:04:05.678901Z', 'lead', 'assigned', 'added')",
+  "INSERT INTO messages VALUES (3, '2026-01-02T03:04:05.678901Z', 3, 'ann', 'bob', 'hi', NULL, NULL)",
+  "INSERT INTO decisions VALUES (5, '2026-01-02T03:04:05.678901Z', 'lead', 'ship', '[4]', 'decision', '', '', NULL, '[]', '', 'owner', '[4]'), (6, '2026-01-02T03:04:05.678901Z', 'ann', 'pay?', '[4]', 'ask', '', '', NULL, '[\"yes\",\"no\"]', 'yes', 'owner', '[]')",
+  "INSERT INTO decision_agents VALUES (5, 'ann', NULL), (5, 'bob', '2026-01-02T03:04:05.678901Z')",
+]
+
+test "the import keeps numbers, times, links and history" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "imp")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let old = sql.open_driver(os.net, sqlite.driver(os.fs), "file:${dir}/old.db")?
+  for q in OLD { let _ = old.exec(q)? }
+  old.close()?
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  expect(go("lead", "import ${dir}/old.db").is_err()) == true
+  expect(go("own", "import ${dir}/nope.db")) == Err("${dir}/nope.db: no such file")
+  expect(go("own", "import ${dir}/old.db")) == Ok("agents: 1 goals, 3 agents, 1 charter\ntasks: 2 tasks, 2 log\nmessages: 1 messages\ndecisions: 1 decisions, 2 agents\nasks: 1 asks\n")
+  expect(go("ann", "agent list")) == Ok("ann: single (#4), goals #2: storage\nbob: retired\ndee: external\n")
+  expect(go("ann", "queue")) == Ok("ann:\n  1. #4 [blocked] bug: fix: ünïcode (goal #2) blocked: why (question #6)\n")
+  expect(k.store.query("SELECT created_ms FROM tasks WHERE id = 4")?[0].int("created_ms")) == Ok(1767323045678)
+  expect(k.store.query("SELECT done_ms FROM tasks WHERE id = 5")?[0].int("done_ms")) == Ok(1767323045999)
+  expect(go("ann", "task show 4")?.contains("import: imported (shipped in v1.2.0; found by user)")) == true
+  expect(go("bob", "msg inbox")?.contains("#3 ann -> bob")) == true
+  expect(go("ann", "ack 5")) == Ok("decision #5 confirmed\n")
+  expect(go("own", "answer 6 2")) == Ok("question #6 answered: no\n")
+  // New numbers go on from the old ones, and a second import is refused.
+  expect(go("ann", "task add ann next")) == Ok("#6 queued at 2 for ann\n")
+  expect(go("own", "import ${dir}/old.db").is_err()) == true
+  expect(go("ann", "queue")?.lines().len()) == 3
+  k.stop()?
+}

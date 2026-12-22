@@ -1,0 +1,278 @@
+// The team: its goals in order, what each agent is for, and how each works now.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE agents (
+  name TEXT PRIMARY KEY,
+  area TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'continuous',
+  mode_task INTEGER NOT NULL DEFAULT 0,
+  retired INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE agents_goals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rank INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  updated_by TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE agents_charter (
+  agent TEXT NOT NULL REFERENCES agents (name),
+  goal INTEGER NOT NULL REFERENCES agents_goals (id),
+  PRIMARY KEY (agent, goal)
+);
+"""
+
+/// `continuous` takes one task after another, `single` only one, `paused`
+/// none; `external` is run by something else, so nobody waits for it.
+pub const MODES = ["continuous", "single", "paused", "external"]
+
+pub struct Agent {
+  pub name: Str
+  /// What it is for.
+  pub area: Str
+  pub notes: Str
+  pub mode: Str
+  /// In mode `single`: its one task, 0 until it starts one.
+  pub mode_task: Int
+  /// Gets no new work.
+  pub retired: Bool
+  /// The goals it may work on without asking.
+  pub goals: List[Int]
+} derive Json
+
+pub struct Goal {
+  pub id: Int
+  pub rank: Int
+  pub title: Str
+  /// `active`, `paused` or `done`.
+  pub state: Str
+} derive Json
+
+struct Agents[fx: Effects] {
+  store: store.Store
+  bus: events.Bus[fx]
+  ctx: ambient.Context[fx]
+}
+
+/// The `agents` plugin. An agent it has never heard of is fine: other plugins
+/// treat it as one without limits. `agents:start` is asked before an agent
+/// starts a task, and fails with the reason when it may not. The event
+/// `agents.mode` (`agent`, `mode`, `by`) says that a mode changed.
+pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "agents",
+    contract: Some(ambient.PluginContract{
+      provides: [
+        ambient.ServiceContract{name: "agents:list"},
+        ambient.ServiceContract{name: "agents:start", input: ambient.Shape.Fields(fields: [("name", "str"), ("id", "int")])},
+        ambient.ServiceContract{name: "agents:import"},
+        ambient.ServiceContract{name: "cmd:agent"},
+        ambient.ServiceContract{name: "cmd:goal"},
+      ],
+      emits: ["agents.mode"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("agents", [("00001_agents.sql", SCHEMA)])?
+      let a = Agents{store: st, bus: bus, ctx: ctx}
+      let _ = ctx.provide_fn("agents:list", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(a.list()?)) })
+      let _ = ctx.provide_fn("agents:start", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        a.may_start(ambient.get_str(v, "name"), ambient.get_int(v, "id", 0))?
+        Ok(ambient.jbool(true))
+      })
+      let _ = ctx.provide_fn("agents:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { a.import_(v) })
+      cmds.add(ctx, "agent", agent_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { a.agent(c) })?
+      cmds.add(ctx, "goal", goal_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { a.goal(c) })
+    },
+  }
+}
+
+fn agent_command() -> cli.Command {
+  let name = cli.arg("name", "the agent")
+  cli.command("agent", "who does what, and how they work now", commands: [
+    cli.command("list", "every agent", flags: [cli.bool_flag("json", "as JSON")]),
+    cli.command("set", "say what an agent is for (leads)", args: [name], flags: [
+      cli.str_flag("area", "what it is for"),
+      cli.str_flag("goals", "the goals it may work on, by number: 1,3"),
+      cli.str_flag("notes", "anything else"),
+    ]),
+    cli.command("mode", "continuous, single (one task, then stop), paused or external (leads, or itself)", args: [name, cli.arg("mode", MODES.join(", "))], flags: [cli.int_flag("task", "with single: which task")]),
+    cli.command("retire", "it gets no new work (leads)", args: [name]),
+    cli.command("return", "end a retirement (leads)", args: [name]),
+  ])
+}
+
+fn goal_command() -> cli.Command {
+  let id = cli.arg("id", "the goal's number")
+  cli.command("goal", "what the team works toward, most important first", commands: [
+    cli.command("list", "every goal", flags: [cli.bool_flag("json", "as JSON")]),
+    cli.command("add", "add a goal (leads)", args: [cli.rest("title", "the goal", min: 1)], flags: [cli.int_flag("rank", "its place, 1 first (default: last)")]),
+    cli.command("move", "change a goal's place (leads)", args: [id, cli.arg("rank", "1 first")]),
+    cli.command("state", "active, paused or done (leads)", args: [id, cli.arg("state", "active, paused or done")]),
+  ])
+}
+
+fn number(s: Str, what: Str) -> Int ! Str { Int.parse(s.trim().trim_prefix("#")).or_err("'${s}' is not ${what}") }
+
+fn db_err(e: sql.SqlErr) -> Str { "agents: ${e}" }
+
+fn exec(tx: sql.Tx[fs], q: Str, args: List[sql.SqlValue]) -> () ! Str uses (net.dial, fs) {
+  let _ = tx.exec(q, args).map_err(db_err)?
+  Ok(())
+}
+
+fn (a: Agents[fx]) list() -> List[Agent] ! Str uses (net.dial, fs) {
+  var out: List[Agent] = []
+  for r in a.store.query("SELECT name, area, notes, mode, mode_task, retired, (SELECT coalesce(json_group_array(goal), '[]') FROM agents_charter WHERE agent = name) AS goals FROM agents ORDER BY name")? {
+    out.push(Agent{
+      name: r.str("name").map_err(db_err)?,
+      area: r.str("area").map_err(db_err)?,
+      notes: r.str("notes").map_err(db_err)?,
+      mode: r.str("mode").map_err(db_err)?,
+      mode_task: r.int("mode_task").map_err(db_err)?,
+      retired: r.int("retired").map_err(db_err)? != 0,
+      goals: r.json[List[Int]]("goals").map_err(db_err)?,
+    })
+  }
+  Ok(out)
+}
+
+fn (a: Agents[fx]) goals() -> List[Goal] ! Str uses (net.dial, fs) {
+  var out: List[Goal] = []
+  for r in a.store.query("SELECT id, rank, title, state FROM agents_goals ORDER BY state = 'active' DESC, rank, id")? {
+    out.push(Goal{id: r.int("id").map_err(db_err)?, rank: r.int("rank").map_err(db_err)?, title: r.str("title").map_err(db_err)?, state: r.str("state").map_err(db_err)?})
+  }
+  Ok(out)
+}
+
+/// Fails when `name` may not start task `id`. In mode `single` the first task
+/// it starts becomes its one task.
+fn (a: Agents[fx]) may_start(name: Str, id: Int) -> () ! Str uses (net.dial, fs, sync) {
+  let x = a.list()?.find(fn(x) { x.name == name }) ?? return Ok(())
+  if x.mode == "paused" { return Err("${name} is paused: start nothing until its mode changes") }
+  if x.mode != "single" || x.mode_task == id { return Ok(()) }
+  let mine = a.store.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+    Ok(!tx.query("UPDATE agents SET mode_task = ? WHERE name = ? AND mode = 'single' AND mode_task = 0 RETURNING name", [sql.int(id), sql.str(name)]).map_err(db_err)?.is_empty())
+  })?
+  if mine { Ok(()) } else { Err("${name} is in mode single, and #${x.mode_task} is its one task: finish it, then stop") }
+}
+
+fn (a: Agents[fx]) change(name: Str, by: Str, f: fn(sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync)) -> () ! Str uses (net.dial, fs, clock, sync) {
+  if !commands.is_agent_name(name) { return Err("'${name}' is not an agent name (a-z, 0-9, - and _)") }
+  let now = a.store.now_ms()
+  a.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync) {
+    exec(tx, "INSERT INTO agents (name, updated_by, updated_ms) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET updated_by = ?2, updated_ms = ?3", [sql.str(name), sql.str(by), sql.int(now)])?
+    f(tx)
+  })
+}
+
+fn (a: Agents[(net.dial, fs, clock, log, fx)]) agent(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  if c.sub == "list" {
+    let all = a.list()?
+    if c.args.bool("json") { return Ok(json.encode(all).to_str_lossy() + "\n") }
+    return Ok(if all.is_empty() { "no agents\n" } else { all.map(line).join("") })
+  }
+  let name = c.args.arg("name")
+  if !c.lead && !(c.sub == "mode" && name == c.who) { return Err("only a lead changes agents") }
+  match c.sub {
+    "set" => {
+      var goals: List[Int] = []
+      let given = c.args.str_opt("goals")
+      for g in (given ?? "").split(",") {
+        if g.trim() != "" { goals.push(number(g, "a goal's number")?) }
+      }
+      a.change(name, c.who, fn(tx: sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync) {
+        for col in ["area", "notes"] {
+          match c.args.str_opt(col) {
+            Some(v) => exec(tx, "UPDATE agents SET ${col} = ? WHERE name = ?", [sql.str(v), sql.str(name)])?
+            None => {}
+          }
+        }
+        if given.is_some() {
+          exec(tx, "DELETE FROM agents_charter WHERE agent = ?", [sql.str(name)])?
+          for g in goals {
+            if tx.query("SELECT 1 FROM agents_goals WHERE id = ?", [sql.int(g)]).map_err(db_err)?.is_empty() { return Err("no goal #${g}") }
+            exec(tx, "INSERT INTO agents_charter (agent, goal) VALUES (?, ?) ON CONFLICT DO NOTHING", [sql.str(name), sql.int(g)])?
+          }
+        }
+        Ok(())
+      })?
+    }
+    "mode" => {
+      let mode = c.args.arg("mode")
+      if !MODES.contains(mode) { return Err("no mode '${mode}' (there are: ${MODES.join(", ")})") }
+      if c.args.is_set("task") && mode != "single" { return Err("--task goes with single") }
+      a.change(name, c.who, fn(tx: sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync) {
+        exec(tx, "UPDATE agents SET mode = ?, mode_task = ? WHERE name = ?", [sql.str(mode), sql.int(c.args.int("task")), sql.str(name)])?
+        let _ = a.bus.publish(a.ctx, tx, "agents.mode", ambient.jobj([("agent", ambient.jstr(name)), ("mode", ambient.jstr(mode)), ("by", ambient.jstr(c.who))]))?
+        Ok(())
+      })?
+    }
+    _ => a.change(name, c.who, fn(tx: sql.Tx[fs]) -> () ! Str uses (net.dial, fs, clock, sync) {
+      exec(tx, "UPDATE agents SET retired = ? WHERE name = ?", [sql.bool(c.sub == "retire"), sql.str(name)])
+    })?
+  }
+  Ok(a.list()?.filter(fn(x) { x.name == name }).map(line).join(""))
+}
+
+fn line(x: Agent) -> Str {
+  let task = if x.mode_task != 0 { " (#${x.mode_task})" } else { "" }
+  let goals = if x.goals.is_empty() { "" } else { ", goals ${x.goals.map(fn(g) { "#${g}" }).join(" ")}" }
+  "${x.name}: ${if x.retired { "retired" } else { x.mode + task }}${goals}${if x.area == "" { "" } else { ": ${x.area}" }}${if x.notes == "" { "" } else { " (${x.notes})" }}\n"
+}
+
+fn (a: Agents[fx]) goal(c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  if c.sub != "list" {
+    if !c.lead { return Err("only a lead changes goals") }
+    let id = if c.sub == "add" { 0 } else { number(c.args.arg("id"), "a goal's number")? }
+    let now = a.store.now_ms()
+    let rank = if c.sub == "move" { number(c.args.arg("rank"), "a place in the list")? } else if c.sub == "add" { c.args.int("rank") } else { 0 }
+    a.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      var goal = id
+      if c.sub == "add" {
+        goal = tx.query_one("INSERT INTO agents_goals (rank, title, updated_by, updated_ms) VALUES (0, ?, ?, ?) RETURNING id", [sql.str(c.args.rest("title").join(" ")), sql.str(c.who), sql.int(now)]).map_err(db_err)?.int("id").map_err(db_err)?
+      } else if tx.query("SELECT 1 FROM agents_goals WHERE id = ?", [sql.int(id)]).map_err(db_err)?.is_empty() {
+        return Err("no goal #${id}")
+      }
+      if c.sub == "state" {
+        let state = c.args.arg("state")
+        if !["active", "paused", "done"].contains(state) { return Err("a goal is active, paused or done") }
+        exec(tx, "UPDATE agents_goals SET state = ?, updated_by = ?, updated_ms = ? WHERE id = ?", [sql.str(state), sql.str(c.who), sql.int(now), sql.int(goal)])?
+      }
+      var ids: List[Int] = []
+      for r in tx.query("SELECT id FROM agents_goals WHERE state = 'active' ORDER BY rank, id").map_err(db_err)? { ids.push(r.int("id").map_err(db_err)?) }
+      if c.sub != "state" {
+        ids = ids.filter(fn(x) { x != goal })
+        ids.insert(if rank < 1 || rank > ids.len() { ids.len() } else { rank - 1 }, goal)
+      }
+      for (i, g) in ids.indexed() { exec(tx, "UPDATE agents_goals SET rank = ? WHERE id = ?", [sql.int(i + 1), sql.int(g)])? }
+      Ok(())
+    })?
+  }
+  let gs = a.goals()?
+  if c.sub == "list" && c.args.bool("json") { return Ok(json.encode(gs).to_str_lossy() + "\n") }
+  Ok(if gs.is_empty() { "no goals\n" } else { gs.map(fn(g) { "${if g.state == "active" { "${g.rank}." } else { "${g.state}:" }} #${g.id} ${g.title}\n" }).join("") })
+}
+
+/// Takes `goals`, `agents` and `charter` rows into an empty plugin.
+fn (a: Agents[fx]) import_(v: json.Value) -> json.Value ! Str uses (net.dial, fs, sync) {
+  a.store.tx(fn(tx: sql.Tx[fs]) -> json.Value ! Str {
+    if !tx.query("SELECT 1 FROM agents UNION ALL SELECT 1 FROM agents_goals").map_err(db_err)?.is_empty() { return Err("agents: there are agents or goals already") }
+    let data = sql.str(v.encode())
+    exec(tx, "INSERT INTO agents_goals (id, rank, title, state, updated_by, updated_ms) SELECT value->>'id', value->>'rank', value->>'title', value->>'state', value->>'updated_by', value->>'updated_ms' FROM json_each(?, '$.goals')", [data])?
+    exec(tx, "INSERT INTO agents (name, area, notes, mode, mode_task, retired, updated_by, updated_ms) SELECT value->>'name', value->>'area', value->>'notes', value->>'mode', value->>'mode_task', value->>'retired', value->>'updated_by', value->>'updated_ms' FROM json_each(?, '$.agents')", [data])?
+    exec(tx, "INSERT INTO agents_charter (agent, goal) SELECT value->>'agent', value->>'goal' FROM json_each(?, '$.charter')", [data])?
+    Ok(ambient.jbool(true))
+  })
+}
