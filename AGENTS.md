@@ -7,7 +7,8 @@ Rules for anyone working in this repository, person or agent.
 The repository is private now and is meant to become public, history
 included. Never commit account ids, tokens, private hostnames, addresses,
 personal paths, or details of private projects. Those belong in untracked
-configuration.
+configuration. `scripts/leakcheck.sh` must pass before every commit and
+push.
 
 ## Everything is a plugin
 

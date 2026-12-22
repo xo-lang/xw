@@ -22,8 +22,15 @@ keeps running until this one is proven.
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.
 
-## Open
+## Reusing code from the old private repository
 
-- Whether reviewed code from the old private repository may be reused here,
-  given that this repository becomes public. Until the owner decides,
-  nothing is copied.
+Decided by the owner, 2026-12-22: allowed, as long as nothing sensitive is
+in it. For each file or function brought over:
+
+1. Read it whole before it is added here.
+2. Leave behind anything about one organization: hosts, addresses, accounts,
+   paths, agent names, internal tools and task numbers, in code, comments,
+   tests and sample data. What a plugin needs of these is configuration.
+3. Run `scripts/leakcheck.sh` before the commit
+   ([how it works](../infrastructure/leak-check.md)). History counts: what
+   was committed once is published later.
