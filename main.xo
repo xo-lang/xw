@@ -1,0 +1,46 @@
+// xw: a work system for AI agents. See knowledgebase/designs.
+use github.com/xo-lang/xw/kernel
+use std/cli
+use std/json
+use std/path
+
+const VERSION = "0.1.0-dev"
+
+fn read_config(files: Fs, file: Str) -> kernel.Config ! Str uses fs {
+  let text = match files.read(file) {
+    Ok(t) => t
+    Err(FsErr.NotFound(_)) => return Ok(kernel.Config{})
+    Err(e) => return Err("${file}: ${e}")
+  }
+  json.decode[kernel.Config](text).map_err(fn(e) { "${file}: ${e}" })
+}
+
+fn run(os: Os) -> () ! Str {
+  let home = os.env.home() ?? e => return Err("${e}")
+  let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
+  let db = os.env.get("XW_DB") ?? (if cfg.db != "" { cfg.db } else { "${home}/.local/share/xw/xw.db" })
+  os.fs.create_dir_all(path.dir(db)) ?? e => return Err("${db}: ${e}")
+  let k = kernel.start(os.net, os.fs, os.clock, db, disabled: cfg.disabled)?
+  let root = cli.command("xw", "a work system for AI agents", version: VERSION, commands: k.commands.list(), flags: [
+    cli.str_flag("as", "who you are", env: "XW_AS", value: "agent"),
+  ])
+  let args = cli.parse_or_exit(root, os.env, os.stdio, os.proc)
+  let who = args.str("as")
+  if who == "" { return Err("say who you are: --as NAME, or XW_AS") }
+  let out = k.commands.run(who, cfg.leads.contains(who), args)
+  // The command is saved whatever happens to the deliveries.
+  k.deliver() ?? e => os.stdio.eprintln("xw: events wait for the next command: ${e}")
+  k.stop()?
+  os.stdio.print(out?)
+  Ok(())
+}
+
+fn main(os: Os) {
+  match run(os) {
+    Ok(_) => {}
+    Err(e) => {
+      os.stdio.eprintln("xw: ${e}")
+      os.proc.exit(1)
+    }
+  }
+}

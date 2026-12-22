@@ -1,0 +1,65 @@
+// The command line as a plugin surface: each plugin adds its own commands, and
+// they leave with it.
+use github.com/xo-lang/ambient
+use std/cli
+
+/// Who runs a command, and what they typed.
+pub struct Call {
+  pub who: Str
+  /// `who` may act on everyone's work, not only their own.
+  pub lead: Bool
+  pub args: cli.Parsed
+  /// The words after the command's own name: "add" for `xw task add`.
+  pub sub: Str
+}
+
+struct Entry[fx: Effects] {
+  id: Int
+  name: Str
+  command: cli.Command
+  run: fn(Call) -> Str ! Str uses (sync, fx)
+}
+
+pub struct Commands[fx: Effects] {
+  entries: Mutex[List[Entry[fx]]]
+  next_id: Atomic[Int]
+}
+
+pub fn new_commands[fx: Effects](_rt: ambient.Ambient[fx]) -> Commands[fx] {
+  Commands{entries: Mutex.new([]), next_id: Atomic.new(0)}
+}
+
+/// Adds the command `name` for the plugin of `ctx`. The plugin's contract must
+/// provide `cmd:NAME`. `run` returns the text to print.
+pub fn (c: Commands[fx]) add(ctx: ambient.Context[fx], name: Str, command: cli.Command, run: fn(Call) -> Str ! Str uses (sync, fx)) -> () ! Str uses (sync, fx) {
+  ctx.permit("provide", "cmd:${name}")?
+  let id = c.next_id.add(1)
+  let entry: Entry[fx] = Entry{id: id, name: name, command: command, run: run}
+  let taken = c.entries.with(fn(var l: List[Entry[fx]]) -> Bool {
+    if l.any(fn(x) { x.name == name }) { return true }
+    l.push(entry)
+    false
+  })
+  if taken { return Err("the command '${name}' already exists") }
+  // The contract's `cmd:NAME`, so other plugins can see the command exists.
+  let _ = ctx.provide("cmd:${name}", ambient.jbool(true))
+  let _ = ctx.effect("command:${name}", fn() {
+    // xo:allow XO0804 removes only this command, by its own id
+    c.entries.with(fn(var l: List[Entry[fx]]) { l = l.filter(fn(x) { x.id != id }); 0 })
+  })
+  Ok(())
+}
+
+/// Every command of the mounted plugins, by name.
+pub fn (c: Commands[fx]) list() -> List[cli.Command] uses sync {
+  c.entries.with(fn(l: List[Entry[fx]]) -> List[Entry[fx]] { l }).sort_by(fn(e) { e.name }).map(fn(e) { e.command })
+}
+
+/// Runs the command `args` selected.
+pub fn (c: Commands[fx]) run(who: Str, lead: Bool, args: cli.Parsed) -> Str ! Str uses (sync, fx) {
+  let words = args.command().fields()
+  if words.is_empty() { return Err("no command given (xw --help lists them)") }
+  let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
+  let e = found ?? return Err("no command '${words[0]}'")
+  (e.run)(Call{who: who, lead: lead, args: args, sub: words[1..].join(" ")})
+}

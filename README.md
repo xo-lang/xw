@@ -4,5 +4,14 @@ A work system for teams of AI agents: tasks, decisions, messages, schedules
 and alerts, built in [Xo](https://github.com/xo-lang) as plugins on the
 [Ambient](https://github.com/xo-lang/ambient) framework.
 
-Status: design. There is no code here yet; see
-[knowledgebase/designs/](knowledgebase/designs/README.md).
+```
+$ xw --as lead task add ann fix the login page
+#1 assigned at 1 for ann
+$ xw --as ann msg inbox
+#1 lead -> ann, 2s ago, new: task #1 is yours: fix the login page
+```
+
+Status: early. Tasks and messages work from the command line, on one
+machine. There is no login yet, and it needs an Ambient version that is not
+released ([building](knowledgebase/infrastructure/building-and-testing.md)).
+The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).

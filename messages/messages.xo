@@ -1,0 +1,201 @@
+// Messages between agents, in threads, and a message to an agent when someone
+// gives it a task.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  thread INTEGER NOT NULL,
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  body TEXT NOT NULL,
+  delivered_ms INTEGER,
+  read_ms INTEGER
+);
+CREATE INDEX messages_unread ON messages (recipient, id) WHERE read_ms IS NULL;
+CREATE INDEX messages_thread ON messages (thread, id);
+"""
+
+/// The longest body, in bytes.
+pub const MAX_BODY = 8000
+
+pub struct Message {
+  pub id: Int
+  pub at_ms: Int
+  /// The id of the message that started the conversation.
+  pub thread: Int
+  pub sender: Str
+  pub recipient: Str
+  pub body: Str
+  /// When its recipient's harness took it, and when it was marked read.
+  pub delivered_ms: Int?
+  pub read_ms: Int?
+} derive Json
+
+pub struct Messages {
+  store: store.Store
+}
+
+/// The `messages` plugin. It listens to `tasks.assigned`, which may never come:
+/// it works without the `tasks` plugin.
+pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "messages",
+    contract: Some(ambient.PluginContract{
+      provides: [
+        ambient.ServiceContract{
+          name: "messages:send",
+          input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("body", "str")]),
+          output: ambient.Shape.Fields(fields: [("id", "int")]),
+        },
+        ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "cmd:msg"},
+      ],
+      listens: ["tasks.assigned"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("messages", [("00001_messages.sql", SCHEMA)])?
+      let m = Messages{store: st}
+      bus.subscribe(ctx, "tasks.assigned", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let p = ev.payload
+        let _ = insert(tx, m.store.now_ms(), ambient.get_str(p, "by"), ambient.get_str(p, "agent"), "task #${ambient.get_int(p, "id", 0)} is yours: ${ambient.get_str(p, "title")}", 0)?
+        Ok(())
+      })?
+      let _ = ctx.provide_fn("messages:send", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let id = m.send(ambient.get_str(v, "from"), ambient.get_str(v, "to"), ambient.get_str(v, "body"), reply: ambient.get_int(v, "reply", 0))?
+        Ok(ambient.jobj([("id", ambient.jint(id))]))
+      })
+      let _ = ctx.provide_fn("messages:inbox", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(m.inbox(ambient.get_str(v, "agent"), mark: ambient.get_bool(v, "mark", false))?))
+      })
+      cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { m.command(c) })
+    },
+  }
+}
+
+fn msg_command() -> cli.Command {
+  let as_json = cli.bool_flag("json", "as JSON")
+  let id = cli.arg("id", "the message's number")
+  cli.command("msg", "messages between agents", commands: [
+    cli.command("inbox", "your unread messages, oldest first", flags: [as_json, cli.bool_flag("mark", "note that they were delivered")]),
+    cli.command("send", "send a message", args: [cli.arg("to", "an agent"), cli.rest("text", "the message", min: 1)], flags: [cli.int_flag("reply", "the message this answers")]),
+    cli.command("ack", "mark a message read", args: [id]),
+    cli.command("thread", "the conversation a message belongs to", args: [id], flags: [as_json]),
+  ])
+}
+
+fn (m: Messages) command(c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let show = fn(ms: List[Message]) -> Str uses (clock, sync) {
+    if c.args.bool("json") { json.encode(ms).to_str_lossy() + "\n" } else { text(ms, m.store.now_ms()) }
+  }
+  match c.sub {
+    "inbox" => return Ok(show(m.inbox(c.who, mark: c.args.bool("mark"))?))
+    "send" => {
+      let to = c.args.arg("to")
+      let id = m.send(c.who, to, c.args.rest("text").join(" "), reply: c.args.int("reply"))?
+      return Ok("message #${id} sent to ${to}\n")
+    }
+    _ => {}
+  }
+  let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a message number")
+  if c.sub == "ack" {
+    return if m.ack(c.who, id)? { Ok("message #${id} read\n") } else { Err("no unread message #${id} of yours") }
+  }
+  let ms = m.thread(id)?
+  if !c.lead && !ms.any(fn(x) { x.sender == c.who || x.recipient == c.who }) { return Err("no message #${id} of yours") }
+  Ok(show(ms))
+}
+
+fn text(ms: List[Message], now: Int) -> Str {
+  if ms.is_empty() { return "no unread messages\n" }
+  var out = ""
+  for x in ms {
+    let state = if x.read_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" }
+    let thread = if x.thread == x.id { "" } else { ", thread #${x.thread}" }
+    out = "${out}#${x.id} ${x.sender} -> ${x.recipient}, ${commands.ago(now - x.at_ms)} ago, ${state}${thread}: ${x.body}\n"
+  }
+  out
+}
+
+const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms"
+
+fn read(r: sql.Row) -> Message ! sql.SqlErr {
+  Ok(Message{
+    id: r.int("id")?,
+    at_ms: r.int("at_ms")?,
+    thread: r.int("thread")?,
+    sender: r.str("sender")?,
+    recipient: r.str("recipient")?,
+    body: r.str("body")?,
+    delivered_ms: r.int_opt("delivered_ms")?,
+    read_ms: r.int_opt("read_ms")?,
+  })
+}
+
+fn read_all(rows: List[sql.Row]) -> List[Message] ! Str {
+  var out: List[Message] = []
+  for r in rows { out.push(read(r) ?? e => return Err("messages: ${e}")) }
+  Ok(out)
+}
+
+fn insert(tx: sql.Tx[fs], now: Int, from: Str, to: Str, body: Str, thread: Int) -> Int ! Str uses (net.dial, fs) {
+  let bad = fn(e: sql.SqlErr) -> Str { "messages: ${e}" }
+  let id = tx.query_one("INSERT INTO messages (at_ms, thread, sender, recipient, body) VALUES (?, ?, ?, ?, ?) RETURNING id", [
+    sql.int(now), sql.int(thread), sql.str(from), sql.str(to), sql.str(body),
+  ]).map_err(bad)?.int("id").map_err(bad)?
+  if thread == 0 { let _ = tx.exec("UPDATE messages SET thread = id WHERE id = ?", [sql.int(id)]).map_err(bad)? }
+  Ok(id)
+}
+
+/// Sends a message and returns its number. `reply` is a message `from` sent
+/// or received, whose conversation this one joins (0: a new one).
+pub fn (m: Messages) send(from: Str, to: Str, body: Str, reply: Int = 0) -> Int ! Str uses (net.dial, fs, clock, sync) {
+  if !commands.is_agent_name(from) || !commands.is_agent_name(to) { return Err("'${from}' to '${to}': agent names are a-z, 0-9, - and _") }
+  if body.trim() == "" { return Err("the message is empty") }
+  if body.len() > MAX_BODY { return Err("the message is ${body.len()} bytes; the most is ${MAX_BODY}") }
+  var thread = 0
+  if reply != 0 {
+    let ms = m.thread(reply)?
+    if !ms.any(fn(x) { x.sender == from || x.recipient == from }) { return Err("no message #${reply} of yours") }
+    thread = ms[0].thread
+  }
+  let now = m.store.now_ms()
+  m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str { insert(tx, now, from, to, body.trim(), thread) })
+}
+
+/// The unread messages of `agent`, oldest first, at most 50. `mark` notes that
+/// they were delivered.
+pub fn (m: Messages) inbox(agent: Str, mark: Bool = false) -> List[Message] ! Str uses (net.dial, fs, clock, sync) {
+  let ms = read_all(m.store.query("SELECT ${COLS} FROM messages WHERE recipient = ? AND read_ms IS NULL ORDER BY id LIMIT 50", [sql.str(agent)])?)?
+  if mark && ms.any(fn(x) { x.delivered_ms.is_none() }) {
+    let now = m.store.now_ms()
+    m.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE messages SET delivered_ms = ? WHERE recipient = ? AND read_ms IS NULL AND delivered_ms IS NULL AND id <= ?", [sql.int(now), sql.str(agent), sql.int(ms[ms.len() - 1].id)]) ?? e => return Err("messages: ${e}")
+      Ok(())
+    })?
+  }
+  Ok(ms)
+}
+
+/// Marks a message read. False when `agent` has no such unread message.
+pub fn (m: Messages) ack(agent: Str, id: Int) -> Bool ! Str uses (net.dial, fs, clock, sync) {
+  let now = m.store.now_ms()
+  m.store.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+    let r = tx.query("UPDATE messages SET read_ms = ?1, delivered_ms = coalesce(delivered_ms, ?1) WHERE id = ?2 AND recipient = ?3 AND read_ms IS NULL RETURNING id", [sql.int(now), sql.int(id), sql.str(agent)]) ?? e => return Err("messages: ${e}")
+    Ok(!r.is_empty())
+  })
+}
+
+/// The whole conversation message `id` is in, oldest first; empty when there
+/// is no such message.
+pub fn (m: Messages) thread(id: Int) -> List[Message] ! Str uses (net.dial, fs) {
+  read_all(m.store.query("SELECT ${COLS} FROM messages WHERE thread = (SELECT thread FROM messages WHERE id = ?) ORDER BY id", [sql.int(id)])?)
+}

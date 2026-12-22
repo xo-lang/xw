@@ -1,0 +1,55 @@
+// The kernel: opens the database, mounts the plugins that are not turned off,
+// and shuts down. It knows no plugin's business.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/messages
+use github.com/xo-lang/xw/tasks
+
+/// `~/.config/xw/config.json`.
+pub struct Config {
+  /// The database file ("": `~/.local/share/xw/xw.db`).
+  pub db: Str = ""
+  /// Agents that may act on everyone's work.
+  pub leads: List[Str] = []
+  /// Plugins that are not mounted.
+  pub disabled: List[Str] = []
+} derive Json
+
+/// Every plugin that is compiled in.
+pub const PLUGINS = ["messages", "tasks"]
+
+pub struct Kernel {
+  pub rt: ambient.Ambient[(net.dial, fs, clock, log)]
+  pub store: store.Store
+  pub bus: events.Bus[(net.dial, fs, clock, log)]
+  pub commands: commands.Commands[(net.dial, fs, clock, log)]
+}
+
+pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], db: Str, disabled: List[Str] = []) -> Kernel ! Str uses (net.dial, fs, clock, log, sync) {
+  for d in disabled {
+    if !PLUGINS.contains(d) { return Err("config: no plugin '${d}' to disable (there are: ${PLUGINS.join(", ")})") }
+  }
+  let st = store.open(net, fs_, clock_, db)?
+  let rt: ambient.Ambient[(net.dial, fs, clock, log)] = ambient.new_ambient_with()
+  let bus = events.new_bus(rt, st)?
+  let cmds = commands.new_commands(rt)
+  for spec in [messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds)] {
+    if disabled.contains(spec.name) { continue }
+    let _ = rt.mount(spec)?
+  }
+  Ok(Kernel{rt: rt, store: st, bus: bus, commands: cmds})
+}
+
+/// Delivers every event that is due. One process does this after its command;
+/// what fails stays in the database for the next.
+pub fn (k: Kernel) deliver() -> () ! Str uses (net.dial, fs, clock, log, sync) {
+  while k.bus.deliver_due()? > 0 {}
+  Ok(())
+}
+
+pub fn (k: Kernel) stop() -> () ! Str uses (net.dial, fs, sync) {
+  k.rt.shutdown()
+  k.store.close()
+}

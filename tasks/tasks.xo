@@ -1,0 +1,323 @@
+// Work queues: every agent has an ordered list of tasks, and every change is
+// kept in the task's history.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/events
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent TEXT NOT NULL,
+  pos INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  state TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  sha TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  done_ms INTEGER
+);
+CREATE INDEX tasks_queue ON tasks (agent, pos) WHERE state NOT IN ('done', 'dropped');
+CREATE TABLE tasks_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks (id),
+  at_ms INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  state TEXT NOT NULL,
+  note TEXT NOT NULL
+);
+CREATE INDEX tasks_log_task ON tasks_log (task_id, id);
+"""
+
+const DAY_MS = 86_400_000
+
+pub struct Tasks[fx: Effects] {
+  store: store.Store
+  bus: events.Bus[fx]
+  ctx: ambient.Context[fx]
+}
+
+/// The `tasks` plugin. Events: `tasks.assigned` when someone gives an agent a
+/// task (`id`, `agent`, `title`, `by`), and `tasks.state` when one changes
+/// state (`id`, `agent`, `title`, `by`, `state`, `note`).
+pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  let str = fn(names: List[Str]) -> ambient.Shape { ambient.Shape.Fields(fields: names.map(fn(n) { (n, if n == "id" { "int" } else { "str" }) })) }
+  ambient.PluginSpec{
+    name: "tasks",
+    contract: Some(ambient.PluginContract{
+      provides: [
+        ambient.ServiceContract{name: "tasks:add", input: str(["agent", "title", "by"]), output: str(["id"])},
+        ambient.ServiceContract{name: "tasks:get", input: str(["id"])},
+        ambient.ServiceContract{name: "tasks:queue"},
+        ambient.ServiceContract{name: "cmd:task"},
+        ambient.ServiceContract{name: "cmd:queue"},
+      ],
+      emits: ["tasks.assigned", "tasks.state"],
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("tasks", [("00001_tasks.sql", SCHEMA)])?
+      let t = Tasks{store: st, bus: bus, ctx: ctx}
+      let _ = ctx.provide_fn("tasks:add", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let kind = ambient.get_str(v, "kind")
+        let id = t.add(ambient.get_str(v, "by"), ambient.get_str(v, "agent"), ambient.get_str(v, "title"), pos: ambient.get_int(v, "pos", 0), kind: if kind == "" { "work" } else { kind })?
+        Ok(ambient.jobj([("id", ambient.jint(id))]))
+      })
+      let _ = ctx.provide_fn("tasks:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(t.get(ambient.get_int(v, "id", 0))?))
+      })
+      let _ = ctx.provide_fn("tasks:queue", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(t.queue(ambient.get_str(v, "agent"), ambient.get_bool(v, "done", false))?))
+      })
+      cmds.add(ctx, "queue", queue_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let ts = t.queue(c.args.arg_opt("agent") ?? "", c.args.bool("done"))?
+        Ok(if c.args.bool("json") { json.encode(ts).to_str_lossy() + "\n" } else { queue_text(ts) })
+      })?
+      cmds.add(ctx, "task", task_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { t.command(c) })
+    },
+  }
+}
+
+fn queue_command() -> cli.Command {
+  cli.command("queue", "the open tasks, in order", args: [cli.arg("agent", "only this agent's", optional: true)], flags: [
+    cli.bool_flag("done", "also the ones closed in the last day"),
+    cli.bool_flag("json", "as JSON"),
+  ])
+}
+
+fn task_command() -> cli.Command {
+  let id = cli.arg("id", "the task's number")
+  let pos = cli.int_flag("pos", "its place in the queue, 1 first (default: last)")
+  let verb = fn(name: Str, help: Str, note: Str) -> cli.Command {
+    cli.command(name, help, args: if note == "" { [id] } else { [id, cli.rest("note", note)] })
+  }
+  cli.command("task", "add tasks and move them along", commands: [
+    cli.command("add", "add a task to an agent's queue", args: [cli.arg("agent", "whose queue"), cli.rest("title", "what to do", min: 1)], flags: [pos, cli.bool_flag("bug", "a bug fix")]),
+    cli.command("show", "one task with its history", args: [id]),
+    cli.command("assign", "give a task to another agent (leads)", args: [id, cli.arg("agent", "the new owner")], flags: [pos]),
+    cli.command("move", "change a task's place in its queue", args: [id, cli.arg("pos", "1 first")]),
+    cli.command("title", "reword a task", args: [id, cli.rest("title", "the new title", min: 1)]),
+    verb("ack", "you have seen it", ""),
+    verb("start", "you are working on it", ""),
+    verb("gate", "it is being tested", ""),
+    verb("push", "it is pushed", "the commit"),
+    verb("done", "it is finished", "a note"),
+    verb("block", "it cannot go on", "why"),
+    verb("drop", "it will not be done", "why"),
+    verb("park", "set it aside", "why"),
+    verb("queue", "back to the queue", ""),
+  ])
+}
+
+fn (t: Tasks[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let brief = fn(x: Task) -> Str { "#${x.id} ${x.state} at ${x.pos} for ${x.agent}\n" }
+  if c.sub == "add" {
+    let agent = c.args.arg("agent")
+    let title = c.args.rest("title").join(" ")
+    if agent != c.who && !c.lead { return Err("only a lead adds tasks for someone else") }
+    var warn = ""
+    for o in t.queue(agent)? {
+      if similar_title(o.title, title) { warn = "${warn}warning: like #${o.id} [${o.state}] ${o.title}\n" }
+    }
+    let id = t.add(c.who, agent, title, pos: c.args.int("pos"), kind: if c.args.bool("bug") { "bug" } else { "work" })?
+    return Ok(warn + brief(t.get(id)?))
+  }
+  let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a task number")
+  let x = t.get(id)?
+  if c.sub == "show" { return t.show(x) }
+  if x.agent != c.who && !c.lead { return Err("task #${id} is ${x.agent}'s") }
+  match c.sub {
+    "assign" => {
+      if !c.lead { return Err("only a lead assigns tasks") }
+      t.assign(c.who, id, c.args.arg("agent"), pos: c.args.int("pos"))?
+    }
+    "move" => t.move_to(c.who, id, Int.parse(c.args.arg("pos")) ?? return Err("'${c.args.arg("pos")}' is not a place in the queue"))?
+    "title" => t.retitle(c.who, id, c.args.rest("title").join(" "))?
+    verb => {
+      let state = state_of(verb) ?? return Err("no command 'task ${verb}'")
+      let note = if ["ack", "start", "gate", "queue"].contains(verb) { "" } else { c.args.rest("note").join(" ") }
+      t.set_state(c.who, id, state, note)?
+    }
+  }
+  Ok(brief(t.get(id)?))
+}
+
+const COLS = "id, agent, pos, title, state, kind, reason, sha, created_by, created_ms, updated_ms"
+
+fn read(r: sql.Row) -> Task ! sql.SqlErr {
+  Ok(Task{
+    id: r.int("id")?,
+    agent: r.str("agent")?,
+    pos: r.int("pos")?,
+    title: r.str("title")?,
+    state: r.str("state")?,
+    kind: r.str("kind")?,
+    reason: r.str("reason")?,
+    sha: r.str("sha")?,
+    created_by: r.str("created_by")?,
+    created_ms: r.int("created_ms")?,
+    updated_ms: r.int("updated_ms")?,
+  })
+}
+
+fn read_all(rows: List[sql.Row]) -> List[Task] ! Str {
+  var out: List[Task] = []
+  for r in rows { out.push(read(r) ?? e => return Err("tasks: ${e}")) }
+  Ok(out)
+}
+
+/// The open tasks in queue order, of one agent or (empty) of all; `done` adds
+/// those closed in the last day.
+pub fn (t: Tasks[fx]) queue(agent: Str = "", done: Bool = false) -> List[Task] ! Str uses (net.dial, fs, clock) {
+  read_all(t.store.query(
+    "SELECT ${COLS} FROM tasks WHERE (?1 = '' OR agent = ?1) AND (state NOT IN ('done', 'dropped') OR (?2 AND done_ms > ?3)) ORDER BY agent, state IN ('done', 'dropped'), pos, id",
+    [sql.str(agent), sql.bool(done), sql.int(t.store.now_ms() - DAY_MS)],
+  )?)
+}
+
+pub fn (t: Tasks[fx]) get(id: Int) -> Task ! Str uses (net.dial, fs) {
+  let l = read_all(t.store.query("SELECT ${COLS} FROM tasks WHERE id = ?", [sql.int(id)])?)?
+  l.first().or_err("no task #${id}")
+}
+
+fn (t: Tasks[fx]) show(x: Task) -> Str ! Str uses (net.dial, fs, clock) {
+  var out = "${x.agent}\n${row_text(x)}\n"
+  let now = t.store.now_ms()
+  for r in t.store.query("SELECT at_ms, by, state, note FROM tasks_log WHERE task_id = ? ORDER BY id", [sql.int(x.id)])? {
+    let bad = fn(e: sql.SqlErr) -> Str { "tasks: ${e}" }
+    let note = r.str("note").map_err(bad)?
+    out = "${out}  ${commands.ago(now - r.int("at_ms").map_err(bad)?)} ago ${r.str("by").map_err(bad)?}: ${r.str("state").map_err(bad)?}${if note == "" { "" } else { " (${note})" }}\n"
+  }
+  Ok(out)
+}
+
+/// Adds a task and returns its number. `pos` 0 puts it last. Its state is
+/// `assigned` when someone else adds it, and `queued` when its agent does.
+pub fn (t: Tasks[fx]) add(by: Str, agent: Str, title: Str, pos: Int = 0, kind: Str = "work") -> Int ! Str uses (net.dial, fs, clock, sync) {
+  if by == "" { return Err("tasks: who adds it?") }
+  if !commands.is_agent_name(agent) { return Err("'${agent}' is not an agent name (a-z, 0-9, - and _)") }
+  if title.trim() == "" { return Err("a task needs a title") }
+  if kind != "work" && kind != "bug" { return Err("a task's kind is work or bug") }
+  let state = if by == agent { "queued" } else { "assigned" }
+  let now = t.store.now_ms()
+  t.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+    let row = tx.query_one(
+      "INSERT INTO tasks (agent, pos, title, state, kind, created_by, created_ms, updated_ms) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING ${COLS}",
+      [sql.str(agent), sql.str(title.trim()), sql.str(state), sql.str(kind), sql.str(by), sql.int(now)],
+    ) ?? e => return Err("tasks: ${e}")
+    let x = read(row) ?? e => return Err("tasks: ${e}")
+    place(tx, agent, x.id, pos)?
+    record(tx, x.id, now, by, state, "added")?
+    if by != agent { t.tell(tx, "tasks.assigned", x, by, [])? }
+    Ok(x.id)
+  })
+}
+
+/// Gives a task to `agent`, open again if it was closed.
+pub fn (t: Tasks[fx]) assign(by: Str, id: Int, agent: Str, pos: Int = 0) -> () ! Str uses (net.dial, fs, clock, sync) {
+  if !commands.is_agent_name(agent) { return Err("'${agent}' is not an agent name (a-z, 0-9, - and _)") }
+  let now = t.store.now_ms()
+  t.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let old = locked(tx, id)?
+    exec(tx, "UPDATE tasks SET agent = ?1, state = 'assigned', reason = '', done_ms = NULL, updated_ms = ?2 WHERE id = ?3", [sql.str(agent), sql.int(now), sql.int(id)])?
+    place(tx, agent, id, pos)?
+    if old.agent != agent { close_up(tx, old.agent)? }
+    record(tx, id, now, by, "assigned", "to ${agent}")?
+    var x = old
+    x.agent = agent
+    if by != agent { t.tell(tx, "tasks.assigned", x, by, [])? }
+    Ok(())
+  })
+}
+
+/// Puts an open task at `pos` of its agent's queue.
+pub fn (t: Tasks[fx]) move_to(by: Str, id: Int, pos: Int) -> () ! Str uses (net.dial, fs, clock, sync) {
+  if pos < 1 { return Err("places in the queue start at 1") }
+  let now = t.store.now_ms()
+  t.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let x = locked(tx, id)?
+    if closed(x.state) { return Err("task #${id} is ${x.state}") }
+    place(tx, x.agent, id, pos)?
+    record(tx, id, now, by, "moved", "to ${pos}")
+  })
+}
+
+pub fn (t: Tasks[fx]) retitle(by: Str, id: Int, title: Str) -> () ! Str uses (net.dial, fs, clock, sync) {
+  if title.trim() == "" { return Err("a task needs a title") }
+  let now = t.store.now_ms()
+  t.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let old = locked(tx, id)?
+    exec(tx, "UPDATE tasks SET title = ?1, updated_ms = ?2 WHERE id = ?3", [sql.str(title.trim()), sql.int(now), sql.int(id)])?
+    record(tx, id, now, by, "title", "was: ${old.title}")
+  })
+}
+
+/// Sets a task's state. `note` is the commit for `pushed` and the reason for
+/// `blocked`, and both need one. A closed task leaves the queue, and one that
+/// is opened again goes last.
+pub fn (t: Tasks[fx]) set_state(by: Str, id: Int, state: Str, note: Str = "") -> () ! Str uses (net.dial, fs, clock, sync) {
+  if !STATES.contains(state) { return Err("no task state '${state}'") }
+  if state == "pushed" && note == "" { return Err("say which commit") }
+  if state == "blocked" && note == "" { return Err("say why it is blocked") }
+  let now = t.store.now_ms()
+  t.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let old = locked(tx, id)?
+    let reason = if ["blocked", "dropped", "parked"].contains(state) { note } else { "" }
+    exec(tx, "UPDATE tasks SET state = ?1, sha = CASE WHEN ?1 = 'pushed' THEN ?2 ELSE sha END, reason = ?3, updated_ms = ?4, done_ms = CASE WHEN ?5 THEN ?4 END WHERE id = ?6", [
+      sql.str(state), sql.str(note), sql.str(reason), sql.int(now), sql.bool(closed(state)), sql.int(id),
+    ])?
+    if closed(state) { close_up(tx, old.agent)? } else if closed(old.state) { place(tx, old.agent, id, 0)? }
+    record(tx, id, now, by, state, note)?
+    t.tell(tx, "tasks.state", old, by, [("state", ambient.jstr(state)), ("note", ambient.jstr(note))])
+  })
+}
+
+fn (t: Tasks[fx]) tell(tx: sql.Tx[fs], topic: Str, x: Task, by: Str, more: List[(Str, json.Value)]) -> () ! Str uses (net.dial, fs, clock, sync) {
+  var fields = [("id", ambient.jint(x.id)), ("agent", ambient.jstr(x.agent)), ("title", ambient.jstr(x.title)), ("by", ambient.jstr(by))]
+  for f in more { fields.push(f) }
+  let _ = t.bus.publish(t.ctx, tx, topic, ambient.jobj(fields))?
+  Ok(())
+}
+
+fn exec(tx: sql.Tx[fs], q: Str, args: List[sql.SqlValue]) -> () ! Str uses (net.dial, fs) {
+  let _ = tx.exec(q, args) ?? e => return Err("tasks: ${e}")
+  Ok(())
+}
+
+fn locked(tx: sql.Tx[fs], id: Int) -> Task ! Str uses (net.dial, fs) {
+  let rows = tx.query("SELECT ${COLS} FROM tasks WHERE id = ?", [sql.int(id)]) ?? e => return Err("tasks: ${e}")
+  read_all(rows)?.first().or_err("no task #${id}")
+}
+
+fn record(tx: sql.Tx[fs], id: Int, now: Int, by: Str, state: Str, note: Str) -> () ! Str uses (net.dial, fs) {
+  exec(tx, "INSERT INTO tasks_log (task_id, at_ms, by, state, note) VALUES (?, ?, ?, ?, ?)", [sql.int(id), sql.int(now), sql.str(by), sql.str(state), sql.str(note)])
+}
+
+fn open_ids(tx: sql.Tx[fs], agent: Str) -> List[Int] ! Str uses (net.dial, fs) {
+  let rows = tx.query("SELECT id FROM tasks WHERE agent = ? AND state NOT IN ('done', 'dropped') ORDER BY pos, id", [sql.str(agent)]) ?? e => return Err("tasks: ${e}")
+  var out: List[Int] = []
+  for r in rows { out.push(r.int("id") ?? e => return Err("tasks: ${e}")) }
+  Ok(out)
+}
+
+fn number(tx: sql.Tx[fs], ids: List[Int]) -> () ! Str uses (net.dial, fs) {
+  for (i, id) in ids.indexed() {
+    exec(tx, "UPDATE tasks SET pos = ?1 WHERE id = ?2 AND pos <> ?1", [sql.int(i + 1), sql.int(id)])?
+  }
+  Ok(())
+}
+
+fn close_up(tx: sql.Tx[fs], agent: Str) -> () ! Str uses (net.dial, fs) { number(tx, open_ids(tx, agent)?) }
+
+/// Puts task `id` at `pos` (0, or past the end: last) and renumbers the rest.
+fn place(tx: sql.Tx[fs], agent: Str, id: Int, pos: Int) -> () ! Str uses (net.dial, fs) {
+  var ids = open_ids(tx, agent)?.filter(fn(x) { x != id })
+  ids.insert(if pos < 1 || pos > ids.len() { ids.len() } else { pos - 1 }, id)
+  number(tx, ids)
+}

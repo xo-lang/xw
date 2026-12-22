@@ -1,0 +1,122 @@
+use github.com/xo-lang/ambient
+use std/cli
+
+fn temp(files: Fs, clock_: Clock[clock], name: Str) -> Str ! uses (clock, fs) {
+  let dir = "/tmp/xw_test_${name}_${clock_.now().unix_nanos()}"
+  files.create_dir_all(dir)?
+  dir
+}
+
+/// Runs a command line as `who` ("lead" is a lead), then delivers events.
+fn xw(k: Kernel, env: Env, who: Str, line: List[Str]) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) {
+  let args = cli.parse(cli.command("xw", "", commands: k.commands.list()), line, env) ?? e => return Err("usage: ${e.display()}")
+  let out = k.commands.run(who, who == "lead", args)
+  k.deliver()?
+  out
+}
+
+test "a queue keeps its order through adds, moves, closes and reopening" uses (clock, fs, net.dial, log, env) {
+  let dir = temp(os.fs, os.clock, "queue")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) { xw(k, os.env, who, line.fields()) }
+  expect(go("ann", "queue")) == Ok("no tasks\n")
+  expect(go("ann", "task add ann write the parser")) == Ok("#1 queued at 1 for ann\n")
+  expect(go("lead", "task add ann --bug fix login")) == Ok("#2 assigned at 2 for ann\n")
+  expect(go("lead", "task add ann --pos 1 ship it")) == Ok("#3 assigned at 1 for ann\n")
+  expect(go("ann", "task add ann write parser")) == Ok("warning: like #1 [queued] write the parser\n#4 queued at 4 for ann\n")
+  expect(go("ann", "task move 4 1")) == Ok("#4 queued at 1 for ann\n")
+  expect(go("ann", "task drop 4 same as 1")) == Ok("#4 dropped at 1 for ann\n")
+  expect(go("ann", "task start 1")) == Ok("#1 working at 2 for ann\n")
+  expect(go("ann", "task push 1 0123456789abcdef")) == Ok("#1 pushed at 2 for ann\n")
+  expect(go("ann", "task block #2 needs a key")) == Ok("#2 blocked at 3 for ann\n")
+  expect(go("ann", "queue ann")) == Ok("ann:\n  1. #3 [assigned] ship it\n  2. #1 [pushed] write the parser 012345678\n  3. #2 [blocked] bug: fix login blocked: needs a key\n")
+  expect(go("ann", "task done 3")) == Ok("#3 done at 1 for ann\n")
+  expect(go("ann", "task queue 3")) == Ok("#3 queued at 3 for ann\n")
+  expect(go("lead", "task assign 1 bob")) == Ok("#1 assigned at 1 for bob\n")
+  expect(go("ann", "queue")) == Ok("ann:\n  1. #2 [blocked] bug: fix login blocked: needs a key\n  2. #3 [queued] ship it\nbob:\n  1. #1 [assigned] write the parser 012345678\n")
+  expect(go("ann", "queue ann --done")?.contains("#4 [dropped] write parser dropped: same as 1")) == true
+  expect(go("ann", "task show 3")?.lines()[1..].map(fn(l) { l.fields()[2..].join(" ") })) == ["[queued] ship it", "lead: assigned (added)", "ann: done", "ann: queued"]
+  k.stop()?
+}
+
+test "agents change only their own work, and mistakes change nothing" uses (clock, fs, net.dial, log, env) {
+  let dir = temp(os.fs, os.clock, "perm")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let _ = xw(k, os.env, "lead", ["task", "add", "ann", "one"])?
+  let before = xw(k, os.env, "lead", ["task", "show", "1"])?
+  for (who, line, why) in [
+    ("bob", "task done 1", "task #1 is ann's"),
+    ("bob", "task title 1 mine", "task #1 is ann's"),
+    ("bob", "task add ann more", "only a lead adds tasks for someone else"),
+    ("ann", "task assign 1 bob", "only a lead assigns tasks"),
+    ("ann", "task done 9", "no task #9"),
+    ("ann", "task done x", "'x' is not a task number"),
+    ("ann", "task push 1", "say which commit"),
+    ("ann", "task block 1", "say why it is blocked"),
+    ("ann", "task move 1 0", "places in the queue start at 1"),
+    ("lead", "task add Bad/Name x", "'Bad/Name' is not an agent name (a-z, 0-9, - and _)"),
+  ] {
+    expect((line, xw(k, os.env, who, line.fields()))) == (line, Err(why))
+  }
+  expect(xw(k, os.env, "lead", ["task", "show", "1"])?) == before
+  k.stop()?
+}
+
+test "messages thread, are read once, and stay between their agents" uses (clock, fs, net.dial, log, env) {
+  let dir = temp(os.fs, os.clock, "msg")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, fs, clock, log, sync, env) { xw(k, os.env, who, line.fields()) }
+  expect(go("ann", "msg send bob are you free")) == Ok("message #1 sent to bob\n")
+  expect(go("bob", "msg inbox --mark")) == Ok("#1 ann -> bob, 0s ago, new: are you free\n")
+  expect(go("bob", "msg inbox")) == Ok("#1 ann -> bob, 0s ago, delivered: are you free\n")
+  expect(go("bob", "msg send ann --reply 1 yes")) == Ok("message #2 sent to ann\n")
+  expect(go("eve", "msg send ann --reply 1 me too")) == Err("no message #1 of yours")
+  expect(go("eve", "msg thread 1")) == Err("no message #1 of yours")
+  expect(go("eve", "msg ack 1")) == Err("no unread message #1 of yours")
+  expect(go("bob", "msg ack 1")) == Ok("message #1 read\n")
+  expect(go("bob", "msg ack 1")) == Err("no unread message #1 of yours")
+  expect(go("bob", "msg inbox")) == Ok("no unread messages\n")
+  expect(go("ann", "msg thread 2")) == Ok("#1 ann -> bob, 0s ago, read: are you free\n#2 bob -> ann, 0s ago, new, thread #1: yes\n")
+  k.stop()?
+}
+
+test "tasks work without messages, whose event arrives once it is back" uses (clock, fs, net.dial, log, env) {
+  let dir = temp(os.fs, os.clock, "off")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let db = "${dir}/xw.db"
+  let k = start(os.net, os.fs, os.clock, db)?
+  let _ = xw(k, os.env, "lead", ["task", "add", "ann", "one"])?
+  k.stop()?
+  let off = start(os.net, os.fs, os.clock, db, disabled: ["messages"])?
+  expect(xw(off, os.env, "lead", ["task", "add", "ann", "two"])) == Ok("#2 assigned at 2 for ann\n")
+  expect(xw(off, os.env, "ann", ["msg", "inbox"]).is_err()) == true
+  off.stop()?
+  for _ in 0..2 {
+    let on = start(os.net, os.fs, os.clock, db)?
+    on.deliver()?
+    expect(xw(on, os.env, "ann", ["msg", "inbox"])?.replace("0s ago", "now")) == "#1 lead -> ann, now, new: task #1 is yours: one\n#2 lead -> ann, now, new: task #2 is yours: two\n"
+    on.stop()?
+  }
+  // And messages without tasks.
+  let alone = start(os.net, os.fs, os.clock, db, disabled: ["tasks"])?
+  expect(xw(alone, os.env, "ann", ["msg", "send", "bob", "hi"])) == Ok("message #3 sent to bob\n")
+  alone.stop()?
+  expect(start(os.net, os.fs, os.clock, db, disabled: ["task"]).is_err()) == true
+}
+
+test "other plugins use the same things as services" uses (clock, fs, net.dial, log) {
+  let dir = temp(os.fs, os.clock, "svc")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, "${dir}/xw.db")?
+  let add = ambient.jobj([("agent", ambient.jstr("ann")), ("title", ambient.jstr("one")), ("by", ambient.jstr("cron"))])
+  expect(ambient.get_int(k.rt.call_service("tasks:add", add)?, "id", 0)) == 1
+  expect(k.rt.call_service("tasks:add", ambient.jobj([("agent", ambient.jstr("ann"))])).is_err()) == true
+  k.deliver()?
+  let inbox = k.rt.call_service("messages:inbox", ambient.jobj([("agent", ambient.jstr("ann"))]))?.encode()
+  expect(inbox.contains("task #1 is yours: one")) == true
+  expect(k.rt.call_service("tasks:queue", ambient.jobj([]))?.encode().contains("\"title\":\"one\"")) == true
+  k.stop()?
+}

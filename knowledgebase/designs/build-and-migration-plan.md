@@ -1,11 +1,11 @@
 # Build and migration plan
 
-Status: Proposed (2026-12-22)
+Status: Accepted 2026-12-22
 
 xw replaces an existing private system that is in daily use, so the old one
 keeps running until this one is proven.
 
-1. Ambient: permissions, contracts, safe unmount, then `store` and `events`.
+1. Done on a branch, not released: Ambient: permissions, contracts, safe unmount, then `store` and `events`.
 2. A first slice here: the kernel, `store.sqlite`, `events`, `cli`, `tasks`
    and `messages`. It passes if:
    - a new task still delivers its message when the process is killed
@@ -13,6 +13,12 @@ keeps running until this one is proven.
    - removing `messages` leaves `tasks` working, and the event arrives once
      it is back;
    - listing a queue is about as fast as in the old system.
+
+   All three hold (2026-12-22): `scripts/process_test.sh` (505 tasks, 505
+   messages, 14 checks that found the message still to come); the kernel's
+   tests; and `xw queue` in 6 ms with 3,000 tasks stored. The old system
+   took 150 ms, most likely its request to a hosted server, so compare again
+   once this one has a server.
 3. The other plugins: work, clients, automation.
 4. An importer from the old database, rehearsed on a backup copy.
 5. Both systems side by side, this one read-only, with their output

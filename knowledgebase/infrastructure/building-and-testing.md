@@ -1,0 +1,25 @@
+# Building and testing
+
+Last verified: 2026-12-22, with xo 0.63.2.
+
+xw needs a version of [Ambient](https://github.com/xo-lang/ambient) that is
+not released yet. Until it is, `xo.work` (ignored by git) points at a local
+checkout of its development branch:
+
+```
+xo preview
+
+use .
+use PATH/TO/ambient
+```
+
+```sh
+xo check ./...
+xo test --real ./...
+xo build --release -o bin/xw .
+scripts/process_test.sh     # real processes, started together and killed; about 15 s
+scripts/leakcheck.sh        # before every commit and push
+```
+
+`XW_DB` and `XW_CONFIG` point the program at another database and
+configuration, `XW_AS` is the default for `--as`.

@@ -1,0 +1,18 @@
+/// A time span for people: "40s", "12m", "3h05m", "4d".
+pub fn ago(ms: Int) -> Str {
+  let s = ms / 1000
+  if s < 60 { return "${s}s" }
+  let m = s / 60
+  if m < 60 { return "${m}m" }
+  if m < 48 * 60 { return "${m / 60}h${m % 60:02}m" }
+  "${m / 1440}d"
+}
+
+/// Whether `s` can name an agent: a-z, 0-9, - and _, at most 64.
+pub fn is_agent_name(s: Str) -> Bool {
+  if s == "" || s.len() > 64 || s.starts_with("-") { return false }
+  for c in s.runes() {
+    if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+  }
+  true
+}

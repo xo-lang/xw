@@ -1,0 +1,89 @@
+/// The states a task moves through. `done` and `dropped` are out of the queue.
+pub const STATES = ["queued", "assigned", "acked", "working", "gating", "pushed", "done", "blocked", "dropped", "parked"]
+
+pub struct Task {
+  pub id: Int
+  pub agent: Str
+  /// Place in the agent's queue, 1 first.
+  pub pos: Int
+  pub title: Str
+  pub state: Str
+  /// "work" or "bug".
+  pub kind: Str
+  /// Why it is blocked, dropped or parked.
+  pub reason: Str
+  /// The commit it was pushed as.
+  pub sha: Str
+  pub created_by: Str
+  pub created_ms: Int
+  pub updated_ms: Int
+} derive Json
+
+pub fn closed(state: Str) -> Bool { state == "done" || state == "dropped" }
+
+/// The state each command verb sets.
+fn state_of(verb: Str) -> Str? {
+  match verb {
+    "ack" => Some("acked")
+    "start" => Some("working")
+    "gate" => Some("gating")
+    "push" => Some("pushed")
+    "done" => Some("done")
+    "block" => Some("blocked")
+    "drop" => Some("dropped")
+    "park" => Some("parked")
+    "queue" => Some("queued")
+    _ => None
+  }
+}
+
+fn row_text(t: Task) -> Str {
+  let kind = if t.kind == "bug" { " bug:" } else { "" }
+  let why = if t.reason != "" { " ${t.state}: ${t.reason}" } else { "" }
+  let sha = if t.sha != "" { " ${first_bytes(t.sha, 9)}" } else { "" }
+  "  ${t.pos}. #${t.id} [${t.state}]${kind} ${t.title}${why}${sha}"
+}
+
+/// The queue as text, a heading for each agent.
+pub fn queue_text(ts: List[Task]) -> Str {
+  if ts.is_empty() { return "no tasks\n" }
+  var out: List[Str] = []
+  var agent = ""
+  for t in ts {
+    if t.agent != agent {
+      agent = t.agent
+      out.push("${agent}:")
+    }
+    out.push(row_text(t))
+  }
+  out.join("\n") + "\n"
+}
+
+fn title_words(s: Str) -> List[Str] {
+  let plain = s.to_lower().map_runes(fn(r) { if r.is_letter() || r.is_digit() { Some(r) } else { Some(' ') } })
+  var out: List[Str] = []
+  for w in plain.fields() {
+    if w.len() >= 3 && !out.contains(w) { out.push(w) }
+  }
+  out
+}
+
+/// Whether two titles probably name the same work: one's words are all in the
+/// other's, or most words are shared.
+pub fn similar_title(a: Str, b: Str) -> Bool {
+  let wa = title_words(a)
+  let wb = title_words(b)
+  let both = wa.filter(fn(w) { wb.contains(w) }).len()
+  if both == wa.len() || both == wb.len() { return both >= 2 }
+  let all = wa.len() + wb.len() - both
+  all >= 3 && both * 10 >= all * 6
+}
+
+/// At most the first `n` bytes of `s`, never cutting a character.
+fn first_bytes(s: Str, n: Int) -> Str {
+  if s.len() <= n { return s }
+  let b = s.bytes()
+  var end = n
+  while end > 0 && (b[end] & 0xC0) == 0x80 { end -= 1 }
+  s[..end]
+}
