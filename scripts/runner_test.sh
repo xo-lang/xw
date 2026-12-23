@@ -12,6 +12,8 @@ export HOME=$t/home XW_DB=$t/xw.db XW_CONFIG=$t/config.json
 unset XW_AS XW_SERVER XW_TOKEN || true
 mkdir -p "$HOME"; echo '{"leads":["lead"]}' > "$XW_CONFIG"
 fail() { echo "FAIL: $*"; tail -5 "$t/runner.log" 2>/dev/null || true; exit 1; }
+# A dead process that nobody has collected yet (a container without init) is no longer alive.
+alive() { local s; s=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; case $s in Z* | "") return 1 ;; esac; }
 wait_for() { for _ in $(seq 150); do eval "$2" && return; sleep 0.1; done; fail "$1"; }
 
 "$xw" --as lead agent set ann > /dev/null
@@ -79,7 +81,7 @@ wait_for "a hanging job" 'state hang | grep -q "FAILED (stopped after 1s)"'
 wait_for "a job that ignores TERM" 'state stubborn | grep -q "FAILED (stopped after 1s)"'
 wait_for "a job that leaves a child" 'state leaves | grep -q ": ok"'
 wait_for "a loud job" 'state loud | grep -q ": ok"'
-for f in hang stubborn left; do ! kill -0 "$(cat "$t/$f.pid")" 2>/dev/null || fail "$f still runs"; done
+for f in hang stubborn left; do ! alive "$(cat "$t/$f.pid")" || fail "$f still runs"; done
 [ "$(wc -c < "$t/a/loud.log")" -le 20000000 ] || fail "a log grew past its limit"
 wait_for "a job that sends its log" 'state told | grep -q "FAILED (exit code 3)"'
 lead schedule log told > "$t/told"; [ "$(tail -1 "$t/told")" = "the reason" ] && [ "$(wc -c < "$t/told")" -le 4097 ] || fail "the end of a failed job's output: $(wc -c < "$t/told") bytes"
@@ -109,9 +111,9 @@ wait_for "the other machine takes over" 'grep -q b "$t/ticks"'
 set_ slow --every 1h --again -- "$t/jobs/slow"; lead schedule now slow > /dev/null
 wait_for "slow on b" 'state slow | grep -q "running on b"'
 wait_for "its process" '[ "$(wc -l < "$t/slows")" -eq 2 ]'; sleep 0.3
-slow=$(cat "$t/slow.pid"); kill -0 "$slow" || fail "slow does not run"
+slow=$(cat "$t/slow.pid"); alive "$slow" || fail "slow does not run"
 lead schedule dismiss b > /dev/null
-wait_for "a machine without an answer stops its job" '! kill -0 "$slow" 2>/dev/null'
+wait_for "a machine without an answer stops its job" '! alive "$slow"'
 wait_for "the reason" 'state slow | grep -q "no word from xw for 2s"'
 lead schedule admit b > /dev/null
 
