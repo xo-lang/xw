@@ -1,0 +1,68 @@
+// What a person sees of a plugin on a screen: cards with buttons, as plain
+// data. Whoever draws them (Hxo, a web page) needs to know no plugin.
+use github.com/xo-lang/ambient
+use std/json
+
+/// Something to fill in before a button is pressed.
+pub struct Field {
+  pub name: Str
+  pub label: Str
+  /// `line`, `text` (several lines), `choice` (one of `options`), or `agent`
+  /// (one of the team: the `panel` plugin fills in the options).
+  pub kind: Str = "line"
+  pub options: List[Str] = []
+  pub value: Str = ""
+} derive Json
+
+/// A button.
+pub struct Act {
+  pub label: Str
+  /// The xw command it is. A word `{NAME}`, or one that ends in `={NAME}`,
+  /// takes the field of that name.
+  pub run: List[Str]
+  pub fields: List[Field] = []
+  /// Ask this first.
+  pub confirm: Str = ""
+  /// The one most people want.
+  pub main: Bool = false
+} derive Json
+
+pub struct Card {
+  /// `card`, or `heading` with only a title.
+  pub kind: Str = "card"
+  pub title: Str
+  pub text: Str = ""
+  /// A small line under the title: who and when.
+  pub note: Str = ""
+  /// A word about its state.
+  pub tag: Str = ""
+  /// The tag's colour: "", `good`, `warn` or `bad`.
+  pub tone: Str = ""
+  /// The view that opens on a click: `PLUGIN/ID`.
+  pub view: Str = ""
+  pub acts: List[Act] = []
+} derive Json
+
+/// What `panel:NAME` answers to `{id, who}`: its page for `who`, or, with an
+/// `id`, that of one thing.
+pub struct Page {
+  pub title: Str
+  /// Its place among the tabs.
+  pub order: Int
+  /// How many things wait for `who`.
+  pub count: Int = 0
+  pub cards: List[Card]
+} derive Json
+
+pub fn heading(title: Str) -> Card { Card{kind: "heading", title: title} }
+
+/// The words of a button, with `values` in their places. Each value stays
+/// within its word, so it can add no flag or argument.
+pub fn fill(run: List[Str], values: json.Value) -> List[Str] {
+  run.map(fn(w) {
+    if !w.ends_with("}") { return w }
+    let at = w.find("{") ?? return w
+    if at > 0 && !w[..at].ends_with("=") { return w }
+    w[..at] + ambient.get_str(values, w[at + 1..w.len() - 1]).trim()
+  })
+}

@@ -52,7 +52,7 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
   ambient.PluginSpec{
     name: "alerts",
     contract: Some(ambient.PluginContract{
-      provides: ["inbox:alerts", "status:alerts", "cmd:alerts", "cmd:alert"].map(fn(n) { ambient.ServiceContract{name: n} }),
+      provides: ["inbox:alerts", "panel:alerts", "status:alerts", "cmd:alerts", "cmd:alert"].map(fn(n) { ambient.ServiceContract{name: n} }),
       calls: [ambient.ServiceContract{name: "check:*"}],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -87,6 +87,18 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
         look(0)?
         let now = st.now_ms()
         Ok(json.to_value(commands.Section{title: "alerts", lines: open(st)?.filter(fn(a) { a.resolved == "" }).map(fn(a) { line(a, now) })}))
+      })
+      let _ = ctx.provide_fn("panel:alerts", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        look(PASS_MS)?
+        let now = st.now_ms()
+        let l = open(st)?.filter(fn(a) { a.resolved == "" })
+        Ok(json.to_value(commands.Page{title: "Alerts", order: 40, count: l.len(), cards: if l.is_empty() { [commands.Card{title: "No alerts"}] } else {
+          l.map(fn(a) {
+            commands.Card{title: a.kind, text: a.text, note: "#${a.id}, for ${commands.ago(now - a.first_ms)}${if a.raised_by != "" { ", raised by ${a.raised_by}" } else { "" }}", acts: [
+              commands.Act{label: "Resolve", run: ["alert", "resolve", "--", "${a.id}", "{reason}"], fields: [commands.Field{name: "reason", label: "What you did"}]},
+            ]}
+          })
+        }}))
       })
       cmds.add(ctx, "alerts", cli.command("alerts", "what is wrong now", flags: [cli.bool_flag("all", "also the resolved ones that go on")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         look(0)?

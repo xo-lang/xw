@@ -1,0 +1,82 @@
+// `xw panel`: one screen of the team's work, from every plugin that has a page,
+// as JSON for whatever draws it.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+
+struct Tab {
+  view: Str
+  title: Str
+  count: Int
+} derive Json
+
+struct Screen {
+  /// The tab this is, and the thing in it: `tasks`, `tasks/12`.
+  view: Str
+  tabs: List[Tab]
+  cards: List[commands.Card]
+} derive Json
+
+struct Member {
+  name: Str
+  retired: Bool
+} derive Json
+
+/// The `panel` plugin. A plugin adds a tab by providing `panel:NAME`, which
+/// answers `{id, who}` with a `commands.Page`. The last tab is `xw status`'s parts.
+pub fn plugin[fx: Effects](rt: ambient.Ambient[fx], cmds: commands.Commands[fx]) -> ambient.PluginSpec[fx] {
+  ambient.PluginSpec{
+    name: "panel",
+    contract: Some(ambient.PluginContract{
+      provides: [ambient.ServiceContract{name: "cmd:panel"}],
+      calls: ["panel:*", "status:*", "agents:list"].map(fn(n) { ambient.ServiceContract{name: n} }),
+    }),
+    apply: fn(ctx: ambient.Context[fx]) -> () ! Str uses (sync, fx) {
+      cmds.add(ctx, "panel", cli.command("panel", "a screen of the team's work, as JSON for a program that draws it", args: [cli.arg("view", "a tab, or one thing in it: tasks, tasks/12", optional: true)]), fn(c: commands.Call) -> Str ! Str uses (sync, fx) {
+        Ok(json.encode(screen(rt, ctx, c.who, c.args.arg_opt("view") ?? "")?).to_str_lossy() + "\n")
+      })
+    },
+  }
+}
+
+fn screen[fx: Effects](rt: ambient.Ambient[fx], ctx: ambient.Context[fx], who: Str, view: Str) -> Screen ! Str uses (sync, fx) {
+  let ask = fn(s: Str, id: Str) -> commands.Page ! Str uses (sync, fx) {
+    json.from_value[commands.Page](ctx.call_service(s, ambient.jobj([("id", ambient.jstr(id)), ("who", ambient.jstr(who))]))?).map_err(fn(e) { "${s}: ${e}" })
+  }
+  var pages: List[(Str, commands.Page)] = []
+  for s in rt.active_services().filter(fn(n) { n.starts_with("panel:") }).sort() {
+    // One page that fails must not hide the others.
+    let p = ask(s, "") ?? e => commands.Page{title: s.trim_prefix("panel:"), order: 80, cards: [commands.Card{title: "this page fails", text: e, tag: "error", tone: "bad"}]}
+    pages.push((s.trim_prefix("panel:"), p))
+  }
+  pages.push(("status", status(rt, ctx)?))
+  pages = pages.sort_by(fn(p) { p.1.order })
+  let want = if view == "" { pages[0].0 } else { view }
+  let (name, id) = want.cut("/") ?? (want, "")
+  let page = pages.find(fn(p) { p.0 == name }) ?? return Err("no page '${name}'")
+  let cards = if id == "" { page.1.cards } else { ask("panel:${name}", id)?.cards }
+  let team = if ctx.has_service("agents:list") {
+    json.from_value[List[Member]](ctx.call_service("agents:list", ambient.jobj([]))?).map_err(fn(e) { "agents:list: ${e}" })?.filter(fn(m) { !m.retired }).map(fn(m) { m.name }).sort()
+  } else { [] }
+  Ok(Screen{view: want, tabs: pages.map(fn(p) { Tab{view: p.0, title: p.1.title, count: p.1.count} }), cards: cards.map(fn(c) { with_team(c, team) })})
+}
+
+/// Fills in who an `agent` field may name.
+fn with_team(c: commands.Card, team: List[Str]) -> commands.Card {
+  c with {acts: c.acts.map(fn(a) {
+    a with {fields: a.fields.map(fn(f) { if f.kind == "agent" { f with {options: f.options + team} } else { f } })}
+  })}
+}
+
+fn status[fx: Effects](rt: ambient.Ambient[fx], ctx: ambient.Context[fx]) -> commands.Page ! Str uses (sync, fx) {
+  var cards: List[commands.Card] = []
+  for s in rt.active_services().filter(fn(n) { n.starts_with("status:") }).sort() {
+    // What has its own page is not said twice.
+    if ctx.has_service("panel:" + s.trim_prefix("status:")) && s != "status:tasks" { continue }
+    let part = json.from_value[commands.Section](ctx.call_service(s, ambient.jobj([]))?) ?? e => return Err("${s}: ${e}")
+    if !part.lines.is_empty() { cards.push(commands.Card{title: part.title, text: part.lines.join("\n")}) }
+  }
+  if cards.is_empty() { cards.push(commands.Card{title: "nothing is going on"}) }
+  Ok(commands.Page{title: "Status", order: 90, cards: cards})
+}

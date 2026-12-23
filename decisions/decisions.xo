@@ -40,6 +40,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "decisions:import"},
         ambient.ServiceContract{name: "check:decisions"},
         ambient.ServiceContract{name: "search:decisions"},
+        ambient.ServiceContract{name: "panel:decisions"},
         ambient.ServiceContract{name: "cmd:decide"},
         ambient.ServiceContract{name: "cmd:decisions"},
         ambient.ServiceContract{name: "cmd:ack"},
@@ -54,6 +55,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         Ok(json.to_value(commands.hits("decision", st.query("SELECT '#' || id || ' ' || by AS ref_, text, at_ms FROM decisions WHERE ${commands.holds("text")} ORDER BY at_ms DESC LIMIT 200", [sql.str(ambient.get_str(v, "terms"))])?).map_err(db_err)?))
       })
       let _ = ctx.provide_fn("check:decisions", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st, ctx)?)) })
+      let _ = ctx.provide_fn("panel:decisions", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(page(st)?)) })
       cmds.add(ctx, "decide", cli.command("decide", "record a decision and tell the agents it concerns (leads)", args: [cli.rest("text", "the decision", min: 1)], flags: [
         cli.str_flag("to", "who must confirm it: ann,bob or all", required: true),
         cli.str_flag("tasks", "the tasks it is about: 3,4"),
@@ -144,6 +146,22 @@ ORDER BY id DESC""", [sql.int(now - c.args.int("days") * 86_400_000), sql.str(wh
     out = "${out}#${r.int("id").map_err(db_err)?} ${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago: ${r.str("text").map_err(db_err)?}\n  for ${r.str_opt("who").map_err(db_err)? ?? "nobody"}\n"
   }
   Ok(if out == "" { "no decisions\n" } else { out })
+}
+
+/// The last 30 decisions, and a form for the next.
+fn page(st: store.Store) -> commands.Page ! Str uses (net.dial, fs, clock) {
+  let now = st.now_ms()
+  var cards = [commands.Card{title: "Decide something", acts: [commands.Act{label: "Decide", run: ["decide", "--to={to}", "--", "{text}"], fields: [
+    commands.Field{name: "text", label: "The decision", kind: "text"}, commands.Field{name: "to", label: "Who must know", kind: "agent", options: ["all"], value: "all"},
+  ]}]}]
+  for r in st.query("SELECT id, at_ms, by, text, (SELECT group_concat(agent, ', ' ORDER BY agent) FROM decisions_agents WHERE decision = d.id AND acked_ms IS NULL) AS waits FROM decisions d ORDER BY id DESC LIMIT 30", [])? {
+    let waits = r.str_opt("waits").map_err(db_err)? ?? ""
+    cards.push(commands.Card{
+      title: "#${r.int("id").map_err(db_err)?}", text: r.str("text").map_err(db_err)?,
+      note: "${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago${if waits == "" { "" } else { ", not confirmed by ${waits}" }}",
+    })
+  }
+  Ok(commands.Page{title: "Decisions", order: 50, cards: cards})
 }
 
 const LATE_MS = 900_000

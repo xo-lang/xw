@@ -1,0 +1,58 @@
+// The queues on a screen.
+use github.com/xo-lang/xw/commands
+
+fn tone(state: Str) -> Str {
+  match state {
+    "working" | "gating" | "pushed" | "done" => "good"
+    "blocked" => "bad"
+    "assigned" => "warn"
+    _ => ""
+  }
+}
+
+/// Every queue, and a form for a new task.
+fn (t: Tasks[(net.dial, fs, clock, log, fx)]) page() -> commands.Page ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let team = t.team()?
+  var cards = [commands.Card{title: "Add a task", acts: [commands.Act{label: "Add", run: ["task", "add", "--ok", "--", "{agent}", "{title}"], fields: [
+    commands.Field{name: "agent", label: "For", kind: "agent"}, commands.Field{name: "title", label: "What to do"},
+  ]}]}]
+  var agent = ""
+  for x in t.queue("")? {
+    if x.agent != agent {
+      agent = x.agent
+      cards.push(commands.heading(agent))
+    }
+    cards.push(commands.Card{title: "${x.pos}. ${x.title}", note: about(x, team), text: x.reason, tag: x.state, tone: tone(x.state), view: "tasks/${x.id}"})
+  }
+  Ok(commands.Page{title: "Tasks", order: 20, cards: cards})
+}
+
+fn about(x: Task, team: List[Charter]) -> Str {
+  let kind = if x.kind == "bug" { ", bug" } else { "" }
+  let goal = match x.goal {
+    Some(g) => ", goal #${g}"
+    None => ""
+  }
+  "#${x.id}${kind}${goal}${if off_charter(x, team) { ", off charter" } else { "" }}"
+}
+
+/// One task with its history, and what a lead can do about it.
+fn (t: Tasks[(net.dial, fs, clock, log, fx)]) one(id: Int) -> commands.Page ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let x = t.get(id)?
+  let why = [commands.Field{name: "why", label: "Why"}]
+  var acts: List[commands.Act] = []
+  if closed(x.state) {
+    acts.push(commands.Act{label: "Open again", run: ["task", "queue", "--", "${id}"]})
+  } else {
+    if x.pos > 1 { acts.push(commands.Act{label: "Do first", run: ["task", "move", "--", "${id}", "1"], main: true}) }
+    if ["blocked", "parked"].contains(x.state) { acts.push(commands.Act{label: "Back to the queue", run: ["task", "queue", "--", "${id}"]}) }
+    acts.push(commands.Act{label: "Give to", run: ["task", "assign", "--ok", "--", "${id}", "{agent}"], fields: [commands.Field{name: "agent", label: "Who", kind: "agent"}]})
+    acts.push(commands.Act{label: "Reword", run: ["task", "title", "--", "${id}", "{title}"], fields: [commands.Field{name: "title", label: "What to do", value: x.title}]})
+    if x.state != "parked" { acts.push(commands.Act{label: "Set aside", run: ["task", "park", "--", "${id}", "{why}"], fields: why}) }
+    acts.push(commands.Act{label: "Drop", run: ["task", "drop", "--", "${id}", "{why}"], fields: why, confirm: "Drop task #${id}? It leaves the queue."})
+  }
+  Ok(commands.Page{title: "Tasks", order: 20, cards: [
+    commands.Card{title: x.title, note: "${about(x, t.team()?)}, ${x.agent}'s number ${x.pos}", text: x.reason, tag: x.state, tone: tone(x.state), acts: acts},
+    commands.Card{title: "History", text: t.show(x)?.trim().split("\n")[2..].map(fn(l) { l.trim() }).join("\n")},
+  ]})
+}

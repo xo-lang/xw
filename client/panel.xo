@@ -1,0 +1,51 @@
+// `xw hxo-panel`: the plugin that shows the team's work inside Hxo. Hxo starts
+// it, and speaks JSON-RPC on its standard input and output (Ambient's protocol
+// for plugins that are programs), one message a line.
+use github.com/xo-lang/xw/commands
+use std/json
+
+const SERVICE = "panel:xw"
+
+/// What a button may run. A screen in a browser needs no more, and must not
+/// make tokens or import data.
+const ALLOWED = ["alert", "answer", "decide", "msg", "task"]
+
+/// The answer to one line, or None when it wants none. `call` runs xw words.
+pub fn panel_answer[e: Effects](line: Str, call: fn(List[Str]) -> Str ! Str uses e) -> Str? uses e {
+  let v = json.parse_value(line) ?? _ => return None
+  let id = v.get("id") ?? return None
+  let params = v.get("params") ?? obj([])
+  let out = match text(v, "method") {
+    "ambient/manifest" => Ok(obj([
+      ("values", json.Value.List([obj([("name", str("ui:panel:xw")), ("value", obj([("id", str("xw")), ("title", str("Work")), ("placement", str("right")), ("kind", str("live"))]))])])),
+      ("services", json.Value.List([str(SERVICE)])),
+    ]))
+    "ambient/service" => if text(params, "name") == SERVICE { panel_page(params.get("input") ?? obj([]), call) } else { Err("no service '${text(params, "name")}'") }
+    m => Err("no method '${m}'")
+  }
+  let (key, said) = match out {
+    Ok(r) => ("result", r)
+    Err(e) => ("error", obj([("code", json.Value.Int(-32000)), ("message", str(e))]))
+  }
+  Some(obj([("jsonrpc", str("2.0")), ("id", id), (key, said)]).encode())
+}
+
+/// Does what a button says, if one was pressed, then shows the view.
+fn panel_page[e: Effects](input: json.Value, call: fn(List[Str]) -> Str ! Str uses e) -> json.Value ! Str uses e {
+  var said = ""
+  var wrong = ""
+  if let Some(r) = input.get("run") {
+    let run = json.from_value[List[Str]](r) ?? _ => return Err("run is a list of words")
+    if !ALLOWED.contains(run.first() ?? "") { return Err("no button runs '${run.first() ?? ""}'") }
+    match call(commands.fill(run, input.get("values") ?? obj([]))) {
+      Ok(t) => { said = t.trim() }
+      Err(e) => { wrong = e }
+    }
+  }
+  let view = text(input, "view")
+  let screen = json.parse_value(call(if view == "" { ["panel"] } else { ["panel", "--", view] })?) ?? e => return Err("xw panel: ${e}")
+  match screen {
+    json.Value.Object(fields) => Ok(obj(fields + [("said", str(said)), ("error", str(wrong))]))
+    _ => Err("xw panel gave no screen")
+  }
+}

@@ -69,6 +69,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "panel:messages", input: ambient.Shape.Fields(fields: [("who", "str"), ("id", "str")])},
         ambient.ServiceContract{name: "cmd:msg"},
       ],
       listens: ["tasks.assigned", "tasks.state", "decisions.made", "decisions.confirmed", "asks.answered"],
@@ -112,6 +113,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       let _ = ctx.provide_fn("messages:inbox", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         Ok(json.to_value(m.inbox(ambient.get_str(v, "agent"), mark: ambient.get_bool(v, "mark", false))?))
       })
+      let _ = ctx.provide_fn("panel:messages", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(m.page(ambient.get_str(v, "who"), ambient.get_str(v, "id"))?)) })
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { m.command(c) })
     },
   }
@@ -167,6 +169,33 @@ fn (m: Messages) command(c: commands.Call) -> Str ! Str uses (net.dial, fs, cloc
   let ms = m.thread(id)?
   if !c.lead && !ms.any(fn(x) { x.sender == c.who || x.recipient == c.who }) { return Err("no message #${id} of yours") }
   Ok(show(ms))
+}
+
+/// The unread messages of `who`, a form, and the last ones read or sent; or the
+/// conversation of message `id`.
+fn (m: Messages) page(who: Str, id: Str) -> commands.Page ! Str uses (net.dial, fs, clock, sync) {
+  let now = m.store.now_ms()
+  let show = fn(x: Message) -> commands.Card uses sync {
+    let unread = x.recipient == who && x.read_ms.is_none()
+    var acts: List[commands.Act] = []
+    if unread { acts.push(commands.Act{label: "Mark read", run: ["msg", "ack", "--", "${x.id}"]}) }
+    if x.recipient == who { acts.push(commands.Act{label: "Reply", run: ["msg", "send", "--reply=${x.id}", "--", x.sender, "{text}"], fields: [commands.Field{name: "text", label: "Your reply", kind: "text"}]}) }
+    let state = if x.read_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" }
+    commands.Card{title: "${x.sender} to ${x.recipient}", text: x.body, note: "#${x.id}, ${commands.ago(now - x.at_ms)} ago", tag: state, tone: if unread { "warn" } else { "" }, view: if id == "" { "messages/${x.id}" } else { "" }, acts: acts}
+  }
+  if id != "" {
+    let ms = m.thread(Int.parse(id) ?? return Err("'${id}' is not a message number"))?
+    if !ms.any(fn(x) { x.sender == who || x.recipient == who }) { return Err("no message #${id} of yours") }
+    return Ok(commands.Page{title: "Messages", order: 30, cards: ms.map(show)})
+  }
+  let unread = m.inbox(who)?
+  let old = read_all(m.store.query("SELECT ${COLS} FROM messages WHERE (recipient = ?1 AND read_ms IS NOT NULL) OR sender = ?1 ORDER BY id DESC LIMIT 20", [sql.str(who)])?)?
+  var cards = unread.map(show)
+  cards.push(commands.Card{title: "Write to someone", acts: [commands.Act{label: "Send", run: ["msg", "send", "--", "{to}", "{text}"], fields: [
+    commands.Field{name: "to", label: "To", kind: "agent"}, commands.Field{name: "text", label: "Message", kind: "text"},
+  ]}]})
+  if !old.is_empty() { cards.push(commands.heading("Earlier")) }
+  Ok(commands.Page{title: "Messages", order: 30, count: unread.len(), cards: cards + old.map(show)})
 }
 
 fn text(ms: List[Message], now: Int) -> Str {

@@ -41,6 +41,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "asks:import"},
         ambient.ServiceContract{name: "status:asks"},
         ambient.ServiceContract{name: "search:asks"},
+        ambient.ServiceContract{name: "panel:asks"},
         ambient.ServiceContract{name: "cmd:ask"},
         ambient.ServiceContract{name: "cmd:asks"},
         ambient.ServiceContract{name: "cmd:answer"},
@@ -62,6 +63,11 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         let now = st.now_ms()
         let open = read_all(st.query("SELECT ${COLS} FROM asks WHERE answered_ms IS NULL ORDER BY id", [])?)?
         Ok(json.to_value(commands.Section{title: "questions", lines: open.map(fn(a) { "#${a.id} for the ${a.decider}, from ${a.by} ${commands.ago(now - a.at_ms)} ago: ${commands.clip(a.text, 160)}" })}))
+      })
+      let _ = ctx.provide_fn("panel:asks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        let open = read_all(st.query("SELECT ${COLS} FROM asks WHERE answered_ms IS NULL ORDER BY decider = 'lead', id", [])?)?
+        Ok(json.to_value(commands.Page{title: "Needs you", order: 10, count: open.filter(fn(a) { a.decider == "owner" }).len(), cards: if open.is_empty() { [commands.Card{title: "Nothing needs you"}] } else { open.map(fn(a) { card(a, now) }) }}))
       })
       cmds.add(ctx, "ask", cli.command("ask", "ask the owner, or a lead, to decide", args: [cli.rest("text", "the question", min: 1)], flags: [
         cli.str_flag("options", "the choices: \"ship now | wait\""),
@@ -148,6 +154,26 @@ fn text(a: Ask, now: Int) -> Str {
   if a.recommend != "" && !a.options.contains(a.recommend) { out = "${out}  recommended: ${a.recommend}\n" }
   if a.answered_ms.is_some() { out = "${out}  answered by ${a.answered_by}${if a.relayed { " for the owner" } else { "" }}: ${a.answer}\n" }
   out
+}
+
+/// A question with a button for each choice.
+fn card(a: Ask, now: Int) -> commands.Card {
+  var acts: List[commands.Act] = []
+  for (i, o) in a.options.indexed() {
+    let best = o == a.recommend
+    acts.push(commands.Act{label: if best { "${o} (recommended)" } else { o }, run: ["answer", "--", "${a.id}", "${i + 1}"], main: best})
+  }
+  acts.push(commands.Act{label: if a.options.is_empty() { "Answer" } else { "Something else" }, run: ["answer", "--", "${a.id}", "{text}"], fields: [commands.Field{name: "text", label: "Your answer", kind: "text"}], main: a.options.is_empty()})
+  let hint = if a.recommend != "" && !a.options.contains(a.recommend) { "\n\nRecommended: ${a.recommend}" } else { "" }
+  commands.Card{
+    title: "${a.by} asks", text: a.text + hint, note: "#${a.id}, ${commands.ago(now - a.at_ms)} ago",
+    tag: if a.decider == "owner" { "" } else { "for a lead" },
+    view: match a.task {
+      Some(t) => "tasks/${t}"
+      None => ""
+    },
+    acts: acts,
+  }
 }
 
 fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {

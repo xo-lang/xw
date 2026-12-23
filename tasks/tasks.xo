@@ -68,6 +68,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "tasks:import"},
         ambient.ServiceContract{name: "check:tasks"},
         ambient.ServiceContract{name: "search:tasks"},
+        ambient.ServiceContract{name: "panel:tasks", input: ambient.Shape.Fields(fields: [("id", "str")])},
         ambient.ServiceContract{name: "status:tasks"},
         ambient.ServiceContract{name: "inbox:tasks", input: ambient.Shape.Fields(fields: [("agent", "str"), ("stop", "bool")])},
         ambient.ServiceContract{name: "cmd:task"},
@@ -110,6 +111,10 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         if ambient.get_str(ev.payload, "mode") != "paused" { return Ok(()) }
         t.put_back(tx, ambient.get_str(ev.payload, "agent"), ambient.get_str(ev.payload, "by"))
       })?
+      let _ = ctx.provide_fn("panel:tasks", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let id = ambient.get_str(v, "id")
+        Ok(json.to_value(if id == "" { t.page()? } else { t.one(Int.parse(id) ?? return Err("'${id}' is not a task number"))? }))
+      })
       cmds.add(ctx, "queue", queue_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let ts = t.queue(c.args.arg_opt("agent") ?? "", c.args.bool("done"))?
         Ok(if c.args.bool("json") { json.encode(ts).to_str_lossy() + "\n" } else { queue_text(ts, t.team()?) })

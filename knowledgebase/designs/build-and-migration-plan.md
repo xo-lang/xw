@@ -21,7 +21,7 @@ keeps running until this one is proven.
    the new one takes 4 ms; compare again when it is hosted.
 3. The other plugins. Enough for step 5 since 2026-12-22: the work plugins,
    `sessions`, `schedule`, `alerts` and `status`. Still to come: `jobs`,
-   `notify`, `claims`, `policy`, `mcp`, `web`.
+   `notify`, `claims`, `policy`. `panel` took the place of `web`.
 4. Done: an importer from the old database, rehearsed on that day's data
    ([result](team-plugins.md)).
 5. Both systems side by side, this one read-only, with their output

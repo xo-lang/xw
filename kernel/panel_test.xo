@@ -1,0 +1,56 @@
+use github.com/xo-lang/xw/client
+use github.com/xo-lang/xw/commands
+use std/json
+
+test "the panel shows the work, and its buttons do it" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "panel")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, words: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, words) }
+  let _ = go("lead", ["agent", "set", "ann"])?
+  let _ = go("lead", ["agent", "retire", "cy"])?
+  let _ = go("ann", ["task", "add", "ann", "fix login"])?
+  let _ = go("ann", ["task", "add", "ann", "write docs"])?
+  let _ = go("ann", ["ask", "ship now?", "--options", "yes | no", "--recommend", "2"])?
+  let _ = go("ann", ["msg", "send", "own", "hello <b>"])?
+  // Hxo's side: one line in, one line out.
+  let hxo = fn(input: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let line = json.Value.Object([("id", json.Value.Int(7)), ("method", json.Value.Str("ambient/service")), ("params", json.Value.Object([("name", json.Value.Str("panel:xw")), ("input", input)]))]).encode()
+    let v = json.parse_value(client.panel_answer(line, fn(w: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { go("own", w) }) ?? return Err("no answer")) ?? e => return Err("${e}")
+    if let Some(e) = v.get("error") { return Err(e.encode()) }
+    v.get("result").or_err("no result")
+  }
+  let look = fn(text: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { Ok(hxo(json.parse_value(text) ?? e => return Err("${e}"))?.encode()) }
+
+  let first = look("{}")?
+  expect(first.contains("\"view\":\"asks\"")) == true
+  expect(first.contains("{\"view\":\"asks\",\"title\":\"Needs you\",\"count\":1}")) == true
+  expect(first.contains("{\"view\":\"messages\",\"title\":\"Messages\",\"count\":1}")) == true
+  expect(first.contains("no (recommended)")) == true
+  // Only people who can get work are offered.
+  let tasks = look("{\"view\":\"tasks\"}")?
+  expect(tasks.contains("\"options\":[\"ann\"]")) == true
+  expect(tasks.contains("2. write docs")) == true
+
+  // A button, and the view it leaves behind.
+  let said = look("{\"view\":\"tasks/2\",\"run\":[\"task\",\"move\",\"--\",\"2\",\"1\"]}")?
+  expect(said.contains("#2 queued at 1 for ann")) == true
+  expect(said.contains("ann's number 1")) == true
+  expect(look("{\"view\":\"asks\",\"run\":[\"answer\",\"--\",\"1\",\"{text}\"],\"values\":{\"text\":\"--from-owner later\"}}")?.contains("answered: --from-owner later")) == true
+  expect(look("{\"view\":\"asks\"}")?.contains("Nothing needs you")) == true
+  // What xw refuses is said on the same view.
+  let refused = look("{\"view\":\"asks\",\"run\":[\"answer\",\"--\",\"1\",\"1\"]}")?
+  expect(refused.contains("answered already")) == true
+  expect(refused.contains("Nothing needs you")) == true
+  // A screen makes no tokens, and shows nobody else's messages.
+  expect(look("{\"run\":[\"token\",\"add\",\"x\"]}").is_err()) == true
+  let _ = go("ann", ["msg", "send", "bob", "private"])?
+  expect(look("{\"view\":\"messages/2\"}")?.contains("private")) == false
+  expect(look("{\"view\":\"nothing\"}").is_err()) == true
+  k.stop()?
+}
+
+test "a value stays in its own word" {
+  let v = json.parse_value("{\"to\":\"ann --lead\",\"text\":\"{to} a b\"}") ?? e => fault("${e}")
+  expect(commands.fill(["decide", "--to={to}", "--", "{text}", "x{to}", "{none}"], v)) == ["decide", "--to=ann --lead", "--", "{to} a b", "x{to}", ""]
+}

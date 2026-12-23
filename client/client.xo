@@ -11,7 +11,7 @@ pub struct Send[e: Effects] {
   pub knows: fn(Str) -> Bool uses e
 }
 
-const NAMES = ["hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "wake-run"]
+const NAMES = ["hxo-panel", "hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "wake-run"]
 const HARNESSES = ["claude", "hxo", "agy"]
 /// While an agent works, a harness calls a hook after every tool: one in this
 /// many seconds goes to xw.
@@ -22,6 +22,7 @@ pub fn list() -> List[cli.Command] {
     cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")]),
     cli.command("hook-config", "the setup that makes a harness call xw", args: [cli.arg("harness", "claude, hxo or agy")]),
     cli.command("mcp", "the messages as MCP tools, on standard input and output"),
+    cli.command("hxo-panel", "the team's work as a panel of Hxo, which starts this (its stdio_plugins)"),
     cli.command("register", "make this session an agent's, without a restart", args: [cli.arg("agent", "the agent's name")], flags: [
       cli.str_flag("harness", "claude, hxo or agy, when it is not seen by itself"),
       cli.str_flag("session", "the session's id, when it is not seen by itself"),
@@ -65,6 +66,12 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
           (send.run)(me, w)
         })
         if let Some(x) = a { os.stdio.println(x) }
+      }
+      Ok("")
+    }
+    "hxo-panel" => {
+      while let Some(line) = os.stdio.read_line() ?? _ => None {
+        if let Some(x) = panel_answer(line, fn(w: List[Str]) -> Str ! Str uses e { (send.run)(who, w) }) { os.stdio.println(x) }
       }
       Ok("")
     }
