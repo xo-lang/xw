@@ -32,10 +32,13 @@ keeps running until this one is proven.
    [jobs](jobs.md) run here. On 240 jobs of one day `jobs` gave the same times,
    waits and exit codes as the old system. A small script on the agents' machine
    sends each command to the right system. [Holds and claims](holds-and-claims.md) followed on the same day, after 2,940
-   checks of real changes and 137 claims gave the old answers. Built, not switched
-   yet: [policy](policy.md) (17 versions, the same answers) and the news of ended
-   jobs (all 5,978 that the old system told in four days). Left in the old one:
-   some alerts, and what scripts ask before a run (estimates, checks, plans).
+   checks of real changes and 137 claims gave the old answers. Then
+   [policy](policy.md) (17 versions, the same answers) and the news of ended
+   jobs (all 5,978 that the old system told in four days). Built, not switched
+   yet: the alerts that scripts raise and the questions they ask before a run.
+   Thirteen days of the old system's events gave the same alerts, minute by
+   minute; six more were from a rule that it had dropped itself. Left in the old
+   one: plans for a batch of runs, and the look at whether work was done already.
 7. A scan of the whole history for secrets and private names, a security
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.

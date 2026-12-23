@@ -86,6 +86,13 @@ remembers since when. When a check no longer reports a problem, its alert ends.
   a week if it comes back.
 - `xw alert raise KEY TEXT` and `clear KEY` are for scripts: that is how an
   organization's own checks get in without code here.
+- `xw alert set SOURCE --data LIST` is for a script that looks at everything in
+  one pass. The list, of `{key, kind, agent, text}`, becomes exactly what is open
+  from that source: a new problem is raised, a known one keeps its number and its
+  age, and one the list leaves out is over. So such a script keeps no state of
+  its own, and one that restarts cannot leave an alert behind. The caller is part
+  of the key: nobody clears what another one sees. At most 100 at a time.
+- `xw alerts --json` is the same list for programs.
 
 The old system had about 30 kinds. In its last two weeks most were about one
 organization's builds and hosts, and the two most frequent kinds (536 alerts)

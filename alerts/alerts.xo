@@ -35,14 +35,29 @@ const HOLD_MS = 604_800_000
 /// The most alerts put into a lead's context at a time.
 const SHOWN = 10
 
-struct Alert {
-  id: Int
-  kind: Str
-  text: Str
-  raised_by: Str
-  first_ms: Int
-  resolved: Str
-}
+/// The most problems one source may have at a time.
+const MANY = 100
+
+/// An alert that is open.
+pub struct Alert {
+  pub id: Int
+  pub key: Str
+  pub kind: Str
+  pub agent: Str
+  pub text: Str
+  pub raised_by: Str
+  pub first_ms: Int
+  /// Who dealt with it and how, or "".
+  pub resolved: Str
+} derive Json
+
+/// One problem that a script sees, as `alert set` takes it.
+pub struct Seen {
+  pub key: Str
+  pub kind: Str
+  pub agent: Str = ""
+  pub text: Str
+} derive Json
 
 fn db_err(e: sql.SqlErr) -> Str { "alerts: ${e}" }
 
@@ -100,10 +115,11 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
           })
         }}))
       })
-      cmds.add(ctx, "alerts", cli.command("alerts", "what is wrong now", flags: [cli.bool_flag("all", "also the resolved ones that go on")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      cmds.add(ctx, "alerts", cli.command("alerts", "what is wrong now", flags: [cli.bool_flag("all", "also the resolved ones that go on"), cli.bool_flag("json", "as JSON")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         look(0)?
         let now = st.now_ms()
         let l = open(st)?.filter(fn(a) { c.args.bool("all") || a.resolved == "" })
+        if c.args.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
         Ok(if l.is_empty() { "no alerts\n" } else { l.map(fn(a) { line(a, now) + "\n" }).join("") })
       })?
       cmds.add(ctx, "alert", alert_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
@@ -115,6 +131,7 @@ fn alert_command() -> cli.Command {
   cli.command("alert", "resolve an alert, or raise one from a script", commands: [
     cli.command("resolve", "hide it: it is dealt with (leads)", args: [cli.arg("id", "the alert's number"), cli.rest("reason", "what you did", min: 1)]),
     cli.command("raise", "report a problem until it is cleared", args: [cli.arg("key", "names the problem: the same key is the same alert"), cli.rest("text", "what is wrong", min: 1)]),
+    cli.command("set", "report everything a script sees at once: what it no longer names is over", args: [cli.arg("source", "names the script")], flags: [cli.str_flag("data", "a list of {key, kind, agent, text}", required: true)]),
     cli.command("clear", "the problem you raised is over", args: [cli.arg("key", "its name")]),
   ])
 }
@@ -125,9 +142,9 @@ fn line(a: Alert, now: Int) -> Str {
 
 fn open(st: store.Store) -> List[Alert] ! Str uses (net.dial, fs) {
   var out: List[Alert] = []
-  for r in st.query("SELECT id, kind, text, raised_by, first_ms, CASE WHEN resolved_ms IS NULL THEN '' ELSE resolved_by || ': ' || reason END AS resolved FROM alerts WHERE cleared_ms IS NULL ORDER BY id", [])? {
+  for r in st.query("SELECT id, key, kind, agent, text, raised_by, first_ms, CASE WHEN resolved_ms IS NULL THEN '' ELSE resolved_by || ': ' || reason END AS resolved FROM alerts WHERE cleared_ms IS NULL ORDER BY id", [])? {
     out.push(Alert{
-      id: r.int("id").map_err(db_err)?, kind: r.str("kind").map_err(db_err)?, text: r.str("text").map_err(db_err)?,
+      id: r.int("id").map_err(db_err)?, key: r.str("key").map_err(db_err)?, agent: r.str("agent").map_err(db_err)?, kind: r.str("kind").map_err(db_err)?, text: r.str("text").map_err(db_err)?,
       raised_by: r.str("raised_by").map_err(db_err)?, first_ms: r.int("first_ms").map_err(db_err)?, resolved: r.str("resolved").map_err(db_err)?,
     })
   }
@@ -167,6 +184,7 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
     })?
     return if done { Ok("#${id} is resolved\n") } else { Err("no open alert #${id}") }
   }
+  if c.sub == "set" { return set(st, c, now) }
   let name = c.args.arg("key")
   if name == "" || name.len() > 100 { return Err("a key has 1 to 100 bytes") }
   // What scripts raise can never pose as a check's alert.
@@ -179,4 +197,26 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
     Ok(!tx.query("UPDATE alerts SET cleared_ms = ? WHERE key = ? AND cleared_ms IS NULL AND (raised_by = ? OR ?) RETURNING id", [sql.int(now), sql.str(key), sql.str(c.who), sql.int(if c.lead { 1 } else { 0 })]).map_err(db_err)?.is_empty())
   })?
   Ok(if done { "${name} is cleared\n" } else { "${name} was not raised by you\n" })
+}
+
+/// Makes the open alerts of one source exactly what it sees now.
+fn set(st: store.Store, c: commands.Call, now: Int) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let source = c.args.arg("source")
+  if source == "" || source.len() > 100 || source.contains(":") { return Err("a source has 1 to 100 bytes and no ':'") }
+  let l = json.decode[List[Seen]](c.args.str("data").bytes()) ?? e => return Err("--data: ${e}")
+  if l.len() > MANY { return Err("${l.len()} problems at once; at most ${MANY}") }
+  // The caller is part of the key: nobody clears what another one sees.
+  let mine = "set:${c.who}:${source}:"
+  var keys: List[Str] = []
+  for p in l {
+    if p.key == "" || p.key.len() > 200 || p.kind == "" || p.kind.len() > 100 || p.text == "" { return Err("'${commands.clip(p.key, 60)}': a problem has a key, a kind and a text") }
+    if keys.contains(mine + p.key) { return Err("'${commands.clip(p.key, 60)}' is there twice") }
+    keys.push(mine + p.key)
+  }
+  let over = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+    let gone = tx.query("UPDATE alerts SET cleared_ms = ?1 WHERE cleared_ms IS NULL AND substr(key, 1, length(?2)) = ?2 AND key NOT IN (SELECT value FROM json_each(?3)) RETURNING id", [sql.int(now), sql.str(mine), sql.json(keys)]).map_err(db_err)?
+    for p in l { put(tx, now, commands.Problem{key: mine + p.key, kind: p.kind, agent: p.agent, text: commands.clip(p.text, 1000)}, c.who)? }
+    Ok(gone.len())
+  })?
+  Ok("${source}: ${l.len()} now, ${over} over\n")
 }

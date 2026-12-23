@@ -1,3 +1,4 @@
+use github.com/xo-lang/xw/alerts
 use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/schedule
 use std/json
@@ -159,6 +160,28 @@ test "alerts come, are resolved, and clear" uses (clock, fs, net, log, env, rand
   expect(go("bob", "alert clear disk")) == Ok("disk was not raised by you\n")
   expect(go("ann", "alert clear disk")) == Ok("disk is cleared\n")
   expect(go("lead", "alerts")) == Ok("no alerts\n")
+  // A script that says everything it sees at once: what it leaves out is over,
+  // and what others see stays.
+  let _ = go("bob", """alert set mac --data [{"key":"load","kind":"overload","text":"bob-sees-it"}]""")?
+  expect(go("ann", """alert set mac --data [{"key":"load","kind":"overload","text":"load-60"},{"key":"d%","kind":"disk","agent":"bob","text":"full"}]""")) == Ok("mac: 2 now, 0 over\n")
+  expect(go("ann", """alert set mac2 --data [{"key":"load","kind":"overload","text":"other"}]""")) == Ok("mac2: 1 now, 0 over\n")
+  let ids = go("lead", "alerts")?
+  expect((ids.contains("overload, 0s: load-60 (raised by ann)"), ids.lines().len())) == (true, 4)
+  expect(go("ann", """alert set mac --data [{"key":"load","kind":"overload","text":"load-70"}]""")) == Ok("mac: 1 now, 1 over\n")
+  let l = json.decode[List[alerts.Alert]](go("lead", "alerts --json")?.bytes()) ?? e => return Err("${e}")
+  expect(l.map(fn(a) { "${a.raised_by} ${a.text}" })) == ["bob bob-sees-it", "ann load-70", "ann other"]
+  expect(ids.contains("#${l[1].id} ")) == true
+  // One a lead dealt with stays so while the script goes on seeing it.
+  let _ = go("lead", "alert resolve ${l[1].id} known")?
+  let _ = go("ann", """alert set mac --data [{"key":"load","kind":"overload","text":"load-80"}]""")?
+  expect(go("lead", "alerts")?.contains("load-80")) == false
+  expect(go("ann", "alert set mac --data []")) == Ok("mac: 0 now, 1 over\n")
+  expect(go("ann", "alert set a:b --data []").is_err()) == true
+  expect(go("ann", """alert set mac --data [{"key":"","kind":"x","text":"y"}]""").is_err()) == true
+  expect(go("ann", """alert set mac --data [{"key":"k","kind":"x","text":"y"},{"key":"k","kind":"x","text":"z"}]""").is_err()) == true
+  let _ = go("ann", "alert set mac2 --data []")?
+  let _ = go("bob", "alert set mac --data []")?
+  expect(go("lead", "alerts --all")) == Ok("no alerts\n")
   k.stop()?
 }
 
