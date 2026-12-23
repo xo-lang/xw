@@ -24,9 +24,13 @@ keeps running until this one is proven.
    `notify`, `claims`, `policy`. `panel` took the place of `web`.
 4. Done: an importer from the old database, rehearsed on that day's data
    ([result](team-plugins.md)).
-5. Both systems side by side, this one read-only, with their output
-   compared.
-6. The switch, in a quiet window, with the old system ready to return to.
+5. Skipped by the owner's choice (2026-12-22): both systems side by side.
+   Problems are fixed as they show up instead.
+6. Done 2026-12-23: the switch. Tasks, messages, decisions, questions, agents,
+   sessions, waking (Claude Code, Hxo, agy) and the schedule run here. The old
+   system still has builds, gates, holds, claims and their alerts; a small
+   script on the agents' machine sends each command to the right one. Left:
+   `jobs`, `claims`, `policy`, `notify`.
 7. A scan of the whole history for secrets and private names, a security
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.

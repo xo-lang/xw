@@ -47,6 +47,10 @@ there:
 - At its timeout (1 h unless set), or when the runner is stopped, a job and its
   children get SIGTERM, and SIGKILL 5 s later. What a job leaves behind when it
   ends is killed too: a job cannot start a service.
+- A job that starts something on purpose to go on after it needs a program in
+  between that gives it a process group of its own. The same program is the
+  place to say which scripts and variables the schedule may use on a machine:
+  allow only it, not a shell or `env`.
 - **Not covered:** a runner that is itself killed (SIGKILL) cannot stop its
   jobs, and one may start again while the old process still runs. The same can
   happen for up to one beat when two machines use the same name; the older
