@@ -73,6 +73,7 @@ remembers since when. When a check no longer reports a problem, its alert ends.
 | `blocked` | a task is blocked for 2 h, and not on an open question |
 | `off-charter` | a task serves none of its agent's goals |
 | `idle` | an agent in mode `continuous` is idle for 30 min with a task it could start |
+| `stranded` | open work has waited 1 h for an agent that is paused, retired or without a session; one alert an agent. Mode `external` is left out: xw does not see its sessions |
 | `job-failed` | a job's last run failed; stands until one passes |
 | `job-waiting` | no machine that is up can run a job, or it waits 30 min for a free one |
 | `no-runner` | there are jobs, and no machine was heard of for 10 min |

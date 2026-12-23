@@ -6,6 +6,8 @@ use std/json
 const UNTAKEN_MS = 900_000
 const BLOCKED_MS = 7_200_000
 const IDLE_MS = 1_800_000
+/// How long work may wait for an agent that is not there.
+const STRANDED_MS = 3_600_000
 /// The states of a task that its agent could start now.
 const READY = ["queued", "assigned", "acked"]
 
@@ -63,6 +65,23 @@ fn (t: Tasks[fx]) problems() -> List[commands.Problem] ! Str uses (sync, net.dia
     if off_charter(x, team) {
       out.push(commands.Problem{key: "off-charter:${x.id}:${x.agent}", kind: "off-charter", agent: x.agent, text: "${what} serves none of ${x.agent}'s goals (allow it: xw task ok ${x.id})"})
     }
+  }
+  // One alert for an agent, not one for each of its tasks.
+  let held = ["pushed"] + READY + ["working", "gating"]
+  var names: List[Str] = []
+  for x in open { if held.contains(x.state) && now - x.updated_ms > STRANDED_MS && !names.contains(x.agent) { names.push(x.agent) } }
+  for n in names {
+    let mode = mode_of(modes, n)
+    let why = match mode {
+      // xw does not see such an agent's sessions.
+      "external" => ""
+      "paused" | "retired" => mode
+      _ => if live.any(fn(s) { s.agent == n }) { "" } else { "away" }
+    }
+    if why == "" { continue }
+    let mine = open.filter(fn(x) { x.agent == n && held.contains(x.state) })
+    let first = mine.find(fn(x) { ["working", "gating"].contains(x.state) }) ?? mine[0]
+    out.push(commands.Problem{key: "stranded:${n}", kind: "stranded", agent: n, text: "${n} is ${why} and holds ${mine.len()} open task${if mine.len() == 1 { "" } else { "s" }}, such as #${first.id} [${first.state}] ${commands.clip(first.title, 100)} (give it to another agent: xw task assign ${first.id} AGENT)"})
   }
   for s in live {
     if s.state != "idle" || now - s.since_ms < IDLE_MS || mode_of(modes, s.agent) != "continuous" { continue }

@@ -150,7 +150,21 @@ test "alerts come, are resolved, and clear" uses (clock, fs, net, log, env, rand
   let _ = go("ann", "hook stop --again --harness claude --session s1")?
   hours(1)?
   expect(go("lead", "alerts")?.contains("ann is idle for 1h00m, and #1 wait for parts waits")) == true
+  // Work with an agent that does none: paused, or away for an hour.
   let _ = go("lead", "agent mode ann paused")?
+  let stranded = go("lead", "alerts")?
+  expect((stranded.contains("stranded, 0s: ann is paused and holds 1 open task, such as #1 [queued] wait for parts"), stranded.lines().len())) == (true, 1)
+  // An agent whose sessions xw does not see is never away.
+  let _ = go("lead", "agent mode ann external")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  let _ = go("lead", "agent mode ann continuous")?
+  let _ = go("ann", "hook end --harness claude --session s1")?
+  expect(go("lead", "alerts")?.contains("stranded, 0s: ann is away and holds 1 open task")) == true
+  // New work may wait a while; set aside, it is nobody's to do.
+  let _ = go("ann", "task start 1")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  let _ = go("ann", "task park 1")?
+  hours(2)?
   expect(go("lead", "alerts")) == Ok("no alerts\n")
   // A script's alert stands until it is cleared, and cannot pose as a check's.
   let _ = go("ann", "alert raise disk nearly full")?
