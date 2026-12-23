@@ -63,7 +63,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         let open = read_all(st.query("SELECT ${COLS} FROM asks WHERE answered_ms IS NULL ORDER BY id", [])?)?
         Ok(json.to_value(commands.Section{title: "questions", lines: open.map(fn(a) { "#${a.id} for the ${a.decider}, from ${a.by} ${commands.ago(now - a.at_ms)} ago: ${commands.clip(a.text, 160)}" })}))
       })
-      cmds.add(ctx, "ask", cli.command("ask", "ask the owner, or a lead, to decide", args: [cli.rest("text", "the question", min: 2)], flags: [
+      cmds.add(ctx, "ask", cli.command("ask", "ask the owner, or a lead, to decide", args: [cli.rest("text", "the question", min: 1)], flags: [
         cli.str_flag("options", "the choices: \"ship now | wait\""),
         cli.str_flag("recommend", "your pick: a choice's number, or text"),
         cli.choice_flag("for", "who decides", ["owner", "lead"], default: "owner"),
@@ -152,6 +152,8 @@ fn text(a: Ask, now: Int) -> Str {
 
 fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
   let q = c.args.rest("text").join(" ").trim()
+  // One word is a slip, like `xw ask list`.
+  if q.fields().len() < 2 { return Err("'${q}' is no question (xw asks lists the open ones)") }
   if q.len() > MAX_TEXT { return Err("the question is ${q.len()} bytes; the most is ${MAX_TEXT}") }
   let options = c.args.str("options").split("|").map(fn(o) { o.trim() }).filter(fn(o) { o != "" })
   let task = c.args.int_opt("task")

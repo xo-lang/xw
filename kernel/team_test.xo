@@ -156,3 +156,12 @@ test "the import keeps numbers, times, links and history" uses (clock, fs, net, 
   expect(go("ann", "queue")?.lines().len()) == 3
   k.stop()?
 }
+
+test "a question may come as one quoted argument" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "quoted")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  expect(xw(k, os.env, "ann", ["ask", "ship it now?"])) == Ok("question #1 for the owner\n")
+  expect(xw(k, os.env, "ann", ["ask", "list"])) == Err("'list' is no question (xw asks lists the open ones)")
+  k.stop()?
+}
