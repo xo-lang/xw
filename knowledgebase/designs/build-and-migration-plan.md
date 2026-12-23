@@ -37,8 +37,11 @@ keeps running until this one is proven.
    jobs (all 5,978 that the old system told in four days), and the alerts that
    scripts raise, with the questions they ask before a run.
    Thirteen days of the old system's events gave the same alerts, minute by
-   minute; six more were from a rule that it had dropped itself. Left in the old
-   one: plans for a batch of runs, and the look at whether work was done already.
+   minute; six more were from a rule that it had dropped itself. Built, not
+   switched yet: a command script that does without the old system. Its JSON of
+   what ran, step times and race coverage come from `jobs` with the same counts,
+   totals and maxima (405 gates of a week). Batch plans, timing windows, release
+   steps and transcript counts had no users left and are not rebuilt.
 7. A scan of the whole history for secrets and private names, a security
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.

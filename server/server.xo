@@ -59,13 +59,15 @@ pub fn is_loopback(addr: Str) -> Bool {
   ["127.0.0.1", "[::1]", "localhost"].contains(addr[..i])
 }
 
-/// The server's pages: `GET /healthz` and `POST /v1/run`. `check` is the
+/// The server's pages: `GET /healthz` (or `/health`) and `POST /v1/run`. `check` is the
 /// service `auth:check`.
 pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], env: Env, check: fn(json.Value) -> json.Value ! Str uses (sync, clock, env, fx)) -> http.Router uses (sync, clock, env, fx) {
   // A flag's environment variable is the client's to read, not the server's.
   let no_env = env.only([])
   var r = http.router()
   r.handle("GET /healthz", fn(_req) { http.text(200, "ok\n") })
+  // Some monitors ask for this one.
+  r.handle("GET /health", fn(_req) { http.text(200, "ok\n") })
   r.handle("POST /v1/run", fn(req) {
     // One answer for a missing, unknown and revoked token.
     let token = req.header("Authorization").and_then(fn(h) { h.cut_prefix("Bearer ") }) ?? ""
