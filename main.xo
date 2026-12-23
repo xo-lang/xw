@@ -117,6 +117,15 @@ fn (h: Here) beside(args: List[Str]) -> server.RunReply ! Str {
   Ok(server.RunReply{code: 0, text: client.run(h.os, p, h.home, send)?})
 }
 
+/// The name after a leading --as ("" without one), and the other words.
+fn split_as(args: List[Str]) -> (Str, List[Str]) {
+  match args.first() {
+    Some("--as") => if args.len() > 1 { (args[1], args[2..]) } else { ("", args) }
+    Some(a) => if a.starts_with("--as=") { (a.trim_prefix("--as="), args[1..]) } else { ("", args) }
+    None => ("", args)
+  }
+}
+
 fn run(os: Os) -> server.RunReply ! Str {
   let home = os.env.home() ?? e => return Err("${e}")
   let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
@@ -124,7 +133,11 @@ fn run(os: Os) -> server.RunReply ! Str {
   let h = Here{os: os, cfg: cfg, home: home, server: os.env.get("XW_SERVER") ?? cfg.server}
   if client.is_mine(args) { return h.beside(args) }
   let me = client.name_here(os, home)
-  if h.server != "" && args.first() != Some("serve") { return h.remote(me, args) }
+  if h.server != "" && args.first() != Some("serve") {
+    // The server knows who speaks by the token, so --as picks the token here.
+    let (who, rest) = split_as(args)
+    return h.remote(if who != "" { who } else { me }, rest)
+  }
   // A registered session has no XW_AS; --as in the command line comes first.
   let named = os.env.get("XW_AS").is_some() || me == "" || args.any(fn(a) { a.starts_with("--as") })
   h.local(if named { args } else { ["--as=${me}"] + args })

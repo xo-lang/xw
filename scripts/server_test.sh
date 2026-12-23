@@ -47,6 +47,10 @@ mkdir -p "$t/home/.config/xw/tokens"
 "$xw" --as own token add ann > "$t/home/.config/xw/tokens/ann"
 remote msg send ann hello ann > /dev/null
 hook() { HOME=$t/home XW_SERVER=$url XW_TOKEN=$(cat "$t/token") HXO_EVENT=before_turn HXO_SESSION_ID=$1 HXO_SESSION_NAME=$1 "$xw" hook-run hxo; }
+# --as picks the token, as XW_AS does.
+for as in "--as ann" --as=ann; do
+	HOME=$t/home XW_SERVER=$url XW_TOKEN=$(cat "$t/token") "$xw" $as msg inbox | grep -q "hello ann" || { echo "FAIL: $as through the server"; exit 1; }
+done
 hook ann | grep -q 'xw, for ann.*' || { echo "FAIL: a hook through the server"; exit 1; }
 [ -z "$(hook stranger)" ] || { echo "FAIL: a session without a token was served"; exit 1; }
 # A job set through the server runs on a machine that asks it, as an agent.
