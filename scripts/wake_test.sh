@@ -62,13 +62,15 @@ P
 python3 "$t/stand-ins.py" "$t" & pids+=($!)
 wait_for "the stand-ins" '[ -s "$t/port" ]'
 echo '{"sessionId":"c1","peerProtocol":1,"messagingSocketPath":"'"$t"'/c.sock"}' > "$HOME/.claude/sessions/1.json"
-echo '{}' > "$HOME/.hxo/active/h1.json"
+echo '{"tag":"1","kind":"terminal","ms":1}' > "$HOME/.hxo/active/h1.host"
 
 for a in ann hal gem; do lead msg send $a SECRET-NEWS > /dev/null; done
 "$xw" --as mac wake-run --beat 200ms 2>> "$t/wake.log" & w=$!; pids+=($w)
 sleep 1; [ ! -e "$t/claude" ] || fail "a session was woken the moment it stopped"
 sqlite3 "$XW_DB" "UPDATE sessions SET seen_ms = seen_ms - 6000"
 wait_for "Claude Code" 'grep -q "new for you, ann" "$t/claude" 2>/dev/null'
+[ ! -e "$HOME/.hxo/mailboxes/h1.jsonl" ] || fail "a Hxo session that nothing holds was told"
+echo '{"tag":"1","kind":"daemon","ms":'"$(python3 -c 'import time; print(int(time.time()*1000))')"'}' > "$HOME/.hxo/active/h1.host"
 wait_for "Hxo" 'grep -q "new for you, hal" "$HOME/.hxo/mailboxes/h1.jsonl" 2>/dev/null'
 wait_for "agy's address is not known" 'grep -q "until its agent runs an xw command" "$t/wake.log"'
 sleep 0.6; [ "$(grep -c "was not told" "$t/wake.log")" -eq 1 ] || fail "the same failure was logged again"

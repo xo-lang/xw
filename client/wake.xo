@@ -110,11 +110,26 @@ struct HxoMessage {
   ts_ms: Int
 } derive Json
 
+/// The beat of the process that holds a Hxo session; it reads the mailbox.
+struct HxoHost {
+  ms: Int = 0
+} derive Json
+
+/// A host is gone after this long without a beat, as Hxo counts it.
+const HOST_MS = 30_000
+
+/// Whether a terminal shows the session, or a terminal or daemon holds it.
+fn hxo_live(os: Os, dir: Str, id: Str) -> Bool uses (fs, clock) {
+  if os.fs.exists("${dir}/active/${id}.json") ?? _ => false { return true }
+  let h = json.decode[HxoHost](os.fs.read("${dir}/active/${id}.host") ?? _ => return false) ?? _ => return false
+  os.clock.now().unix_millis() - h.ms <= HOST_MS
+}
+
 /// Appends to the session's mailbox under its lock, as Hxo itself does. Only
-/// to a session that runs: another would read old news when it is opened.
+/// to a session that is held: another would read old news when it is opened.
 fn hxo_post(os: Os, home: Str, w: sessions.Waiting, body: Str) -> Result[(), Str]? uses (fs, clock) {
   let dir = "${home}/.hxo"
-  if !(os.fs.exists("${dir}/active/${w.id}.json") ?? _ => false) { return None }
+  if !hxo_live(os, dir, w.id) { return None }
   os.fs.create_dir_all("${dir}/mailboxes") ?? e => return Some(Err("${e}"))
   let lock = os.fs.lock("${dir}/mailboxes/${w.id}.lock") ?? e => return Some(Err("${e}"))
   defer { lock.unlock() }

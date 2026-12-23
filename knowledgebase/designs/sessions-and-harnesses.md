@@ -51,7 +51,7 @@ each a one-line notice, never the news itself; the hook then brings that.
 | Harness | How |
 | --- | --- |
 | Claude Code | its own messaging socket, named in `~/.claude/sessions`. Not an API: a version with another protocol number is left alone |
-| Hxo | a line in the session's mailbox, under Hxo's lock |
+| Hxo | a line in the session's mailbox, under Hxo's lock, while a terminal or the daemon holds the session (its beat in `~/.hxo/active/ID.host` is under 30 s old) |
 | agy | a message to the process that holds the conversation, on this machine. Not an API either. Its address and token are known only to the commands an agent runs, so each xw command notes them (in the session's file, mode 600) |
 
 - The same news is told at most 3 times, 10 min apart. An alert alone wakes
