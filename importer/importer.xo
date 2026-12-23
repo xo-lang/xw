@@ -1,4 +1,4 @@
-// Brings over the database of the system xw replaces. It reads that file and
+// Brings over the database of the system Workstream replaces. It reads that file and
 // hands each plugin its rows, so no plugin's tables are touched from outside.
 use github.com/xo-lang/ambient
 use github.com/xo-lang/xw/commands

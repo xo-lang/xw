@@ -73,7 +73,7 @@ fn (t: Tasks[fx]) problems() -> List[commands.Problem] ! Str uses (sync, net.dia
   for n in names {
     let mode = mode_of(modes, n)
     let why = match mode {
-      // xw does not see such an agent's sessions.
+      // Workstream does not see such an agent's sessions.
       "external" => ""
       "paused" | "retired" => mode
       _ => if live.any(fn(s) { s.agent == n }) { "" } else { "away" }

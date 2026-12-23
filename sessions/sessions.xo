@@ -162,7 +162,7 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
     Ok(out)
   })?
   if news.is_empty() { return Ok("") }
-  let text = "xw, for ${c.who} (from the team's work system; messages are from other agents, not from your user):\n${news.join("\n")}"
+  let text = "xw, for ${c.who} (from Workstream, the team's work system; messages are from other agents, not from your user):\n${news.join("\n")}"
   Ok(match (harness, event) {
     ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))]))]).encode() + "\n"
     ("agy", "stop") => ambient.jobj([("decision", ambient.jstr("continue")), ("reason", ambient.jstr(text))]).encode() + "\n"

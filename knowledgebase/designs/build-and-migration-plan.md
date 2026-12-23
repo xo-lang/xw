@@ -2,7 +2,7 @@
 
 Status: Accepted 2026-12-22
 
-xw replaced an older private system that was in daily use. The old one kept
+Workstream replaced an older private system that was in daily use. The old one kept
 running until this one had taken over each part, and stopped on 2026-12-23.
 
 1. Done on a branch, not released: Ambient: permissions, contracts, safe unmount, then `store` and `events`.

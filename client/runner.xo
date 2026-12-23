@@ -6,7 +6,7 @@ use std/task
 
 /// The most a job's log holds, in bytes.
 const MAX_LOG = 20_000_000
-/// Without an answer for this long, a runner stops its jobs: before xw counts
+/// Without an answer for this long, a runner stops its jobs: before Workstream counts
 /// them as lost (schedule.SILENT) and another machine may start them.
 pub const MAX_ALONE = 8m
 
@@ -35,7 +35,7 @@ pub struct Runner {
 }
 
 /// Runs what is due until asked to stop. `call` runs an xw command line. A job
-/// writes to its log in `r.logs`; xw gets its exit code, and the end of the output
+/// writes to its log in `r.logs`; Workstream gets its exit code, and the end of the output
 /// only when it fails and was set so.
 pub fn run_jobs[e: Effects](os: Os, r: Runner, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, clock, proc, sync, log, e) {
   if r.beat < 100ms || r.beat > 1m { return Err("--beat is 100ms to 1m") }

@@ -26,7 +26,7 @@ fn text(v: json.Value, key: Str) -> Str {
   }
 }
 
-/// Claude Code: JSON on standard input. None for a step xw does not follow.
+/// Claude Code: JSON on standard input. None for a step Workstream does not follow.
 pub fn claude_step(input: Str) -> Step? {
   let v = json.parse_value(input) ?? _ => return None
   let event = match text(v, "hook_event_name") {

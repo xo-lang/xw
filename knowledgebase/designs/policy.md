@@ -14,7 +14,7 @@ xw policy log machine big
 xw policy rollback machine big --why "too many"
 ```
 
-- **The kinds are data too.** xw cannot know the settings of an organization, so
+- **The kinds are data too.** Workstream cannot know the settings of an organization, so
   a lead says which values a kind has. An unknown or missing value, a wrong type
   or a number out of range is refused, before a program reads it.
 - `"row": true`: the value names another row of the same kind, and never leads

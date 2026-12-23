@@ -5,7 +5,7 @@ the schedule became central the same day
 
 ## Schedule
 
-One schedule for all machines, kept with the rest of xw. A lead sets the jobs:
+One schedule for all machines, kept with the rest of Workstream. A lead sets the jobs:
 
 ```sh
 xw schedule set backup --at 05:00 --at 17:00 --zone America/New_York --needs disk -- /srv/jobs/backup --all
@@ -39,9 +39,9 @@ there:
   nothing when any machine may run it. A new `at` job waits for its next time,
   and a time that was missed is made up once. A paused job skips its times.
 - A job gets no shell and no input. Its output stays on the machine that ran it,
-  in `~/.local/state/xw/jobs/NAME.log` (the last run, at most 20 MB); xw learns
+  in `~/.local/state/xw/jobs/NAME.log` (the last run, at most 20 MB); Workstream learns
   the exit code only.
-- With `--send-log`, xw also gets the last 4 KB of what a *failed* run printed;
+- With `--send-log`, Workstream also gets the last 4 KB of what a *failed* run printed;
   leads read it with `xw schedule log NAME`. It is off unless asked for, since
   output can hold secrets. Only the last run's is kept.
 - At its timeout (1 h unless set), or when the runner is stopped, a job and its
@@ -73,7 +73,7 @@ remembers since when. When a check no longer reports a problem, its alert ends.
 | `blocked` | a task is blocked for 2 h, and not on an open question |
 | `off-charter` | a task serves none of its agent's goals |
 | `idle` | an agent in mode `continuous` is idle for 30 min with a task it could start |
-| `stranded` | open work has waited 1 h for an agent that is paused, retired or without a session; one alert an agent. Mode `external` is left out: xw does not see its sessions |
+| `stranded` | open work has waited 1 h for an agent that is paused, retired or without a session; one alert an agent. Mode `external` is left out: Workstream does not see its sessions |
 | `job-failed` | a job's last run failed; stands until one passes |
 | `job-waiting` | no machine that is up can run a job, or it waits 30 min for a free one |
 | `no-runner` | there are jobs, and no machine was heard of for 10 min |

@@ -6,7 +6,7 @@ use std/time
 /// A runner that was not heard of for this long has lost its jobs, so it must
 /// stop them earlier by itself (package client).
 pub const SILENT = 10m
-/// How much of a failed job's output xw may get, in bytes.
+/// How much of a failed job's output Workstream may get, in bytes.
 pub const LOG_END = 4_096
 
 /// One job: `every` ("30m"), or `at` (["05:00", "17:00"], in `zone`).
@@ -28,7 +28,7 @@ pub struct Job {
   pub needs: List[Str] = []
   /// It may safely start over: when its machine is lost, another runs it again.
   pub again: Bool = false
-  /// When it fails, xw gets the end of its output (LOG_END).
+  /// When it fails, Workstream gets the end of its output (LOG_END).
   pub send_log: Bool = false
 } derive Json
 

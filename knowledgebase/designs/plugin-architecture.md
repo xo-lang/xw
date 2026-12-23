@@ -18,7 +18,7 @@ plugin list is a draft. Built so far: `tasks`, `messages`,
   process, so this repository never needs them.
 - About 20 plugins, not one per command: finer pieces turn simple queries
   into chains of calls.
-- xw is its own server, not part of Hxo. Other agent harnesses use it too,
+- Workstream is its own server, not part of Hxo. Other agent harnesses use it too,
   and its state must outlive any one harness process.
 
 ## What the kernel holds

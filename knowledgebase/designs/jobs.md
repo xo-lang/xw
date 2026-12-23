@@ -2,7 +2,7 @@
 
 Status: Built 2026-12-23 (`jobs/`)
 
-What ran, how long it waited, and why it failed. xw starts none of these jobs
+What ran, how long it waited, and why it failed. Workstream starts none of these jobs
 (the [schedule](schedule-alerts-status.md) has its own): whoever runs builds
 and tests reports them, and agents and leads ask here.
 

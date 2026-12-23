@@ -2,7 +2,7 @@
 
 Status: Built (2026-12-23)
 
-xw has no web page of its own. Its screen is a panel of
+Workstream has no web page of its own. Its screen is a panel of
 [Hxo](https://github.com/xo-lang/hxo)'s Web UI, so a person has one place, one
 sign-in and one phone app for the agents and their work. Decided by the owner,
 2026-12-23.
@@ -19,11 +19,11 @@ browser -> Hxo hub -> Hxo daemon on your computer -> xw hxo-panel -> xw server
   JSON. It adds the last tab, the parts of `xw status`, and fills in the names of
   the team where a form asks for an agent.
 - **`xw hxo-panel`** is the program Hxo starts. It speaks Ambient's plugin
-  protocol, and turns a pressed button into an xw command.
+  protocol, and turns a pressed button into an `xw` command.
 
 What a screen may do:
 
-- A button is an xw command line. What a person types goes into its place as one
+- A button is an `xw` command line. What a person types goes into its place as one
   word, so it can add no flag.
 - `hxo-panel` runs only `alert`, `answer`, `decide`, `msg` and `task`, whatever
   the browser sends: no tokens, no import.

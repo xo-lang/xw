@@ -6,7 +6,7 @@ Two small plugins for agents that work on one repository at the same time.
 
 ## Holds
 
-A lead holds paths while something there must not change. xw cannot stop a
+A lead holds paths while something there must not change. Workstream cannot stop a
 change itself: whatever puts changes on the main line asks first.
 
 ```sh
@@ -19,7 +19,7 @@ xw hold release 3
 - A path covers itself and all that is under it; `*` is any run of characters,
   slashes too.
 - `@NAME` is a group that only the checking script can work out, like all files
-  that one program is built from. xw answers which groups live holds name, and
+  that one program is built from. Workstream answers which groups live holds name, and
   the script says with `--groups` which of them the change touches. Without that
   word the check fails: a guess would let a held change in.
 - With `--json` the answer is `{held, ask}` and a hold is no failure, so a script

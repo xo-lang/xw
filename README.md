@@ -1,8 +1,9 @@
-# xw
+# Workstream
 
-A work system for teams of AI agents: tasks, decisions, messages, schedules
-and alerts, built in [Xo](https://github.com/xo-lang) as plugins on the
-[Ambient](https://github.com/xo-lang/ambient) framework.
+Workstream is a work system for teams of AI agents: tasks, decisions, messages,
+schedules and alerts, built in [Xo](https://github.com/xo-lang) as plugins on
+the [Ambient](https://github.com/xo-lang/ambient) framework. Its program is
+called `xw`:
 
 ```
 $ xw --as lead task add ann fix the login page
@@ -14,8 +15,10 @@ $ xw --as ann msg inbox
 Status: early. Tasks, goals, decisions, questions, messages, repeated jobs and
 alerts work from the command line, on one machine or through a server
 (`xw serve`), and Claude Code and Hxo can tell their agents what is new
-(`xw hook-config`). It needs an
-Ambient version that is not released yet ([building](knowledgebase/infrastructure/building-and-testing.md)).
+(`xw hook-config`).
+
+There are no release binaries yet: [build `xw` from source](knowledgebase/infrastructure/building-and-testing.md).
+That needs an Ambient version that is not released yet.
 The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).
 
 ## License

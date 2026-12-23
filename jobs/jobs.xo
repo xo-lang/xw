@@ -1,4 +1,4 @@
-// Jobs: what ran, how long it waited, and why it failed. xw runs none of them.
+// Jobs: what ran, how long it waited, and why it failed. Workstream runs none of them.
 // Whoever does (a build script, a CI, a small program that reads their logs)
 // reports each with `xw job report`; agents and leads ask about them here.
 use github.com/xo-lang/ambient

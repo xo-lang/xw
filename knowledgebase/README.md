@@ -1,11 +1,15 @@
-# xw knowledgebase
+# Workstream knowledgebase
 
-What a person or an agent working on xw needs to know that the code
+What a person or an agent working on Workstream needs to know that the code
 does not say at a glance.
 
 One topic per file, named so a search by filename finds it: lowercase words
 joined by dashes, the area first (`tasks-...`, `store-...`). Every file
 has a line in its folder's `README.md`.
+
+**Names:** the project is Workstream. `xw` is its program: the command, the
+repository and module path (`xo-lang/xw`), the folders (`~/.config/xw`) and the
+variables (`XW_AS`). Write Workstream in prose and `xw` only for those.
 
 | Folder | Holds |
 | --- | --- |

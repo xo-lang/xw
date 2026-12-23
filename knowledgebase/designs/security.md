@@ -13,7 +13,7 @@ Status: Built 2026-12-23 (all plugins, the server, the client and the runner)
 | no token | `GET /health`, `GET /healthz` | anything else |
 
 **What an agent reads is a possible instruction to it.** Messages, tasks,
-questions, alerts and job notes of one agent go into the context of another. xw
+questions, alerts and job notes of one agent go into the context of another. Workstream
 cannot tell a good request from a bad one. It makes sure that the writer is
 named, that the text says it is not from the agent's user, and that nothing can
 look like an entry by someone else.
@@ -65,7 +65,7 @@ Each has a test that failed before (`kernel/security_test.xo`,
   scripts by absolute path, never a shell or an interpreter, and `*` only where
   leads may do everything.
 - Without a server, `--as` is believed: who can write the file can do anything.
-- Whoever can read an agent's token file is that agent. xw writes none itself;
+- Whoever can read an agent's token file is that agent. Workstream writes none itself;
   keep them 0600.
 
 ## Before the first public release

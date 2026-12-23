@@ -17,7 +17,7 @@ pub fn panel_answer[e: Effects](line: Str, call: fn(List[Str]) -> Str ! Str uses
   let params = v.get("params") ?? obj([])
   let out = match text(v, "method") {
     "ambient/manifest" => Ok(obj([
-      ("values", json.Value.List([obj([("name", str("ui:panel:xw")), ("value", obj([("id", str("xw")), ("title", str("Work")), ("placement", str("right")), ("kind", str("live"))]))])])),
+      ("values", json.Value.List([obj([("name", str("ui:panel:xw")), ("value", obj([("id", str("xw")), ("title", str("Workstream")), ("placement", str("right")), ("kind", str("live"))]))])])),
       ("services", json.Value.List([str(SERVICE)])),
     ]))
     "ambient/service" => if text(params, "name") == SERVICE { panel_page(params.get("input") ?? obj([]), call) } else { Err("no service '${text(params, "name")}'") }

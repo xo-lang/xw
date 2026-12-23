@@ -104,7 +104,7 @@ pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Cl
     if body.who != "" && body.who != ambient.get_str(who, "name") {
       return http.json(200, RunReply{code: 1, text: "xw: this machine has no token for ${commands.printable(commands.clip(body.who, 64))}: the one it sent is ${ambient.get_str(who, "name")}'s, not ${commands.printable(commands.clip(body.who, 64))}'s\n"})
     }
-    let root = cli.command("xw", "a work system for AI agents", commands: cmds.list())
+    let root = cli.command("xw", "the program of Workstream, a work system for AI agents", commands: cmds.list())
     let args = match cli.parse(root, body.args, no_env) {
       Ok(a) => a
       // --help is an "error" with exit code 0.
@@ -126,7 +126,7 @@ fn too_many(seconds: Int) -> http.Response {
 /// running requests finish.
 fn serve[fx: Effects](net: Net, addr: Str, r: http.Router, bus: events.Bus[(net.dial, net.listen, fs, clock, log, fx)]) -> () ! Str uses (net.dial, net.listen, fs, clock, log, sync, fx) {
   let l = net.listen(addr) ?? e => return Err("${addr}: ${e}")
-  log.info("xw is listening", {"addr": l.addr()})
+  log.info("Workstream is listening", {"addr": l.addr()})
   let stop = Atomic.new(false)
   scope s {
     s.spawn_background(fn() { bus.run(stop, fn(e: Str) { log.error("events", {"error": e}) }) })

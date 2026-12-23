@@ -17,7 +17,7 @@ struct Told {
   at_ms: Int
 }
 
-/// Asks xw which sessions wait, and wakes those of this machine, until asked
+/// Asks Workstream which sessions wait, and wakes those of this machine, until asked
 /// to stop.
 pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (net.dial, fs, clock, log, e) {
   if beat < 100ms { return Err("--beat is at least 100ms") }

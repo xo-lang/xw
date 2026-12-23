@@ -109,7 +109,7 @@ fn schedule_command() -> cli.Command {
       cli.str_flag("on", "the only runner that may run it"),
       cli.strs_flag("needs", "a label its runner must have (repeat for more)"),
       cli.bool_flag("again", "it may safely start over on another machine when its own is lost"),
-      cli.bool_flag("send-log", "when it fails, send the last 4 KB of its output to xw (it must print no secrets)"),
+      cli.bool_flag("send-log", "when it fails, send the last 4 KB of its output to Workstream (it must print no secrets)"),
     ]),
     cli.command("remove", "forget a job (leads)", args: [name]),
     cli.command("pause", "start it no more (leads)", args: [name]),

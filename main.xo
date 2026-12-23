@@ -1,4 +1,4 @@
-// xw: a work system for AI agents. See knowledgebase/designs.
+// xw: the program of Workstream, a work system for AI agents. See knowledgebase/designs.
 use github.com/xo-lang/xw/client
 use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/kernel
@@ -61,7 +61,7 @@ fn (h: Here) open() -> kernel.Kernel ! Str {
 }
 
 fn root(cmds: List[cli.Command]) -> cli.Command {
-  cli.command("xw", "a work system for AI agents", version: VERSION, commands: cmds, flags: [
+  cli.command("xw", "the program of Workstream, a work system for AI agents", version: VERSION, commands: cmds, flags: [
     cli.str_flag("as", "who you are", env: "XW_AS", value: "agent"),
   ])
 }
