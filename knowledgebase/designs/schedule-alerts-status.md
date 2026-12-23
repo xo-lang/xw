@@ -1,35 +1,58 @@
 # Schedule, alerts and status
 
-Status: Built 2026-12-22 (`schedule/`, `alerts/`, `status/`, `client/runner.xo`)
+Status: Built 2026-12-22 (`schedule/`, `alerts/`, `status/`, `client/runner.xo`);
+the schedule became central the same day
 
 ## Schedule
 
-`xw schedule-run` runs the jobs in `~/.config/xw/schedule.json`:
+One schedule for all machines, kept with the rest of xw. A lead sets the jobs:
 
-```json
-{"jobs": [
-  {"name": "backup", "run": ["/usr/local/bin/backup", "--all"], "at": ["05:00", "17:00"]},
-  {"name": "sweep", "run": ["./sweep.sh"], "dir": "/srv/app", "every": "30m", "timeout": "10m"}
-]}
+```sh
+xw schedule set backup --at 05:00 --at 17:00 --zone America/New_York --needs disk -- /srv/jobs/backup --all
+xw schedule set sweep --every 30m --timeout 10m --again -- /srv/jobs/sweep
 ```
 
-- **The server never sends a command to a machine.** It knows a job's name and
-  times, and answers which are due. So a stolen token, or a lead, can start a
-  job early or pause it, but not make a machine run anything else.
-- `every` counts from the last start. `at` are local times; a new job waits for
-  its next one, and a time that was missed is made up once.
-- A job never runs twice at once: it starts late instead. A paused job skips
-  its times.
-- A job gets no shell and no input. Its output stays in
-  `~/.local/state/xw/jobs/NAME.log` (the last run, at most 20 MB); xw learns
+A machine becomes a runner with `xw --as NAME schedule-run`, once a lead has
+said `xw schedule admit NAME`. Its `~/.config/xw/runner.json` says what may run
+there:
+
+```json
+{"allow": ["/srv/jobs/"], "labels": ["disk"], "max": 4}
+```
+
+- **Any free machine takes a job.** Runners ask every 15 s; the first with room
+  (`max`) that has the labels a job `--needs` gets it, the longest waiting job
+  first. `--on NAME` ties a job to one machine. `max: 0` lets a machine finish
+  what it runs and take nothing new.
+- **Each machine decides what may run on it.** Its `allow` list names programs,
+  folders (ending in `/`) or `*`, and the runner checks it again before each
+  start. So a stolen lead's token can start only what a machine already allows,
+  though with any arguments: allowing `sh` allows everything. Keep secrets out
+  of the arguments, for every agent can read the schedule.
+- **Only admitted runners get jobs**, for a runner also says how they ended.
+- **A job runs on one machine at a time.** A runner silent for 10 min has lost
+  its jobs. It stops them by itself after 8 min without an answer (also a
+  laptop that wakes up), so another machine can start them safely.
+- A lost job counts as failed. With `--again` it starts over, once: a job that
+  takes its machine down must not take them all.
+- `every` counts from the last start. `at` needs a zone, for "local" means
+  nothing when any machine may run it. A new `at` job waits for its next time,
+  and a time that was missed is made up once. A paused job skips its times.
+- A job gets no shell and no input. Its output stays on the machine that ran it,
+  in `~/.local/state/xw/jobs/NAME.log` (the last run, at most 20 MB); xw learns
   the exit code only.
 - At its timeout (1 h unless set), or when the runner is stopped, a job and its
   children get SIGTERM, and SIGKILL 5 s later. What a job leaves behind when it
   ends is killed too: a job cannot start a service.
-- A runner that is killed cannot stop its jobs. The next one reports them as
-  failed and may start one again while the old process still runs.
-- The file is read at every beat (15 s). While it has a mistake nothing starts,
-  and the log says why.
+- **Not covered:** a runner that is itself killed (SIGKILL) cannot stop its
+  jobs, and one may start again while the old process still runs. The same can
+  happen for up to one beat when two machines use the same name; the older
+  runner then stops.
+
+Until 2026-12-22 each machine kept its own jobs and commands in a file, and the
+server knew only names and times. The owner chose one central schedule, so that
+a job can run on whichever machine is free; the `allow` list keeps the last word
+with the machine.
 
 ## Alerts
 
@@ -44,7 +67,8 @@ remembers since when. When a check no longer reports a problem, its alert ends.
 | `off-charter` | a task serves none of its agent's goals |
 | `idle` | an agent in mode `continuous` is idle for 30 min with a task it could start |
 | `job-failed` | a job's last run failed; stands until one passes |
-| `runner-gone` | a runner was silent for 10 min |
+| `job-waiting` | no machine that is up can run a job, or it waits 30 min for a free one |
+| `no-runner` | there are jobs, and no machine was heard of for 10 min |
 | `broken-check` | a check itself fails |
 
 - The checks run when someone looks: at most once a minute for a lead's hook,

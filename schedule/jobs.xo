@@ -1,0 +1,107 @@
+// What a job is, when it is due, and which machine may run it. The runner
+// (package client) uses this too, so both sides judge by the same rules.
+use github.com/xo-lang/xw/commands
+use std/time
+
+/// A runner that was not heard of for this long has lost its jobs, so it must
+/// stop them earlier by itself (package client).
+pub const SILENT = 10m
+
+/// One job: `every` ("30m"), or `at` (["05:00", "17:00"], in `zone`).
+pub struct Job {
+  pub name: Str
+  /// The program and its arguments; no shell.
+  pub run: List[Str]
+  pub every: Str = ""
+  pub at: List[Str] = []
+  /// Like America/New_York.
+  pub zone: Str = ""
+  /// Where it runs ("": where the runner was started).
+  pub dir: Str = ""
+  /// When it is stopped.
+  pub timeout: Str = "1h"
+  /// The only runner that may run it ("": any).
+  pub on: Str = ""
+  /// The labels a runner must have.
+  pub needs: List[Str] = []
+  /// It may safely start over: when its machine is lost, another runs it again.
+  pub again: Bool = false
+} derive Json
+
+/// A run of a job. Its number keeps a late report from ending a newer run.
+pub struct Held {
+  pub name: Str
+  pub run: Int
+} derive Json
+
+/// What a runner tells at each beat.
+pub struct Beat {
+  /// When the runner was started: tells it from an earlier one of its name.
+  pub boot: Int
+  /// How many jobs it runs at once; 0 takes no new ones.
+  pub max: Int
+  pub labels: List[Str]
+  pub allow: List[Str]
+  pub held: List[Held]
+} derive Json
+
+pub struct Start {
+  pub run: Int
+  pub job: Job
+} derive Json
+
+pub struct Answer {
+  /// A newer runner has this one's name.
+  pub replaced: Bool
+  pub start: List[Start]
+} derive Json
+
+pub fn span(s: Str) -> Duration ! Str {
+  let d = Duration.parse(s) ?? _ => return Err("'${s}' is not a time span like 30m or 8h")
+  if d < 1s { Err("'${s}' is under a second") } else { Ok(d) }
+}
+
+/// Refuses a job with a mistake: one that silently never runs is worse.
+pub fn check(j: Job) -> () ! Str {
+  if !commands.is_agent_name(j.name) { return Err("'${j.name}' is not a job's name (a-z, 0-9, - and _)") }
+  if j.run.is_empty() || j.run[0] == "" { return Err("nothing to run") }
+  if (j.every == "") == j.at.is_empty() { return Err("give either --every or --at") }
+  let _ = span(j.timeout).map_err(fn(e) { "timeout ${e}" })?
+  if j.every != "" { let _ = span(j.every).map_err(fn(e) { "every ${e}" })? }
+  for t in j.at { let _ = time.parse("2000-01-01 ${t}", "{year}-{month}-{day} {hour}:{minute}", time.utc()) ?? _ => return Err("'${t}' is not a time like 05:00") }
+  // Any machine may run it, so "local time" would mean nothing.
+  if !j.at.is_empty() && j.zone == "" { return Err("--at needs --zone, like America/New_York or UTC") }
+  if j.zone != "" { let _ = time.zone(j.zone) ?? _ => return Err("'${j.zone}' is not a time zone like America/New_York") }
+  Ok(())
+}
+
+/// The last of the times `at` in `zone` that is not after `now`, and the next.
+pub fn slots(now: Time, zone: time.Zone, at: List[Str]) -> (Int, Int) {
+  let t0 = now.unix_millis()
+  var last = 0
+  var next = 0
+  for day in [-1, 0, 1, 2] {
+    let date = time.format(now + Duration.from_secs_int(86_400 * day), zone, "{year}-{month}-{day}")
+    for m in at {
+      // A time that a clock change skips does not exist on that day.
+      let t = (time.parse("${date} ${m}", "{year}-{month}-{day} {hour}:{minute}", zone) ?? _ => continue).unix_millis()
+      if t <= t0 && t > last { last = t }
+      if t > t0 && (next == 0 || t < next) { next = t }
+    }
+  }
+  (last, next)
+}
+
+/// Whether a machine whose `allow` list this is may run `program`: `*` is any,
+/// `/srv/jobs/` all in that folder, anything else that program only.
+pub fn allows(allow: List[Str], program: Str) -> Bool {
+  allow.any(fn(a) { a == "*" || a == program || (a.starts_with("/") && a.ends_with("/") && program.starts_with(a) && !program.split("/").contains("..")) })
+}
+
+/// Why the runner `name` can never run `j` as it is set up now, or None.
+pub fn unfit(j: Job, name: Str, labels: List[Str], allow: List[Str]) -> Str? {
+  if j.on != "" && j.on != name { return Some("it is for ${j.on} only") }
+  if let Some(l) = j.needs.find(fn(l) { !labels.contains(l) }) { return Some("it needs '${l}'") }
+  if !allows(allow, j.run[0]) { return Some("${j.run[0]} is not allowed there") }
+  None
+}

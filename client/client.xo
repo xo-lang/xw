@@ -1,5 +1,5 @@
 // The commands that run beside an agent, not on the server: what a harness
-// calls, and the runner of this machine's jobs.
+// calls, and the runner of jobs.
 use github.com/xo-lang/xw/commands
 use std/cli
 
@@ -20,10 +20,11 @@ pub fn list() -> List[cli.Command] {
   [
     cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude or hxo")]),
     cli.command("hook-config", "the setup that makes a harness call xw", args: [cli.arg("harness", "claude or hxo")]),
-    cli.command("schedule-run", "run this machine's jobs until stopped", flags: [
-      cli.str_flag("file", "the jobs (default: ~/.config/xw/schedule.json)"),
+    cli.command("schedule-run", "let this machine run jobs of the schedule, until stopped", flags: [
+      cli.str_flag("setup", "what may run here (default: ~/.config/xw/runner.json)"),
       cli.str_flag("logs", "where their output goes (default: ~/.local/state/xw/jobs)"),
       cli.duration_flag("beat", "how often to ask what is due", default: 15s),
+      cli.duration_flag("alone", "stop the jobs after this long without an answer", default: MAX_ALONE),
     ]),
   ]
 }
@@ -41,7 +42,8 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
   match args.command() {
     "hook-config" => hook_config(args.arg("harness"), "xw")
     "schedule-run" => {
-      run_jobs(os, or(args.str("file"), "${home}/.config/xw/schedule.json"), or(args.str("logs"), "${home}/.local/state/xw/jobs"), args.duration("beat"), fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
+      let r = Runner{file: or(args.str("setup"), "${home}/.config/xw/runner.json"), logs: or(args.str("logs"), "${home}/.local/state/xw/jobs"), beat: args.duration("beat"), alone: args.duration("alone")}
+      run_jobs(os, r, fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
       Ok("")
     }
     _ => match args.arg("harness") {

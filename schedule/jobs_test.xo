@@ -1,0 +1,38 @@
+use std/time
+
+test "a job with a mistake is refused" {
+  let good = Job{name: "a", run: ["x"], every: "1h"}
+  expect(check(good)) == Ok(())
+  let bad = [
+    (good with {name: "A b"}, "'A b' is not a job's name (a-z, 0-9, - and _)"),
+    (good with {run: []}, "nothing to run"),
+    (good with {every: ""}, "give either --every or --at"),
+    (good with {at: ["05:00"]}, "give either --every or --at"),
+    (good with {every: "soon"}, "every 'soon' is not a time span like 30m or 8h"),
+    (good with {timeout: "0s"}, "timeout '0s' is under a second"),
+    (good with {every: "", at: ["25:00"], zone: "UTC"}, "'25:00' is not a time like 05:00"),
+    (good with {every: "", at: ["05:00"]}, "--at needs --zone, like America/New_York or UTC"),
+    (good with {every: "", at: ["05:00"], zone: "Mars"}, "'Mars' is not a time zone like America/New_York"),
+  ]
+  for (j, why) in bad { expect(check(j)) == Err(why) }
+}
+
+test "a machine allows programs, folders or all" {
+  let cases = [(["*"], "sh", true), ([], "sh", false), (["/a/b"], "/a/b", true), (["/a/b"], "/a/bc", false), (["/a/"], "/a/b/c", true),
+    (["/a/"], "/a/../bin/sh", false), (["/a/"], "/ab", false), (["sh"], "/bin/sh", false), (["a/"], "a/b", false)]
+  for (allow, program, want) in cases { expect((allow, program, allows(allow, program))) == (allow, program, want) }
+}
+
+test "fixed times are in their zone, also when the clocks change" {
+  let zone = time.zone("America/New_York")?
+  let at = fn(s: Str) -> Time ! Str { time.parse(s, "{year}-{month}-{day} {hour}:{minute}", zone).map_err(fn(e) { "${e}" }) }
+  let ms = fn(s: Str) -> Int ! Str { Ok(at(s)?.unix_millis()) }
+  expect(slots(at("2026-06-10 12:00")?, zone, ["05:00", "17:00"])) == (ms("2026-06-10 05:00")?, ms("2026-06-10 17:00")?)
+  expect(slots(at("2026-06-10 17:00")?, zone, ["17:00", "05:00"])) == (ms("2026-06-10 17:00")?, ms("2026-06-11 05:00")?)
+  expect(slots(at("2026-06-10 01:00")?, zone, ["05:00"])) == (ms("2026-06-09 05:00")?, ms("2026-06-10 05:00")?)
+  // 02:30 does not exist on 2026-03-08.
+  expect(slots(at("2026-03-08 12:00")?, zone, ["05:00"])) == (ms("2026-03-08 05:00")?, ms("2026-03-09 05:00")?)
+  let (last, next) = slots(at("2026-03-08 00:30")?, zone, ["02:30"])
+  expect(last) == ms("2026-03-07 02:30")?
+  expect(next > last) == true
+}

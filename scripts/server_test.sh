@@ -49,11 +49,13 @@ remote msg send ann hello ann > /dev/null
 hook() { HOME=$t/home XW_SERVER=$url XW_TOKEN=$(cat "$t/token") HXO_EVENT=before_turn HXO_SESSION_ID=$1 HXO_SESSION_NAME=$1 "$xw" hook-run hxo; }
 hook ann | grep -q 'xw, for ann.*' || { echo "FAIL: a hook through the server"; exit 1; }
 [ -z "$(hook stranger)" ] || { echo "FAIL: a session without a token was served"; exit 1; }
-echo '{"jobs": [{"name": "far", "run": ["true"], "every": "1h"}]}' > "$t/jobs.json"
-HOME=$t/home XW_SERVER=$url XW_TOKEN=$(cat "$t/token") "$xw" schedule-run --file "$t/jobs.json" --beat 100ms 2> "$t/runner.log" & r=$!
-for _ in $(seq 60); do remote schedule list | grep -q 'far (boss): ok' && break; sleep 0.1; done
+# A job set through the server runs on a machine that asks it, as an agent.
+echo '{"allow": ["true"]}' > "$t/setup.json"
+remote schedule set far --every 1h -- true > /dev/null; remote schedule admit ann > /dev/null
+HOME=$t/home XW_SERVER=$url "$xw" --as ann schedule-run --setup "$t/setup.json" --beat 100ms 2> "$t/runner.log" & r=$!
+for _ in $(seq 60); do remote schedule list | grep -q 'far: ok on ann' && break; sleep 0.1; done
 kill -TERM "$r"; wait "$r" || { echo "FAIL: the runner"; cat "$t/runner.log"; exit 1; }
-remote schedule list | grep -q 'far (boss): ok' || { echo "FAIL: a job through the server"; cat "$t/runner.log"; exit 1; }
+remote schedule list | grep -q 'far: ok on ann' || { echo "FAIL: a job through the server"; cat "$t/runner.log"; exit 1; }
 
 kill -TERM "$pid"; code=0; wait "$pid" || code=$?; pid=
 [ "$code" = 0 ] || { echo "FAIL: SIGTERM ended the server with $code"; tail -3 "$t/server.log"; exit 1; }

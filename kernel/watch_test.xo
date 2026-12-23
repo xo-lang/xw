@@ -1,3 +1,4 @@
+use github.com/xo-lang/xw/schedule
 use std/json
 use std/sql
 
@@ -133,55 +134,105 @@ test "alerts come, are resolved, and clear" uses (clock, fs, net, log, env, rand
   k.stop()?
 }
 
-test "a job starts when due, once, and its failure stands until it passes" uses (clock, fs, net, log, env, rand) {
+test "any free machine runs a job, each run on one only" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "sched")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
   let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
-  let go = fn(who: Str, words: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, words) }
-  let beat = fn(who: Str, slot: Int, running: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
-    go(who, ["schedule", "beat", "--jobs=[{\"name\":\"often\",\"every_ms\":3600000,\"slot_ms\":0,\"next_ms\":0},{\"name\":\"daily\",\"every_ms\":0,\"slot_ms\":${slot},\"next_ms\":99}]", "--running=${running}"])
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let sql_ = fn(q: Str) -> () ! Str uses (net.dial, fs, sync) { k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec(q) ?? e => return Err("${e}")
+    Ok(())
+  }) }
+  // The names and run numbers a beat is told to start.
+  let beat = fn(who: Str, boot: Int, max: Int, held: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let running = held.fields().map(fn(h) {
+      let p = h.split("#")
+      "{\"name\":\"${p[0]}\",\"run\":${p[1]}}"
+    }).join(",")
+    let labels = if who == "gpu" { "\"gpu\"" } else { "" }
+    let a = json.decode[schedule.Answer](go(who, "schedule beat --state={\"boot\":${boot},\"max\":${max},\"labels\":[${labels}],\"allow\":[\"/jobs/\"],\"held\":[${running}]}")?.bytes()) ?? e => return Err("${e}")
+    if a.replaced { return Ok("replaced") }
+    Ok(a.start.map(fn(x) { "${x.job.name}#${x.run}" }).join(" "))
   }
-  // A job with a period starts at once, one with fixed times at its next time.
-  expect(beat("mac", 10, "")) == Ok("[\"often\"]\n")
-  expect(beat("mac", 10, "often")) == Ok("[]\n")
-  expect(beat("mac", 20, "often")) == Ok("[\"daily\"]\n")
-  expect(beat("mac", 20, "often,daily")) == Ok("[]\n")
-  expect(beat("other", 20, "")) == Err("mac already runs a job 'often'")
-  let _ = go("mac", ["schedule", "ended", "often", "--code=3"])?
-  expect(go("lead", ["alerts"])?.contains("job-failed, 0s: often failed on mac: exit code 3")) == true
-  expect(go("bob", ["schedule", "now", "often"])) == Err("job 'often' is mac's")
-  expect(go("lead", ["schedule", "ended", "often", "--code=0"])) == Err("only mac runs 'often'")
-  let _ = go("lead", ["schedule", "now", "often"])?
-  // Its time comes again while it runs: it starts late, not twice.
-  expect(beat("mac", 30, "daily")) == Ok("[\"often\"]\n")
-  expect(go("lead", ["alerts"])?.contains("job-failed")) == true
-  let _ = go("mac", ["schedule", "ended", "often", "--code=0"])?
-  expect(go("lead", ["alerts"])) == Ok("no alerts\n")
-  let _ = go("mac", ["schedule", "ended", "daily", "--code=0"])?
-  expect(beat("mac", 30, "")) == Ok("[\"daily\"]\n")
-  // The runner came back and does not know of it.
-  expect(beat("mac", 30, "")) == Ok("[]\n")
-  expect(go("lead", ["schedule", "list"])?.contains("daily (mac): FAILED (its runner ended before it did)")) == true
-  // A paused job skips its times.
-  let _ = go("lead", ["schedule", "pause", "daily"])?
-  expect(beat("mac", 40, "")) == Ok("[]\n")
-  let _ = go("lead", ["schedule", "resume", "daily"])?
-  expect(beat("mac", 40, "")) == Ok("[]\n")
-  expect(beat("mac", 50, "")) == Ok("[\"daily\"]\n")
-  // Silence is an alert.
-  k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { let _ = tx.exec("UPDATE schedule_runners SET seen_ms = seen_ms - 3600000") ?? e => return Err("${e}"); Ok(()) })?
-  expect(go("lead", ["alerts"])?.contains("nothing runs the 2 job(s) of mac since 1h00m")) == true
-  let _ = go("ann", ["ask", "ship", "it?"])?
-  let _ = go("ann", ["task", "add", "ann", "test it"])?
-  let status = go("lead", ["status"])?
-  for part in ["alerts:\n", "questions:\n  #1 for the owner, from ann 0s ago: ship it?\n", "schedule:\n  daily (mac): running for 0s", "agents:\n  ann: away, 1 open\n"] { expect((part, status.contains(part))) == (part, true) }
-  // A job that left the file is forgotten once it has ended; its report is taken.
-  let _ = go("mac", ["schedule", "beat", "--jobs=[]", "--running=daily"])?
-  expect(go("lead", ["schedule", "list"])?.lines().len()) == 1
-  let _ = go("mac", ["schedule", "ended", "daily", "--code=0"])?
-  let _ = go("mac", ["schedule", "beat", "--jobs=[]"])?
-  expect(go("lead", ["schedule", "list"])) == Ok("no jobs\n")
-  expect(go("mac", ["schedule", "ended", "daily", "--code=0"])) == Ok("no job 'daily' any more\n")
+  // Agents neither set jobs nor get them.
+  expect(go("ann", "schedule set often --every 1h -- /jobs/a")) == Err("only a lead changes the schedule")
+  expect(beat("a", 1, 4, "")) == Err("a may not run jobs: a lead must say xw schedule admit a")
+  for m in ["a", "b", "gpu"] { let _ = go("lead", "schedule admit ${m}")? }
+  let _ = go("lead", "schedule set often --every 1h -- /jobs/a --flag x")?
+  expect(go("lead", "schedule show often")?.contains("\"run\":[\"/jobs/a\",\"--flag\",\"x\"]")) == true
+  expect(go("lead", "alerts")?.contains("no-runner, 0s: no machine is up to run the 1 job(s) of the schedule")) == true
+  // The first that asks gets it; a lost answer is given again.
+  expect(beat("a", 1, 4, "")) == Ok("often#1")
+  expect(beat("a", 1, 4, "")) == Ok("often#1")
+  expect(beat("a", 1, 4, "often#1")) == Ok("")
+  expect(beat("b", 1, 4, "")) == Ok("")
+  expect(go("lead", "schedule remove often")) == Err("often runs on a: pause it, and remove it when it has ended")
+  // Only its own runner ends a run.
+  let _ = go("b", "schedule ended often --run 1 --code 0")?
+  expect(go("lead", "schedule list")?.starts_with("often: running on a")) == true
+  let _ = go("a", "schedule ended often --run 1 --code 3")?
+  expect(go("lead", "alerts")?.contains("job-failed, 0s: often failed on a: exit code 3")) == true
+  // Asked for, it runs on another machine; the old run's report changes nothing.
+  let _ = go("lead", "schedule now often")?
+  expect(beat("b", 1, 4, "")) == Ok("often#2")
+  let _ = go("a", "schedule ended often --run 1 --code 0")?
+  expect(go("lead", "schedule list")?.starts_with("often: running on b")) == true
+  let _ = go("b", "schedule ended often --run 2 --code 0")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  // What a machine lacks or forbids goes elsewhere, or is a problem.
+  let _ = go("lead", "schedule set train --every 1h --needs gpu -- /jobs/t")?
+  let _ = go("lead", "schedule set pinned --every 1h --on b -- /jobs/p")?
+  expect(beat("a", 1, 4, "")) == Ok("")
+  expect(go("lead", "alerts")?.contains("job-waiting, 0s: no machine that is up can run train (a: it needs 'gpu'; b: it needs 'gpu')")) == true
+  expect(beat("gpu", 1, 0, "")) == Ok("")
+  expect(beat("gpu", 1, 1, "")) == Ok("train#1")
+  expect(beat("b", 1, 4, "")) == Ok("pinned#1")
+  let _ = go("lead", "schedule set evil --every 1h -- /jobs/../bin/sh")?
+  expect(beat("a", 1, 4, "")) == Ok("")
+  let _ = go("lead", "schedule remove evil")?
+  // A machine takes only as many as it has room for, the longest waiting first.
+  for n in ["one", "two"] { let _ = go("lead", "schedule set ${n} --every 1h --again -- /jobs/x")? }
+  sql_("UPDATE schedule SET set_ms = set_ms - 1000 WHERE name = 'two'")?
+  expect(beat("a", 1, 1, "")) == Ok("two#1")
+  let _ = go("lead", "schedule pause one")?
+  expect(beat("a", 1, 1, "two#1")) == Ok("")
+  // Its machine is silent: the job is lost, and starts over once, elsewhere.
+  sql_("UPDATE schedule_runners SET seen_ms = seen_ms - 660000 WHERE name = 'a'")?
+  expect(beat("b", 1, 1, "")) == Ok("pinned#1")
+  expect(beat("b", 1, 2, "pinned#1")) == Ok("two#2")
+  sql_("UPDATE schedule_runners SET seen_ms = seen_ms - 660000 WHERE name = 'b'")?
+  let _ = go("lead", "schedule resume one")?
+  expect(beat("gpu", 1, 9, "train#1")) == Ok("one#1")
+  let lost = go("lead", "schedule list")?
+  for part in ["two: FAILED (b was not heard of for 11m) on b", "pinned: FAILED (b was not heard of for 11m) on b"] { expect((part, lost.contains(part))) == (part, true) }
+  // A runner started again does not know of its jobs; its old self gives way.
+  expect(beat("gpu", 2, 9, "")) == Ok("one#2")
+  expect(go("lead", "schedule list")?.contains("train: FAILED (its runner ended before it did) on gpu")) == true
+  expect(beat("gpu", 1, 9, "train#1")) == Ok("replaced")
+  let _ = go("lead", "schedule dismiss gpu")?
+  expect(beat("gpu", 2, 9, "one#2").is_err()) == true
+  // What it runs is not lost before its silence.
+  let _ = beat("a", 1, 0, "")?
+  expect(go("lead", "schedule list")?.contains("one: running on gpu")) == true
+  // Fixed times: a new job waits, a missed time is made up once, a paused job skips.
+  let _ = go("lead", "schedule set daily --at 00:00 --at 12:00 --zone America/New_York -- /jobs/d")?
+  let _ = go("lead", "schedule pause often")?
+  let _ = go("lead", "schedule pause two")?
+  expect(beat("a", 1, 9, "")) == Ok("")
+  let missed = "UPDATE schedule SET slot_ms = slot_ms - 1 WHERE name = 'daily'"
+  sql_(missed)?
+  expect(beat("a", 1, 9, "")) == Ok("daily#1")
+  let _ = go("a", "schedule ended daily --run 1 --code 0")?
+  expect(beat("a", 1, 9, "")) == Ok("")
+  let _ = go("lead", "schedule pause daily")?
+  sql_(missed)?
+  expect(beat("a", 1, 9, "")) == Ok("")
+  let _ = go("lead", "schedule resume daily")?
+  expect(beat("a", 1, 9, "")) == Ok("")
+  let _ = go("ann", "ask ship it?")?
+  let _ = go("ann", "task add ann test it")?
+  let status = go("lead", "status")?
+  for part in ["alerts:\n", "questions:\n  #1 for the owner, from ann 0s ago: ship it?\n", "schedule:\n  daily: ok on a", "agents:\n  ann: away, 1 open\n"] { expect((part, status.contains(part))) == (part, true) }
   k.stop()?
 }
 
