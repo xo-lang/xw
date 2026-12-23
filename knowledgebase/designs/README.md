@@ -14,3 +14,4 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [holds-and-claims.md](holds-and-claims.md): paths nobody may change now, and numbers nobody takes twice (Built).
 - [security.md](security.md): who is trusted with what, what the review found, and what is accepted (Built).
 - [policy.md](policy.md): settings that programs read, checked and with every change kept (Built).
+- [mcp.md](mcp.md): the tools for Claude and other programs, on the machine and on the server (Built).

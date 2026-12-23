@@ -66,6 +66,14 @@ pub enum Role {
   Owner
 }
 
+pub fn (r: Role) name() -> Str {
+  match r {
+    Role.Agent => "agent"
+    Role.Lead => "lead"
+    Role.Owner => "owner"
+  }
+}
+
 pub fn parse_role(s: Str) -> Role? {
   match s {
     "agent" => Some(Role.Agent)
@@ -83,4 +91,20 @@ pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool
   let e = found ?? return Err("no command '${words[0]}'")
   if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
   (e.run)(Call{who: who, lead: role != Role.Agent, owner: role == Role.Owner, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
+}
+
+/// Runs the words after `xw` for someone who is not at this machine: the exit
+/// code, and what to say.
+pub fn (c: Commands[(env, fx)]) run_words(who: Str, role: Role, words: List[Str], env: Env) -> (Int, Str) uses (sync, env, fx) {
+  let root = cli.command("xw", "the program of Workstream, a work system for AI agents", commands: c.list())
+  // A flag's environment variable is the client's to read, not the server's.
+  let args = match cli.parse(root, words, env.only([])) {
+    Ok(a) => a
+    // --help is an "error" with exit code 0.
+    Err(e) => return (e.exit_code(), e.display().trim_end())
+  }
+  match c.run(who, role, args, local: false) {
+    Ok(text) => (0, text)
+    Err(e) => (1, e)
+  }
 }

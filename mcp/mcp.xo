@@ -1,0 +1,45 @@
+// The `mcp` plugin: what a server answers to `POST /mcp`, so that a program such
+// as Claude works with the team from anywhere (MCP's Streamable HTTP, without
+// sessions and streams: each request is answered by itself).
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/json
+
+/// The plugin. `web:mcp` takes who asks, with what role, and one message; it
+/// answers an HTTP status and a body. The `http` plugin has checked the token.
+pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env) -> ambient.PluginSpec[(env, fx)] {
+  ambient.PluginSpec{
+    name: "mcp",
+    contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{
+      name: "web:mcp",
+      input: ambient.Shape.Fields(fields: [("who", "str"), ("role", "str"), ("version", "str"), ("body", "str")]),
+      output: ambient.Shape.Fields(fields: [("status", "int"), ("body", "str")]),
+    }]}),
+    apply: fn(ctx: ambient.Context[(env, fx)]) -> () ! Str uses (sync, env, fx) {
+      let _ = ctx.provide_fn("web:mcp", fn(v: json.Value) -> json.Value ! Str uses (sync, env, fx) {
+        let role = commands.parse_role(ambient.get_str(v, "role")) ?? return Err("no such role")
+        let reply = fn(status: Int, body: Str) -> json.Value { ambient.jobj([("status", ambient.jint(status)), ("body", ambient.jstr(body))]) }
+        let version = ambient.get_str(v, "version")
+        if version != "" && !PROTOCOLS.contains(version) { return Ok(reply(400, bad_request("this server speaks MCP ${PROTOCOLS.join(", ")}"))) }
+        match json.parse_value(ambient.get_str(v, "body")) {
+          Ok(json.Value.Object(_)) => {}
+          _ => return Ok(reply(400, bad_request("one JSON-RPC message, please")))
+        }
+        let said = answer(ambient.get_str(v, "body"), fn(w: List[Str]) -> Str ! Str uses (sync, env, fx) {
+          let (code, text) = cmds.run_words(ambient.get_str(v, "who"), role, w, env)
+          if code == 0 { Ok(text) } else { Err(text) }
+        })
+        // A notification wants no answer.
+        Ok(match said {
+          Some(a) => reply(200, a)
+          None => reply(202, "")
+        })
+      })
+      Ok(())
+    },
+  }
+}
+
+fn bad_request(why: Str) -> Str {
+  obj([("jsonrpc", str("2.0")), ("id", json.Value.Null), ("error", obj([("code", json.Value.Int(-32600)), ("message", str(why))]))]).encode()
+}

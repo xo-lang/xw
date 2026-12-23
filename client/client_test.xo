@@ -16,17 +16,6 @@ test "a hook says which step it is, and nothing the user wrote" {
   expect(is_mine(["--as=ann", "queue"])) == false
 }
 
-test "the MCP tools are xw words, and an error stays in its answer" {
-  let ask = fn(line: Str) -> Str { mcp_answer(line, fn(w) { if w.contains("9") { Err("no message #9") } else { Ok(w.join("|")) } }) ?? "nothing" }
-  let call = fn(name: Str, args: Str) -> Str { ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}") }
-  expect(call("send", "{\"to\":\"bob\",\"text\":\"--now\",\"reply\":3}")) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"msg|send|--reply=3|--|bob|--now\"}],\"isError\":false}}"
-  expect(call("ack", "{\"id\":\"#9\"}").contains("\"text\":\"no message #9\"}],\"isError\":true")) == true
-  expect(call("drop", "{}").contains("no tool 'drop'")) == true
-  expect(ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == "nothing"
-  expect(ask("not json")) == "nothing"
-  expect(ask("{\"id\":\"a\",\"method\":\"tools/list\"}").contains("\"name\":\"thread\"")) == true
-}
-
 test "agy's address is one of this machine" {
   expect(["127.0.0.1:80", "localhost:5"].all(is_local)) == true
   expect(["", "127.0.0.1", "127.0.0.1:", "127.0.0.1:80@example.com", "127.0.0.1:80/x", "example.com:80"].any(is_local)) == false

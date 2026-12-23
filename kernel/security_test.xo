@@ -71,7 +71,7 @@ test "a token speaks for its own agent only, and a dead one is forgotten" uses (
   let l = os.net.listen("127.0.0.1:0")?
   let url = "http://${l.addr()}"
   let stopper = http.stopper()
-  let routes = server.routes(k.commands, os.clock, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }, server.limits(server.PER_MINUTE))
+  let routes = server.routes(k.commands, os.clock, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }, server.limits(server.PER_MINUTE), fn(v: json.Value) -> json.Value? uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("web:mcp", v).ok() })
   let ask = fn(body: Str) -> (Int, Str) ! uses net.dial {
     let r = http.client(os.net).send(http.new_request("POST", "${url}/v1/run", headers: {"Authorization": "Bearer ${ann}"}, body: body.bytes()))?
     Ok((r.status, r.body.to_str_lossy()))

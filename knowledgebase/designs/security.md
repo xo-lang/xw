@@ -67,8 +67,3 @@ Each has a test that failed before (`kernel/security_test.xo`,
 - Without a server, `--as` is believed: who can write the file can do anything.
 - Whoever can read an agent's token file is that agent. Workstream writes none itself;
   keep them 0600.
-
-## Before the first public release
-
-- `xo.mod` must name a released version of Ambient: today a checkout is used, so
-  a build is not reproducible.

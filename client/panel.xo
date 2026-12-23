@@ -4,6 +4,10 @@
 use github.com/xo-lang/xw/commands
 use std/json
 
+fn str(s: Str) -> json.Value { json.Value.Str(s) }
+
+fn obj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields) }
+
 const SERVICE = "panel:xw"
 
 /// What a button may run. A screen in a browser needs no more, and must not

@@ -19,7 +19,7 @@ test "the server runs commands as the token's agent, and nothing without one" us
   let l = os.net.listen("127.0.0.1:0")?
   let url = "http://${l.addr()}"
   let stopper = http.stopper()
-  let routes = server.routes(k.commands, os.clock, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }, server.limits(server.PER_MINUTE))
+  let routes = server.routes(k.commands, os.clock, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }, server.limits(server.PER_MINUTE), fn(v: json.Value) -> json.Value? uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("web:mcp", v).ok() })
   let go = fn(token: Str, line: Str) -> (Int, Str) ! Str uses net.dial {
     let r = server.run(os.net, url, token, line.fields())?
     Ok((r.code, r.text))
@@ -110,5 +110,57 @@ test "a token ends, is renewed, and its end is announced" uses (clock, fs, net, 
   expect(go("own", "token renew 1")) == Err("no token #1, or it is revoked")
   expect(role(ann)?) == "unknown"
   expect(go("own", "token renew #2 --days 5").is_ok()) == true
+  k.stop()?
+}
+
+test "Claude works with the team through /mcp, as the token's agent" uses (clock, fs, net, log, env, rand, sync) {
+  let dir = temp(os.fs, os.clock, "mcp")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let ann = mint(k, os.env, "ann")?
+  let l = os.net.listen("127.0.0.1:0")?
+  let url = "http://${l.addr()}/mcp"
+  let stopper = http.stopper()
+  let check = fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }
+  let answers = fn(v: json.Value) -> json.Value? uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("web:mcp", v).ok() }
+  let post = fn(body: Str, headers: Map[Str, Str]) -> http.Response ! Str uses net.dial {
+    http.client(os.net).send(http.new_request("POST", url, headers: headers, body: body.bytes())).map_err(fn(e) { "${e}" })
+  }
+  let signed: Map[Str, Str] = {"Authorization": "Bearer ${ann}", "MCP-Protocol-Version": "2025-11-25"}
+  let call = fn(name: Str, args: Str) -> Str ! Str uses net.dial {
+    let r = post("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}", signed)?
+    expect((r.status, r.header("Content-Type"))) == (200, Some("application/json"))
+    Ok(r.body.to_str_lossy())
+  }
+  scope s {
+    s.spawn(fn() { let _ = http.server(l, server.routes(k.commands, os.clock, os.env, check, server.limits(server.PER_MINUTE), answers)).with_stopper(stopper).serve().ignore_err("the test ends it") })
+    defer { stopper.stop() }
+    let hello = post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", {"Authorization": "Bearer ${ann}"})?
+    expect((hello.status, hello.body.to_str_lossy().contains("\"protocolVersion\":\"2025-06-18\""))) == (200, true)
+    let later = post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", signed)?
+    expect((later.status, later.body.len())) == (202, 0)
+    expect(call("task_add", "{\"agent\":\"ann\",\"title\":\"write it\"}")?.contains("#1 queued at 1 for ann")) == true
+    expect(call("task_update", "{\"id\":\"#1\",\"state\":\"done\",\"note\":\"by hand\"}")?.contains("\"isError\":false")) == true
+    expect(call("task", "{\"id\":1}")?.contains("by hand")) == true
+    // The token's rights, not more: an agent decides nothing and speaks as itself.
+    expect(call("decide", "{\"text\":\"ship\"}")?.contains("\"isError\":true")) == true
+    expect(call("send", "{\"to\":\"bob\",\"text\":\"--as=own\"}")?.contains("\"isError\":false")) == true
+    expect(xw(k, os.env, "bob", ["msg", "inbox"])?.contains("ann -> bob")) == true
+    // Every reading tool works on a team that has nothing yet.
+    for t in ["status", "queue", "alerts", "questions", "decisions", "goals", "agents", "schedule", "inbox"] {
+      expect((t, call(t, "{}")?.contains("\"isError\":false"))) == (t, true)
+    }
+    expect(call("search", "{\"words\":\"write it\"}")?.contains("write it")) == true
+    // Who has no good token learns nothing, and pages of other sites are refused.
+    for bad in ["", "xw_wrong", ann.to_upper()] {
+      let r = post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", {"Authorization": "Bearer ${bad}"})?
+      expect((r.status, r.header("WWW-Authenticate"), r.body.to_str_lossy().contains("tools"))) == (401, Some("Bearer"), false)
+    }
+    expect(post("{}", {"Authorization": "Bearer ${ann}", "Origin": "https://evil.example"})?.status) == 403
+    expect(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", {"Authorization": "Bearer ${ann}", "Origin": "https://claude.ai"})?.status) == 200
+    expect(post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", {"Authorization": "Bearer ${ann}", "MCP-Protocol-Version": "1999-01-01"})?.status) == 400
+    for odd in ["", "[]", "not json"] { expect((odd, post(odd, signed)?.status)) == (odd, 400) }
+    expect(http.client(os.net).send(http.new_request("GET", url, headers: signed))?.status) == 405
+  }
   k.stop()?
 }

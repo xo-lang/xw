@@ -1,0 +1,14 @@
+test "the MCP tools are xw words, and an error stays in its answer" {
+  let ask = fn(line: Str) -> Str { answer(line, fn(w) { if w.contains("9") { Err("no message #9") } else { Ok(w.join("|")) } }) ?? "nothing" }
+  let call = fn(name: Str, args: Str) -> Str { ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}") }
+  expect(call("send", "{\"to\":\"bob\",\"text\":\"--now\",\"reply\":3}")) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"msg|send|--reply=3|--|bob|--now\"}],\"isError\":false}}"
+  expect(call("ack", "{\"id\":\"#9\"}").contains("\"text\":\"no message #9\"}],\"isError\":true")) == true
+  expect(call("drop", "{}").contains("no tool 'drop'")) == true
+  expect(call("ack", "{}").contains("'ack' needs 'id'")) == true
+  expect(call("task_update", "{\"id\":3,\"state\":\"assign\"}").contains("'state' is one of ack, start")) == true
+  expect(call("task_update", "{\"id\":3,\"state\":\"block\",\"note\":\"--ask=1\"}").contains("task|block|--|3|--ask=1")) == true
+  expect(call("ask", "{\"text\":\"ship?\",\"options\":\"--for=lead\"}").contains("ask|--options=--for=lead|--|ship?")) == true
+  expect(ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == "nothing"
+  expect(ask("not json")) == "nothing"
+  expect(ask("{\"id\":\"a\",\"method\":\"tools/list\"}").contains("\"name\":\"thread\"")) == true
+}

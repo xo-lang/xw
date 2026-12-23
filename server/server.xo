@@ -35,7 +35,7 @@ pub fn plugin[fx: Effects](net: Net, clock_: Clock[clock], env: Env, bus: events
     name: "http",
     contract: Some(ambient.PluginContract{
       provides: [ambient.ServiceContract{name: "cmd:serve"}],
-      calls: [ambient.ServiceContract{name: "auth:check", input: ambient.Shape.Fields(fields: [("token", "str")]), output: ambient.Shape.Fields(fields: [("name", "str"), ("role", "str")])}],
+      calls: [ambient.ServiceContract{name: "auth:check", input: ambient.Shape.Fields(fields: [("token", "str")]), output: ambient.Shape.Fields(fields: [("name", "str"), ("role", "str")])}, ambient.ServiceContract{name: "web:mcp"}],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, net.listen, fs, clock, log, env, fx)]) -> () ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) {
       cmds.add(ctx, "serve", serve_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) {
@@ -46,7 +46,10 @@ pub fn plugin[fx: Effects](net: Net, clock_: Clock[clock], env: Env, bus: events
           return Err("'${addr}' can be reached from other machines, and this server speaks plain HTTP: put a TLS proxy in front of ${DEFAULT_ADDR}, or pass --wide on a network you trust")
         }
         let check = fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, net.listen, fs, clock, log, env, fx) { ctx.call_service("auth:check", v) }
-        serve(net, addr, routes(cmds, clock_, env, check, limits(c.args.int("per-minute"))), bus)?
+        let mcp = fn(v: json.Value) -> json.Value? uses (sync, net.dial, net.listen, fs, clock, log, env, fx) {
+          if ctx.has_service("web:mcp") { ctx.call_service("web:mcp", v).ok() } else { None }
+        }
+        serve(net, addr, routes(cmds, clock_, env, check, limits(c.args.int("per-minute")), mcp), bus)?
         Ok("")
       })
     },
@@ -67,18 +70,21 @@ pub fn is_loopback(addr: Str) -> Bool {
   ["127.0.0.1", "[::1]", "localhost"].contains(addr[..i])
 }
 
-/// The server's pages: `GET /healthz` (or `/health`) and `POST /v1/run`. `check` is the
-/// service `auth:check`.
-pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Clock[clock], env: Env, check: fn(json.Value) -> json.Value ! Str uses (sync, clock, env, fx), l: Limits) -> http.Router uses (sync, clock, env, fx) {
-  // A flag's environment variable is the client's to read, not the server's.
-  let no_env = env.only([])
+/// Where a browser may call `POST /mcp` from. Programs send no Origin.
+const ORIGINS = ["https://claude.ai", "https://claude.com"]
+
+/// The server's pages: `GET /healthz` (or `/health`), `POST /v1/run` and `POST /mcp`.
+/// `check` is the service `auth:check`, and `mcp` is `web:mcp`, or None without it.
+pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Clock[clock], env: Env, check: fn(json.Value) -> json.Value ! Str uses (sync, clock, env, fx), l: Limits, mcp: fn(json.Value) -> json.Value? uses (sync, clock, env, fx)) -> http.Router uses (sync, clock, env, fx) {
   // A TLS proxy on this machine says whom it speaks for.
   let proxy = ["127.0.0.0/8", "::1/128"].filter_map(fn(p) { netip.parse_prefix(p).ok() })
   var r = http.router()
   r.handle("GET /healthz", fn(_req) { http.text(200, "ok\n") })
   // Some monitors ask for this one.
   r.handle("GET /health", fn(_req) { http.text(200, "ok\n") })
-  r.handle("POST /v1/run", fn(req) {
+  // Who sent it and their role, or the refusal: a status, why, and the seconds
+  // to wait.
+  let sign_in = fn(req: http.Request) -> Result[(Str, commands.Role), (Int, Str, Int)] {
     let now = clock_.now().unix_millis()
     let place = "at ${req.client_ip(trusted: proxy).map(fn(a) { "${a}" }) ?? "?"}"
     let token = req.header("Authorization").and_then(fn(h) { h.cut_prefix("Bearer ") }) ?? ""
@@ -90,37 +96,50 @@ pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Cl
     let who = check(ambient.jobj([("token", ambient.jstr(token))])) ?? _ => {
       l.forget(hash)
       let _ = l.wait(place, STRANGER_PER_MINUTE, now)
-      return http.json(401, RunReply{code: 1, text: "xw: not signed in: the server does not know this token\n"})
+      return Err((401, "not signed in: the server does not know this token", 0))
     }
     if ambient.get_str(who, "role") == "expired" {
       l.forget(hash)
       let _ = l.wait(place, STRANGER_PER_MINUTE, now)
-      return http.json(401, RunReply{code: 1, text: "xw: this token has expired: an owner renews it (xw token list, xw token renew ID)\n"})
+      return Err((401, "this token has expired: an owner renews it (xw token list, xw token renew ID)", 0))
     }
     l.met(hash)
     if let Some(s) = l.wait("as ${ambient.get_str(who, "name")}", l.per_minute, now) { return too_many(s) }
-    let role = commands.parse_role(ambient.get_str(who, "role")) ?? return http.json(401, RunReply{code: 1, text: "xw: not signed in\n"})
+    let role = commands.parse_role(ambient.get_str(who, "role")) ?? return Err((401, "not signed in", 0))
+    Ok((ambient.get_str(who, "name"), role))
+  }
+  r.handle("POST /v1/run", fn(req) {
+    let (name, role) = match sign_in(req) {
+      Ok(x) => x
+      Err((status, why, wait)) => return retry(http.json(status, RunReply{code: 1, text: "xw: ${why}\n"}), wait)
+    }
     let body = req.json[RunRequest]() ?? e => return http.json(400, RunReply{code: 2, text: "xw: bad request: ${e}\n"})
-    if body.who != "" && body.who != ambient.get_str(who, "name") {
-      return http.json(200, RunReply{code: 1, text: "xw: this machine has no token for ${commands.printable(commands.clip(body.who, 64))}: the one it sent is ${ambient.get_str(who, "name")}'s, not ${commands.printable(commands.clip(body.who, 64))}'s\n"})
+    if body.who != "" && body.who != name {
+      return http.json(200, RunReply{code: 1, text: "xw: this machine has no token for ${commands.printable(commands.clip(body.who, 64))}: the one it sent is ${name}'s, not ${commands.printable(commands.clip(body.who, 64))}'s\n"})
     }
-    let root = cli.command("xw", "the program of Workstream, a work system for AI agents", commands: cmds.list())
-    let args = match cli.parse(root, body.args, no_env) {
-      Ok(a) => a
-      // --help is an "error" with exit code 0.
-      Err(e) => return http.json(200, RunReply{code: e.exit_code(), text: e.display().trim_end() + "\n"})
+    let (code, text) = cmds.run_words(name, role, body.args, env)
+    http.json(200, RunReply{code: code, text: if code == 1 { "xw: ${text}\n" } else if code == 0 && !body.args.contains("--help") { text } else { text + "\n" }})
+  })
+  r.handle("POST /mcp", fn(req) {
+    if let Some(o) = req.header("Origin") {
+      if !ORIGINS.contains(o) { return http.text(403, "this address is for programs, not for pages of ${commands.printable(commands.clip(o, 100))}\n") }
     }
-    http.json(200, match cmds.run(ambient.get_str(who, "name"), role, args, local: false) {
-      Ok(text) => RunReply{code: 0, text: text}
-      Err(e) => RunReply{code: 1, text: "xw: ${e}\n"}
-    })
+    let (name, role) = match sign_in(req) {
+      Ok(x) => x
+      Err((status, why, wait)) => {
+        let r = retry(http.text(status, "${why}\n"), wait)
+        return if status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
+      }
+    }
+    let said = mcp(ambient.jobj([("who", ambient.jstr(name)), ("role", ambient.jstr(role.name())), ("version", ambient.jstr(req.header("MCP-Protocol-Version") ?? "")), ("body", ambient.jstr(req.body.to_str_lossy()))])) ?? return http.text(404, "this server has no mcp plugin\n")
+    http.text(ambient.get_int(said, "status", 500), ambient.get_str(said, "body")).with_header("Content-Type", "application/json")
   })
   r
 }
 
-fn too_many(seconds: Int) -> http.Response {
-  http.json(429, RunReply{code: 1, text: "xw: too many calls: try again in ${seconds} s\n"}).with_header("Retry-After", "${seconds}")
-}
+fn too_many[T](seconds: Int) -> Result[T, (Int, Str, Int)] { Err((429, "too many calls: try again in ${seconds} s", seconds)) }
+
+fn retry(r: http.Response, seconds: Int) -> http.Response { if seconds > 0 { r.with_header("Retry-After", "${seconds}") } else { r } }
 
 /// Serves `r` and delivers events until the process is asked to stop, then lets
 /// running requests finish.

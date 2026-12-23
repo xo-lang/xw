@@ -15,7 +15,8 @@ $ xw --as ann msg inbox
 Status: early. Tasks, goals, decisions, questions, messages, repeated jobs and
 alerts work from the command line, on one machine or through a server
 (`xw serve`), and Claude Code and Hxo can tell their agents what is new
-(`xw hook-config`).
+(`xw hook-config`). Claude can work with the team from anywhere through the server's
+[MCP address](knowledgebase/designs/mcp.md).
 
 There are no release binaries yet: [build `xw` from source](knowledgebase/infrastructure/building-and-testing.md).
 The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).

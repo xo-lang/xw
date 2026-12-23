@@ -1,5 +1,6 @@
 // The commands that run beside an agent, not on the server: what a harness
 // calls, and the runner of jobs.
+use github.com/xo-lang/xw/mcp
 use github.com/xo-lang/xw/commands
 use std/cli
 
@@ -21,7 +22,7 @@ pub fn list() -> List[cli.Command] {
   [
     cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")]),
     cli.command("hook-config", "the setup that makes a harness call Workstream", args: [cli.arg("harness", "claude, hxo or agy")]),
-    cli.command("mcp", "the messages as MCP tools, on standard input and output"),
+    cli.command("mcp", "the team's work as MCP tools, on standard input and output (a server has them at /mcp)"),
     cli.command("hxo-panel", "the team's work as a panel of Hxo, which starts this (its stdio_plugins)"),
     cli.command("register", "make this session an agent's, without a restart", args: [cli.arg("agent", "the agent's name")], flags: [
       cli.str_flag("harness", "claude, hxo or agy, when it is not seen by itself"),
@@ -59,7 +60,7 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
     "mcp" => {
       // Asked each time: the session may be registered while this runs.
       while let Some(line) = os.stdio.read_line() ?? _ => None {
-        let a = mcp_answer(line, fn(w: List[Str]) -> Str ! Str uses (env, fs, e) {
+        let a = mcp.answer(line, fn(w: List[Str]) -> Str ! Str uses (env, fs, e) {
           let name = name_here(os, home)
           let me = if who != "" { who } else { name }
           if me == "" { return Err("this session is no agent: run `xw register NAME` in it, or use the xw command") }
