@@ -32,6 +32,9 @@ is how a step is read and how the answer is wrapped: a few lines in
 runs commands from its profile's `hooks`. `xw hook-config claude|hxo|agy` prints the
 setup.
 
+`xw mcp` gives a harness the messages as MCP tools (send, inbox, ack, thread),
+as the session's agent. Everything else is the command line.
+
 ## What leaves the machine
 
 Only the step and the session's id. The prompt and the tools' output, which

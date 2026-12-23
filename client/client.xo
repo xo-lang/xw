@@ -11,7 +11,7 @@ pub struct Send[e: Effects] {
   pub knows: fn(Str) -> Bool uses e
 }
 
-const NAMES = ["hook-run", "hook-config", "register", "unregister", "schedule-run", "wake-run"]
+const NAMES = ["hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "wake-run"]
 const HARNESSES = ["claude", "hxo", "agy"]
 /// While an agent works, a harness calls a hook after every tool: one in this
 /// many seconds goes to xw.
@@ -21,6 +21,7 @@ pub fn list() -> List[cli.Command] {
   [
     cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")]),
     cli.command("hook-config", "the setup that makes a harness call xw", args: [cli.arg("harness", "claude, hxo or agy")]),
+    cli.command("mcp", "the messages as MCP tools, on standard input and output"),
     cli.command("register", "make this session an agent's, without a restart", args: [cli.arg("agent", "the agent's name")], flags: [
       cli.str_flag("harness", "claude, hxo or agy, when it is not seen by itself"),
       cli.str_flag("session", "the session's id, when it is not seen by itself"),
@@ -52,6 +53,19 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
     "schedule-run" => {
       let r = Runner{file: or(args.str("setup"), "${home}/.config/xw/runner.json"), logs: or(args.str("logs"), "${home}/.local/state/xw/jobs"), beat: args.duration("beat"), alone: args.duration("alone")}
       run_jobs(os, r, fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
+      Ok("")
+    }
+    "mcp" => {
+      // Asked each time: the session may be registered while this runs.
+      while let Some(line) = os.stdio.read_line() ?? _ => None {
+        let a = mcp_answer(line, fn(w: List[Str]) -> Str ! Str uses (env, fs, e) {
+          let name = name_here(os, home)
+          let me = if who != "" { who } else { name }
+          if me == "" { return Err("this session is no agent: run `xw register NAME` in it, or use the xw command") }
+          (send.run)(me, w)
+        })
+        if let Some(x) = a { os.stdio.println(x) }
+      }
       Ok("")
     }
     "wake-run" => {

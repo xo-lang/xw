@@ -83,5 +83,10 @@ hook agy PreInvocation | grep -q SECRET-NEWS || fail "the hook brings the news"
 kill -TERM "$w"; wait "$w" || fail "SIGTERM ended wake-run with $?"
 CLAUDE_CODE_SESSION_ID=c1 "$xw" unregister > /dev/null
 [ -z "$(hook claude UserPromptSubmit)" ] || fail "an unregistered session was served"
+# The tools, as the registered session (g1 is gem) and as nobody.
+mcp() { echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send","arguments":{"to":"hal","text":"by tool"}}}' | "$xw" mcp; }
+ANTIGRAVITY_CONVERSATION_ID=g1 mcp | grep -q '"isError":false' || fail "a message by tool"
+"$xw" --as hal msg inbox | grep -q 'gem.*by tool' || fail "the tool's message has another sender"
+mcp | grep -q 'xw register NAME' || fail "a tool worked for nobody"
 "$xw" hook-config agy | sed -n '/^{/,$p' | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["xw"])==3' || fail "agy's setup is not JSON"
 echo "ok: wake_test"
