@@ -2,8 +2,8 @@
 
 Status: Accepted 2026-12-22
 
-xw replaces an existing private system that is in daily use, so the old one
-keeps running until this one is proven.
+xw replaced an older private system that was in daily use. The old one kept
+running until this one had taken over each part, and stopped on 2026-12-23.
 
 1. Done on a branch, not released: Ambient: permissions, contracts, safe unmount, then `store` and `events`.
 2. A first slice here: the kernel, `store.sqlite`, `events`, `cli`, `tasks`
@@ -37,11 +37,12 @@ keeps running until this one is proven.
    jobs (all 5,978 that the old system told in four days), and the alerts that
    scripts raise, with the questions they ask before a run.
    Thirteen days of the old system's events gave the same alerts, minute by
-   minute; six more were from a rule that it had dropped itself. Built, not
-   switched yet: a command script that does without the old system. Its JSON of
-   what ran, step times and race coverage come from `jobs` with the same counts,
+   minute; six more were from a rule that it had dropped itself. The old
+   system was stopped on the same day, after its last use was gone: step times,
+   race coverage and the JSON of what ran come from `jobs`, with the same counts,
    totals and maxima (405 gates of a week). Batch plans, timing windows, release
-   steps and transcript counts had no users left and are not rebuilt.
+   steps and transcript counts had no users left and were not rebuilt. Its
+   database is kept.
 7. A scan of the whole history for secrets and private names, a security
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.
