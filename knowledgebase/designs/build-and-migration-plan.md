@@ -34,8 +34,8 @@ keeps running until this one is proven.
    sends each command to the right system. [Holds and claims](holds-and-claims.md) followed on the same day, after 2,940
    checks of real changes and 137 claims gave the old answers. Then
    [policy](policy.md) (17 versions, the same answers) and the news of ended
-   jobs (all 5,978 that the old system told in four days). Built, not switched
-   yet: the alerts that scripts raise and the questions they ask before a run.
+   jobs (all 5,978 that the old system told in four days), and the alerts that
+   scripts raise, with the questions they ask before a run.
    Thirteen days of the old system's events gave the same alerts, minute by
    minute; six more were from a rule that it had dropped itself. Left in the old
    one: plans for a batch of runs, and the look at whether work was done already.
