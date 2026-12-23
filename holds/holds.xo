@@ -139,7 +139,7 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
       let groups = if a.is_set("groups") { Some(words(a.str("groups")).map(fn(g) { g.trim_prefix("@") })) } else { None }
       let paths = a.str("paths").lines().map(fn(p) { p.trim().trim_prefix("./") }).filter(fn(p) { p != "" })
       let ans = judge(holds, paths, groups)
-      let change = commands.clip(if a.str("change") != "" { a.str("change") } else { c.who }, 200)
+      let change = commands.clip(commands.one_line(if a.str("change") != "" { a.str("change") } else { c.who }), 200)
       for h in ans.held {
         let _ = st.query("INSERT INTO holds_refused (hold, what, by, path, at_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET by = ?3, path = ?4, at_ms = ?5", [sql.int(h.id), sql.str(change), sql.str(c.who), sql.str(h.path), sql.int(now)])?
       }

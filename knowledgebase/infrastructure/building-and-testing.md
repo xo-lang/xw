@@ -1,6 +1,6 @@
 # Building and testing
 
-Last verified: 2026-12-22, with xo 0.63.2.
+Last verified: 2026-12-23, with xo 0.63.2.
 
 xw needs a version of [Ambient](https://github.com/xo-lang/ambient) that is
 not released yet. Until it is, check out its branch `effects-prototype`, and
@@ -21,6 +21,7 @@ scripts/process_test.sh     # real processes, started together and killed; about
 scripts/server_test.sh      # a real server, killed under load; about 5 s
 scripts/runner_test.sh     # hooks as harnesses call them, and the job runner; about 15 s
 scripts/wake_test.sh        # names for running sessions, and waking idle ones; about 5 s
+scripts/security_test.sh    # a server that lies, and a name without a token; about 2 s
 scripts/leakcheck.sh        # before every commit and push
 ```
 

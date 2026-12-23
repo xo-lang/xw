@@ -41,7 +41,11 @@ pub fn run_jobs[e: Effects](os: Os, r: Runner, call: fn(List[Str]) -> Str ! Str 
   if r.beat < 100ms || r.beat > 1m { return Err("--beat is 100ms to 1m") }
   if r.alone > MAX_ALONE { return Err("--alone is at most ${MAX_ALONE}") }
   var setup = read_setup(os.fs, r.file)?
-  os.fs.create_dir_all(r.logs) ?? e => return Err("${e}")
+  if !(os.fs.exists(r.logs) ?? _ => false) {
+    os.fs.create_dir_all(r.logs) ?? e => return Err("${e}")
+    // What jobs print is not for everyone here.
+    os.fs.set_mode(r.logs, 0o700).ignore_err("a system without modes")
+  }
   let lock = (os.fs.try_lock("${r.logs}/.lock") ?? e => return Err("${e}")) ?? return Err("another runner uses ${r.logs}")
   defer { lock.unlock() }
   let boot = os.clock.now().unix_millis()
@@ -69,12 +73,15 @@ pub fn run_jobs[e: Effects](os: Os, r: Runner, call: fn(List[Str]) -> Str ! Str 
           replaced.set(a.replaced)
           for x in a.start {
             let h = schedule.Held{name: x.job.name, run: x.run}
-            let allowed = schedule.allows(setup.allow, x.job.run[0])
+            let no = refusal(x.job, setup.allow)
             held.with(fn(var l) { l.push(h) })
             s.spawn(fn() {
               // This machine has the last word, whatever it was sent.
               let tail: Mutex[Bytes] = Mutex.new(b"")
-              let (code, note) = if allowed { run_one(os, x.job, r, heard, replaced, tail) } else { (-1, "${x.job.run[0]} is not allowed on this machine") }
+              let (code, note) = match no {
+                Some(why) => (-1, why)
+                None => run_one(os, x.job, r, heard, replaced, tail)
+              }
               log.info("job ended", {"job": h.name, "code": code, "note": note})
               ended.with(fn(var l) { l.push(Ended{held: h, code: code, note: note, log: if x.job.send_log && code != 0 { tail.with(fn(b) { b }).to_str_lossy() } else { "" }}) })
             })
@@ -88,6 +95,13 @@ pub fn run_jobs[e: Effects](os: Os, r: Runner, call: fn(List[Str]) -> Str ! Str 
   if replaced.get() { return Err("a newer runner has this one's name: every machine needs its own") }
   report(ended, held, call)
   Ok(())
+}
+
+/// Why this machine does not run `j`, whatever a server says: its name becomes
+/// a file's.
+fn refusal(j: schedule.Job, allow: List[Str]) -> Str? {
+  if let Err(e) = schedule.check(j) { return Some("not a job: ${e}") }
+  if schedule.allows(allow, j.run[0]) { None } else { Some("${j.run[0]} is not allowed on this machine") }
 }
 
 fn read_setup(files: Fs, file: Str) -> Setup ! Str uses fs {

@@ -44,6 +44,9 @@ ALTER TABLE tasks ADD COLUMN ok_by TEXT NOT NULL DEFAULT '';
 """
 
 const DAY_MS = 86_400_000
+/// The most bytes of a title, and of a reason.
+const MAX_TITLE = 4000
+const MAX_NOTE = 8000
 
 pub struct Tasks[fx: Effects] {
   store: store.Store
@@ -256,7 +259,7 @@ fn (t: Tasks[fx]) show(x: Task) -> Str ! Str uses (net.dial, fs, clock) {
   for r in t.store.query("SELECT at_ms, by, state, note FROM tasks_log WHERE task_id = ? ORDER BY id", [sql.int(x.id)])? {
     let bad = fn(e: sql.SqlErr) -> Str { "tasks: ${e}" }
     let note = r.str("note").map_err(bad)?
-    out = "${out}  ${commands.ago(now - r.int("at_ms").map_err(bad)?)} ago ${r.str("by").map_err(bad)?}: ${r.str("state").map_err(bad)?}${if note == "" { "" } else { " (${note})" }}\n"
+    out = "${out}  ${commands.ago(now - r.int("at_ms").map_err(bad)?)} ago ${r.str("by").map_err(bad)?}: ${r.str("state").map_err(bad)?}${if note == "" { "" } else { " (${commands.indent(note)})" }}\n"
   }
   Ok(out)
 }
@@ -266,7 +269,7 @@ fn (t: Tasks[fx]) show(x: Task) -> Str ! Str uses (net.dial, fs, clock) {
 pub fn (t: Tasks[fx]) add(by: Str, agent: Str, title: Str, pos: Int = 0, kind: Str = "work", goal: Int? = None, ok_by: Str = "") -> Int ! Str uses (sync, net.dial, fs, clock, log, fx) {
   if by == "" { return Err("tasks: who adds it?") }
   if !commands.is_agent_name(agent) { return Err("'${agent}' is not an agent name (a-z, 0-9, - and _)") }
-  if title.trim() == "" { return Err("a task needs a title") }
+  let title = title_of(title)?
   if kind != "work" && kind != "bug" { return Err("a task's kind is work or bug") }
   t.active(agent)?
   let state = if by == agent { "queued" } else { "assigned" }
@@ -274,7 +277,7 @@ pub fn (t: Tasks[fx]) add(by: Str, agent: Str, title: Str, pos: Int = 0, kind: S
   t.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
     let row = tx.query_one(
       "INSERT INTO tasks (agent, pos, title, state, kind, created_by, created_ms, updated_ms, goal, ok_by) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8) RETURNING ${COLS}",
-      [sql.str(agent), sql.str(title.trim()), sql.str(state), sql.str(kind), sql.str(by), sql.int(now), int_or_null(goal), sql.str(ok_by)],
+      [sql.str(agent), sql.str(title), sql.str(state), sql.str(kind), sql.str(by), sql.int(now), int_or_null(goal), sql.str(ok_by)],
     ) ?? e => return Err("tasks: ${e}")
     let x = read(row) ?? e => return Err("tasks: ${e}")
     place(tx, agent, x.id, pos)?
@@ -303,6 +306,13 @@ pub fn (t: Tasks[fx]) assign(by: Str, id: Int, agent: Str, pos: Int = 0, ok_by: 
   })
 }
 
+/// A title is one line: a queue shows one task a line.
+fn title_of(s: Str) -> Str ! Str {
+  let t = commands.one_line(s).trim()
+  if t == "" { return Err("a task needs a title") }
+  if t.len() > MAX_TITLE { Err("the title is ${t.len()} bytes; the most is ${MAX_TITLE}") } else { Ok(t) }
+}
+
 /// Puts an open task at `pos` of its agent's queue.
 pub fn (t: Tasks[fx]) move_to(by: Str, id: Int, pos: Int) -> () ! Str uses (net.dial, fs, clock, sync) {
   if pos < 1 { return Err("places in the queue start at 1") }
@@ -316,11 +326,11 @@ pub fn (t: Tasks[fx]) move_to(by: Str, id: Int, pos: Int) -> () ! Str uses (net.
 }
 
 pub fn (t: Tasks[fx]) retitle(by: Str, id: Int, title: Str) -> () ! Str uses (net.dial, fs, clock, sync) {
-  if title.trim() == "" { return Err("a task needs a title") }
+  let title = title_of(title)?
   let now = t.store.now_ms()
   t.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
     let old = locked(tx, id)?
-    exec(tx, "UPDATE tasks SET title = ?1, updated_ms = ?2 WHERE id = ?3", [sql.str(title.trim()), sql.int(now), sql.int(id)])?
+    exec(tx, "UPDATE tasks SET title = ?1, updated_ms = ?2 WHERE id = ?3", [sql.str(title), sql.int(now), sql.int(id)])?
     record(tx, id, now, by, "title", "was: ${old.title}")
   })
 }
@@ -330,6 +340,7 @@ pub fn (t: Tasks[fx]) retitle(by: Str, id: Int, title: Str) -> () ! Str uses (ne
 /// is opened again goes last.
 pub fn (t: Tasks[fx]) set_state(by: Str, id: Int, state: Str, note: Str = "", ask: Int? = None) -> () ! Str uses (net.dial, fs, clock, sync) {
   if !STATES.contains(state) { return Err("no task state '${state}'") }
+  if note.len() > MAX_NOTE { return Err("the note is ${note.len()} bytes; the most is ${MAX_NOTE}") }
   if state == "pushed" && note == "" { return Err("say which commit") }
   if state == "blocked" && note == "" { return Err("say why it is blocked") }
   let now = t.store.now_ms()

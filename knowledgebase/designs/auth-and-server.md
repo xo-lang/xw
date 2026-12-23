@@ -6,7 +6,9 @@ Status: Built 2026-12-22 (plugins `auth` and `http`)
   `POST /v1/run` and prints the answer. The server parses them, so a plugin
   added there works for every client without an update.
 - **A token names its agent.** The client cannot: `--as` does not exist on the
-  server. Roles are `agent`, `lead` (acts on everyone's work) and `owner` (also
+  server. The client says whom it means (`who`), and the server refuses when the
+  token is another agent's: a machine without a token for a name must not speak
+  as its default one. Roles are `agent`, `lead` (acts on everyone's work) and `owner` (also
   manages tokens).
 - **The database keeps SHA-256 hashes of tokens.** They hold 256 random bits, so
   a slow password hash adds nothing. `xw token add` shows a token once. A

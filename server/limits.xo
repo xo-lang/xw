@@ -53,3 +53,8 @@ fn (l: Limits) met(hash: Str) uses sync {
   if l.knows(hash) { return }
   l.good.with(fn(var m: Map[Str, Bool]) { m[hash] = true })
 }
+
+/// The token is good no longer.
+fn (l: Limits) forget(hash: Str) uses sync {
+  if l.knows(hash) { l.good.with(fn(var m: Map[Str, Bool]) { let _ = m.remove(hash) }) }
+}

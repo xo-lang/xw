@@ -96,7 +96,7 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
         look(PASS_MS)?
         let l = open(st)?.filter(fn(a) { a.resolved == "" })
         let newest = if l.len() > SHOWN { l[l.len() - SHOWN..] } else { l }
-        Ok(json.to_value(newest.map(fn(a) { commands.Item{key: "a${a.id}", text: "alert #${a.id} ${a.kind}: ${a.text}\n  (act on it, or: xw alert resolve ${a.id} REASON)"} })))
+        Ok(json.to_value(newest.map(fn(a) { commands.Item{key: "a${a.id}", text: "alert #${a.id} ${a.kind}: ${a.text}${raiser(a)}\n  (act on it, or: xw alert resolve ${a.id} REASON)"} })))
       })
       let _ = ctx.provide_fn("status:alerts", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         look(0)?
@@ -136,8 +136,11 @@ fn alert_command() -> cli.Command {
   ])
 }
 
+/// Whose word it is, when no plugin saw it itself.
+fn raiser(a: Alert) -> Str { if a.raised_by != "" { " (raised by ${a.raised_by})" } else { "" } }
+
 fn line(a: Alert, now: Int) -> Str {
-  "#${a.id} ${a.kind}, ${commands.ago(now - a.first_ms)}: ${a.text}${if a.raised_by != "" { " (raised by ${a.raised_by})" } else { "" }}${if a.resolved != "" { " (resolved: ${a.resolved})" } else { "" }}"
+  "#${a.id} ${a.kind}, ${commands.ago(now - a.first_ms)}: ${commands.indent(a.text)}${raiser(a)}${if a.resolved != "" { " (resolved: ${a.resolved})" } else { "" }}"
 }
 
 fn open(st: store.Store) -> List[Alert] ! Str uses (net.dial, fs) {
@@ -158,7 +161,7 @@ fn put(tx: sql.Tx[fs], now: Int, p: commands.Problem, by: Str) -> () ! Str uses 
     INSERT INTO alerts (key, kind, agent, text, raised_by, first_ms, resolved_by, resolved_ms, reason)
     SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(o.resolved_by, ''), o.resolved_ms, coalesce(o.reason, '')
     FROM (SELECT 1) LEFT JOIN (SELECT * FROM alerts WHERE key = ?1 AND resolved_ms > ?7 ORDER BY id DESC LIMIT 1) o ON true
-    ON CONFLICT (key) WHERE cleared_ms IS NULL DO UPDATE SET text = ?4, agent = ?3
+    ON CONFLICT (key) WHERE cleared_ms IS NULL DO UPDATE SET text = ?4, agent = ?3, raised_by = ?5
   """, [sql.str(p.key), sql.str(p.kind), sql.str(p.agent), sql.str(p.text), sql.str(by), sql.int(now), sql.int(now - HOLD_MS)]).map_err(db_err)?
   Ok(())
 }

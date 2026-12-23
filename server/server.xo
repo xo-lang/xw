@@ -13,6 +13,9 @@ use std/netip
 /// What a client sends to `POST /v1/run`: the words after `xw`.
 pub struct RunRequest {
   pub args: List[Str]
+  /// Whom the client means to speak as, or "". The token decides; this only
+  /// catches a machine that has no token for that name and took another.
+  pub who: Str = ""
 } derive Json
 
 /// `code` is the exit code; `text` goes to stdout when it is 0, else to stderr.
@@ -85,10 +88,12 @@ pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Cl
     }
     // One answer for a missing, unknown and revoked token.
     let who = check(ambient.jobj([("token", ambient.jstr(token))])) ?? _ => {
+      l.forget(hash)
       let _ = l.wait(place, STRANGER_PER_MINUTE, now)
       return http.json(401, RunReply{code: 1, text: "xw: not signed in: the server does not know this token\n"})
     }
     if ambient.get_str(who, "role") == "expired" {
+      l.forget(hash)
       let _ = l.wait(place, STRANGER_PER_MINUTE, now)
       return http.json(401, RunReply{code: 1, text: "xw: this token has expired: an owner renews it (xw token list, xw token renew ID)\n"})
     }
@@ -96,6 +101,9 @@ pub fn routes[fx: Effects](cmds: commands.Commands[(clock, env, fx)], clock_: Cl
     if let Some(s) = l.wait("as ${ambient.get_str(who, "name")}", l.per_minute, now) { return too_many(s) }
     let role = commands.parse_role(ambient.get_str(who, "role")) ?? return http.json(401, RunReply{code: 1, text: "xw: not signed in\n"})
     let body = req.json[RunRequest]() ?? e => return http.json(400, RunReply{code: 2, text: "xw: bad request: ${e}\n"})
+    if body.who != "" && body.who != ambient.get_str(who, "name") {
+      return http.json(200, RunReply{code: 1, text: "xw: this machine has no token for ${commands.printable(commands.clip(body.who, 64))}: the one it sent is ${ambient.get_str(who, "name")}'s, not ${commands.printable(commands.clip(body.who, 64))}'s\n"})
+    }
     let root = cli.command("xw", "a work system for AI agents", commands: cmds.list())
     let args = match cli.parse(root, body.args, no_env) {
       Ok(a) => a

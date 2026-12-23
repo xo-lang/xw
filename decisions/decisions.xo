@@ -143,7 +143,7 @@ WHERE at_ms > ?1
   AND (?2 = '' OR EXISTS (SELECT 1 FROM decisions_agents WHERE decision = d.id AND agent = ?2))
   AND (NOT ?3 OR EXISTS (SELECT 1 FROM decisions_agents WHERE decision = d.id AND acked_ms IS NULL AND (?2 = '' OR agent = ?2)))
 ORDER BY id DESC""", [sql.int(now - c.args.int("days") * 86_400_000), sql.str(who), sql.bool(c.args.bool("open"))])? {
-    out = "${out}#${r.int("id").map_err(db_err)?} ${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago: ${r.str("text").map_err(db_err)?}\n  for ${r.str_opt("who").map_err(db_err)? ?? "nobody"}\n"
+    out = "${out}#${r.int("id").map_err(db_err)?} ${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago: ${commands.indent(r.str("text").map_err(db_err)?)}\n  for ${r.str_opt("who").map_err(db_err)? ?? "nobody"}\n"
   }
   Ok(if out == "" { "no decisions\n" } else { out })
 }

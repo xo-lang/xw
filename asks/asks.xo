@@ -149,10 +149,10 @@ fn text(a: Ask, now: Int) -> Str {
     Some(t) => ", about task #${t}"
     None => ""
   }
-  var out = "#${a.id} ${a.by} asks the ${a.decider}, ${commands.ago(now - a.at_ms)} ago${about}: ${a.text}\n"
+  var out = "#${a.id} ${a.by} asks the ${a.decider}, ${commands.ago(now - a.at_ms)} ago${about}: ${commands.indent(a.text)}\n"
   for (i, o) in a.options.indexed() { out = "${out}  ${i + 1}. ${o}${if o == a.recommend { " (recommended)" } else { "" }}\n" }
   if a.recommend != "" && !a.options.contains(a.recommend) { out = "${out}  recommended: ${a.recommend}\n" }
-  if a.answered_ms.is_some() { out = "${out}  answered by ${a.answered_by}${if a.relayed { " for the owner" } else { "" }}: ${a.answer}\n" }
+  if a.answered_ms.is_some() { out = "${out}  answered by ${a.answered_by}${if a.relayed { " for the owner" } else { "" }}: ${commands.indent(a.answer)}\n" }
   out
 }
 
@@ -181,7 +181,10 @@ fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, 
   // One word is a slip, like `xw ask list`.
   if q.fields().len() < 2 { return Err("'${q}' is no question (xw asks lists the open ones)") }
   if q.len() > MAX_TEXT { return Err("the question is ${q.len()} bytes; the most is ${MAX_TEXT}") }
-  let options = c.args.str("options").split("|").map(fn(o) { o.trim() }).filter(fn(o) { o != "" })
+  for f in ["options", "recommend"] {
+    if c.args.str(f).len() > MAX_TEXT / 2 { return Err("--${f} is ${c.args.str(f).len()} bytes; the most is ${MAX_TEXT / 2}") }
+  }
+  let options = commands.one_line(c.args.str("options")).split("|").map(fn(o) { o.trim() }).filter(fn(o) { o != "" })
   let task = c.args.int_opt("task")
   match task {
     Some(t) => if ctx.has_service("tasks:get") { let _ = ctx.call_service("tasks:get", ambient.jobj([("id", ambient.jint(t))]))? }
@@ -190,7 +193,7 @@ fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, 
   let now = st.now_ms()
   let id = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
     tx.query_one("INSERT INTO asks (at_ms, by, text, options, recommend, decider, task) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id", [
-      sql.int(now), sql.str(c.who), sql.str(q), sql.json(options), sql.str(pick(options, c.args.str("recommend"))), sql.str(c.args.str("for")),
+      sql.int(now), sql.str(c.who), sql.str(q), sql.json(options), sql.str(pick(options, commands.one_line(c.args.str("recommend")))), sql.str(c.args.str("for")),
       match task {
         Some(t) => sql.int(t)
         None => sql.null()

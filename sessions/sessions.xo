@@ -59,7 +59,7 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
       ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { hook(st, c, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c.who, c.lead, c.args.arg("event") == "stop") }) })?
       cmds.add(ctx, "inbox", cli.command("inbox", "everything you should know now"), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let items = gather(c.who, c.lead, true)?
-        Ok(if items.is_empty() { "nothing new\n" } else { items.map(fn(i) { "- ${i.text}\n" }).join("") })
+        Ok(if items.is_empty() { "nothing new\n" } else { items.map(fn(i) { "- ${commands.indent(i.text)}\n" }).join("") })
       })?
       cmds.add(ctx, "sessions", cli.command("sessions", "the agents' sessions", flags: [cli.bool_flag("waiting", "what xw wake-run asks: the idle ones with news, as JSON")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         if c.args.bool("waiting") {
@@ -150,7 +150,7 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
     var out: List[Str] = []
     var size = 0
     for i in items {
-      let line = "- " + commands.clip(i.text, MAX_ANSWER / 2)
+      let line = "- " + commands.indent(commands.clip(i.text, MAX_ANSWER / 2))
       // What does not fit comes at the next step.
       if size + line.len() > MAX_ANSWER { break }
       if tx.query("INSERT INTO sessions_shown (session, item) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING item", [sql.str(id), sql.str(i.key)]).map_err(db_err)?.is_empty() { continue }

@@ -11,9 +11,10 @@ pub fn check_url(server: Str, allow_http: Bool) -> () ! Str {
   Err("server '${server}': http would send your token unencrypted; use https, or set \"allow_http\" for a network you trust")
 }
 
-/// Runs `args` on the server as the token's agent.
-pub fn run(net: Net, server: Str, token: Str, args: List[Str]) -> RunReply ! Str uses net.dial {
-  let req = http.new_request("POST", server.trim_end_chars("/") + "/v1/run", headers: {"Authorization": "Bearer ${token}", "Content-Type": "application/json"}, body: json.encode(RunRequest{args: args}))
+/// Runs `args` on the server as the token's agent, which must be `who` unless
+/// that is "".
+pub fn run(net: Net, server: Str, token: Str, args: List[Str], who: Str = "") -> RunReply ! Str uses net.dial {
+  let req = http.new_request("POST", server.trim_end_chars("/") + "/v1/run", headers: {"Authorization": "Bearer ${token}", "Content-Type": "application/json"}, body: json.encode(RunRequest{args: args, who: who}))
   // Never follow a redirect: it could carry the token elsewhere.
   let resp = http.client(net, timeout: 30s).with_redirects(0).send(req) ?? e => return Err("${server}: ${e}")
   resp.decode_json[RunReply]() ?? _ => return Err("${server}: unexpected answer (HTTP ${resp.status})")

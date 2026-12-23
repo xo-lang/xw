@@ -75,12 +75,12 @@ pub fn parse_role(s: Str) -> Role? {
   }
 }
 
-/// Runs the command `args` selected.
+/// Runs the command `args` selected. What it says is safe to show in a terminal.
 pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool = true) -> Str ! Str uses (sync, fx) {
   let words = args.command().fields()
   if words.is_empty() { return Err("no command given (xw --help lists them)") }
   let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
   let e = found ?? return Err("no command '${words[0]}'")
   if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
-  (e.run)(Call{who: who, lead: role != Role.Agent, owner: role == Role.Owner, local: local, args: args, sub: words[1..].join(" ")})
+  (e.run)(Call{who: who, lead: role != Role.Agent, owner: role == Role.Owner, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
 }

@@ -67,8 +67,8 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
   let a = c.args
   match c.sub {
     "next" => {
-      let what = commands.clip(a.rest("what").join(" ").trim(), MAX_WHAT)
-      let by = commands.clip(if a.str("for") != "" { a.str("for") } else { c.who }, 64)
+      let what = commands.clip(commands.one_line(a.rest("what").join(" ").trim()), MAX_WHAT)
+      let by = commands.clip(commands.one_line(if a.str("for") != "" { a.str("for") } else { c.who }), 64)
       Ok(next(st, series(a.arg("series"))?, a.int("after"), a.int("digits"), a.str("prefix"), by, what)? + "\n")
     }
     "record" => {

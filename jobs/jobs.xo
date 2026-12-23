@@ -108,6 +108,8 @@ pub struct Row {
   pub kind: Str
   pub name: Str
   pub agent: Str
+  /// Who reported it.
+  pub by: Str = ""
   pub place: Str
   pub what: Str
   pub rev: Str
@@ -280,14 +282,14 @@ fn report(st: store.Store, by: Str, l: List[Report]) -> () ! Str uses (net.dial,
       let opt = fn(v: Int?) -> sql.SqlValue { v.map(sql.int) ?? sql.null() }
       let queued = if r.queued_ms > 0 { r.queued_ms } else { r.started_ms ?? r.ended_ms ?? now }
       let _ = tx.exec("INSERT INTO jobs (id, by, name, kind, agent, place, what, rev, base, baseline, queued_ms, started_ms, ended_ms, code, note, log, tell) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) ON CONFLICT DO UPDATE SET name = coalesce(nullif(?3, ''), name), kind = coalesce(nullif(?4, ''), kind), agent = coalesce(nullif(?5, ''), agent), place = coalesce(nullif(?6, ''), place), what = coalesce(nullif(?7, ''), what), rev = coalesce(nullif(?8, ''), rev), base = coalesce(nullif(?9, ''), base), baseline = max(baseline, ?10), queued_ms = CASE WHEN ?18 THEN ?11 ELSE queued_ms END, started_ms = coalesce(?12, started_ms), ended_ms = coalesce(?13, ended_ms), code = coalesce(?14, code), note = coalesce(nullif(?15, ''), note), log = coalesce(nullif(?16, ''), log), tell = max(tell, ?17)", [
-        sql.str(r.id), sql.str(by), sql.str(commands.clip(r.name, 200)), sql.str(commands.clip(r.kind, 40)), sql.str(r.agent), sql.str(commands.clip(r.place, 100)), sql.str(commands.clip(r.what, 200)),
-        sql.str(commands.clip(r.rev, 64)), sql.str(commands.clip(r.base, 64)), sql.int(if r.baseline { 1 } else { 0 }), sql.int(queued), opt(r.started_ms), opt(r.ended_ms), opt(r.code),
-        sql.str(commands.clip(r.note, 300)), sql.str(commands.clip(r.log, 300)), sql.int(if r.tell { 1 } else { 0 }), sql.int(if r.queued_ms > 0 { 1 } else { 0 }),
+        sql.str(r.id), sql.str(by), sql.str(commands.clip(commands.one_line(r.name), 200)), sql.str(commands.clip(commands.one_line(r.kind), 40)), sql.str(r.agent), sql.str(commands.clip(commands.one_line(r.place), 100)), sql.str(commands.clip(commands.one_line(r.what), 200)),
+        sql.str(commands.clip(commands.one_line(r.rev), 64)), sql.str(commands.clip(commands.one_line(r.base), 64)), sql.int(if r.baseline { 1 } else { 0 }), sql.int(queued), opt(r.started_ms), opt(r.ended_ms), opt(r.code),
+        sql.str(commands.clip(commands.one_line(r.note), 300)), sql.str(commands.clip(commands.one_line(r.log), 300)), sql.int(if r.tell { 1 } else { 0 }), sql.int(if r.queued_ms > 0 { 1 } else { 0 }),
       ]).map_err(db_err)?
       if r.steps.is_empty() { continue }
       let _ = tx.exec("DELETE FROM jobs_steps WHERE job = ?", [sql.str(r.id)]).map_err(db_err)?
       for s in r.steps {
-        let _ = tx.exec("INSERT INTO jobs_steps (job, step, name, ms, ok, peak_mb) VALUES (?, ?, ?, ?, ?, ?)", [sql.str(r.id), sql.str(commands.clip(s.step, 100)), sql.str(commands.clip(s.check, 200)), sql.int(s.ms), sql.int(if s.ok { 1 } else { 0 }), sql.int(s.peak_mb)]).map_err(db_err)?
+        let _ = tx.exec("INSERT INTO jobs_steps (job, step, name, ms, ok, peak_mb) VALUES (?, ?, ?, ?, ?, ?)", [sql.str(r.id), sql.str(commands.clip(commands.one_line(s.step), 100)), sql.str(commands.clip(commands.one_line(s.check), 200)), sql.int(s.ms), sql.int(if s.ok { 1 } else { 0 }), sql.int(s.peak_mb)]).map_err(db_err)?
       }
     }
     Ok(())
@@ -306,6 +308,7 @@ fn read(r: sql.Row) -> Row ! sql.SqlErr {
     kind: r.str("kind")?,
     name: r.str("name")?,
     agent: r.str("agent")?,
+    by: r.str("by")?,
     place: r.str("place")?,
     what: r.str("what")?,
     rev: r.str("rev")?,
@@ -431,7 +434,7 @@ fn news(r: Row) -> Str {
     }
   }
   let which = if bad.is_empty() { "" } else { ": ${top(bad, 3).join(", ")}${if bad.len() > 3 { " and ${bad.len() - 3} more" } else { "" }}" }
-  "your ${title(r)} ${how}${t}${because(r)}${which}${if r.code != Some(0) { "\n  (xw job show ${r.id}${if r.log != "" { "; log ${r.log}" } else { "" }})" } else { "" }}"
+  "${if r.by != r.agent { "${r.by} says: " } else { "" }}your ${title(r)} ${how}${t}${because(r)}${which}${if r.code != Some(0) { "\n  (xw job show ${r.id}${if r.log != "" { "; log ${r.log}" } else { "" }})" } else { "" }}"
 }
 
 /// 850ms, 12s, 3m05s, 2h07m.

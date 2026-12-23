@@ -19,7 +19,7 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[fx], cmds: commands.Commands[fx])
         for s in rt.active_services().filter(fn(n) { n.starts_with("status:") }).sort() {
           let part = json.from_value[commands.Section](ctx.call_service(s, ambient.jobj([]))?) ?? e => return Err("${s}: ${e}")
           if part.lines.is_empty() { continue }
-          out.push("${part.title}:\n" + part.lines.map(fn(l) { "  ${l}\n" }).join(""))
+          out.push("${part.title}:\n" + part.lines.map(fn(l) { "  ${commands.indent(l)}\n" }).join(""))
         }
         Ok(if out.is_empty() { "nothing is going on\n" } else { out.join("") })
       })

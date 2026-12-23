@@ -57,10 +57,19 @@ pub fn (c: Config) role(who: Str) -> commands.Role {
   if c.leads.contains(who) { commands.Role.Lead } else { commands.Role.Agent }
 }
 
+/// Makes a new database file, which only its owner may read: it holds everyone's
+/// messages. SQLite gives the files beside it the same mode.
+fn own(files: Fs, db: Str) uses fs {
+  let f = files.create_new(db) ?? _ => return
+  f.close().ignore_err("it is empty")
+  files.set_mode(db, 0o600).ignore_err("a system without modes")
+}
+
 pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand], db: Str, disabled: List[Str] = []) -> Kernel ! Str uses (net.dial, net.listen, fs, clock, log, rand, env, sync) {
   for d in disabled {
     if !PLUGINS.contains(d) { return Err("config: no plugin '${d}' to disable (there are: ${PLUGINS.join(", ")})") }
   }
+  own(fs_, db)
   let st = store.open(net, fs_, clock_, db)?
   let rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)] = ambient.new_ambient_with()
   let bus = events.new_bus(rt, st)?

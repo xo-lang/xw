@@ -263,7 +263,7 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
   if c.sub == "ended" {
     // A runner repeats a report until it is taken, and a run that was counted
     // as lost is over: neither may touch a newer run.
-    exec("UPDATE schedule SET ended_ms = ?, code = ?, note = ?, log = ?, retried = 0 WHERE name = ? AND run = ? AND runner = ? AND ended_ms IS NULL", [sql.int(now), sql.int(c.args.int("code")), sql.str(commands.clip(c.args.str("note"), 200)), sql.str(end_of(c.args.str("log").bytes(), LOG_END).to_str_lossy()), sql.str(name), sql.int(c.args.int("run")), sql.str(c.who)])?
+    exec("UPDATE schedule SET ended_ms = ?, code = ?, note = ?, log = ?, retried = 0 WHERE name = ? AND run = ? AND runner = ? AND ended_ms IS NULL", [sql.int(now), sql.int(c.args.int("code")), sql.str(commands.clip(commands.one_line(c.args.str("note")), 200)), sql.str(end_of(c.args.str("log").bytes(), LOG_END).to_str_lossy()), sql.str(name), sql.int(c.args.int("run")), sql.str(c.who)])?
     return Ok("noted\n")
   }
   if c.sub != "show" && !c.lead { return Err(if c.sub == "log" { "only a lead reads a job's output" } else { "only a lead changes the schedule" }) }

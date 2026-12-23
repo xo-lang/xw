@@ -204,7 +204,7 @@ fn text(ms: List[Message], now: Int) -> Str {
   for x in ms {
     let state = if x.read_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" }
     let thread = if x.thread == x.id { "" } else { ", thread #${x.thread}" }
-    out = "${out}#${x.id} ${x.sender} -> ${x.recipient}, ${commands.ago(now - x.at_ms)} ago, ${state}${thread}: ${x.body}\n"
+    out = "${out}#${x.id} ${x.sender} -> ${x.recipient}, ${commands.ago(now - x.at_ms)} ago, ${state}${thread}: ${commands.indent(x.body)}\n"
   }
   out
 }

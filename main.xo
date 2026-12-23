@@ -51,7 +51,7 @@ fn (h: Here) token(who: Str) -> Str ! Str uses (env, fs) {
 
 fn (h: Here) remote(who: Str, args: List[Str]) -> server.RunReply ! Str uses (net.dial, env, fs) {
   server.check_url(h.server, h.cfg.allow_http)?
-  server.run(h.os.net, h.server, h.token(who)?, args)
+  server.run(h.os.net, h.server, h.token(who)?, args, who: who)
 }
 
 fn (h: Here) open() -> kernel.Kernel ! Str {

@@ -81,3 +81,17 @@ pub fn hits(src: Str, rs: List[sql.Row]) -> List[Hit] ! sql.SqlErr {
 
 /// The SQL condition that `text` holds every word of the JSON list `?1`.
 pub fn holds(text: Str) -> Str { "NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE instr(lower(${text}), value) = 0)" }
+
+/// `s` as part of a list: its other lines are indented, so that none looks like
+/// an entry of its own, written by someone else.
+pub fn indent(s: Str) -> Str { s.trim_end().replace("\n", "\n    ") }
+
+/// `s` in one line.
+pub fn one_line(s: Str) -> Str { if s.contains("\n") { s.lines().map(fn(l) { l.trim() }).filter(fn(l) { l != "" }).join(" ") } else { s } }
+
+/// `s` without what a terminal obeys instead of showing: control characters but
+/// for line ends and tabs, and those that turn the direction of the text.
+pub fn printable(s: Str) -> Str {
+  let bad = fn(c: Rune) -> Bool { (c < ' ' && c != '\n' && c != '\t') || (c >= '\u{7f}' && c <= '\u{9f}') || (c >= '\u{202a}' && c <= '\u{202e}') || (c >= '\u{2066}' && c <= '\u{2069}') }
+  if s.contains_where(bad) { s.split_where(bad).join("") } else { s }
+}
