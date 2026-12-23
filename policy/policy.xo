@@ -1,0 +1,263 @@
+// Policy: settings that programs read and leads change, like how much memory a
+// machine may give away. A change is a new version with who and why, never a
+// lost value.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE policy (
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  why TEXT NOT NULL,
+  by TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (kind, name, version)
+);
+CREATE TABLE policy_kinds (
+  kind TEXT PRIMARY KEY,
+  fields TEXT NOT NULL,
+  by TEXT NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+"""
+
+const MAX_BODY = 20_000
+const MAX_WHY = 1000
+const TYPES = ["int", "num", "bool", "text", "list", "object"]
+
+/// What a kind says about one field of its rows.
+pub struct Field {
+  /// int, num, bool, text, list or object.
+  pub is: Str
+  /// It may be missing or null.
+  pub optional: Bool = false
+  pub min: Float? = None
+  pub max: Float? = None
+  /// More than this, not equal.
+  pub above: Float? = None
+  /// It names another row of its own kind, and never itself in a circle.
+  pub row: Bool = false
+} derive Json
+
+pub struct Row {
+  pub kind: Str
+  pub name: Str
+  pub version: Int
+  pub body: json.Value
+  pub why: Str
+  pub by: Str
+  pub at_ms: Int
+} derive Json
+
+fn db_err(e: sql.SqlErr) -> Str { "policy: ${e}" }
+
+/// The `policy` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "policy",
+    contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{name: "cmd:policy"}]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("policy", [("00001_policy.sql", SCHEMA)])?
+      cmds.add(ctx, "policy", policy_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn policy_command() -> cli.Command {
+  let as_json = cli.bool_flag("json", "as JSON")
+  let kind = cli.arg("kind", "what the settings are about")
+  let name = cli.arg("name", "which of that kind")
+  let why = cli.str_flag("why", "what the change is for", required: true)
+  cli.command("policy", "settings that programs read, with every change kept", commands: [
+    cli.command("list", "the settings as they are now", args: [cli.arg("kind", "only of this kind", optional: true)], flags: [as_json]),
+    cli.command("get", "one of them", args: [kind, name], flags: [cli.bool_flag("json", "only its values, as JSON")]),
+    cli.command("set", "change it: all its values, as a new version (leads)", args: [kind, name], flags: [cli.str_flag("data", "the values as a JSON object", required: true), why]),
+    cli.command("rollback", "go back to the version before, as a new version (leads)", args: [kind, name], flags: [why]),
+    cli.command("log", "every version, newest first", args: [cli.arg("kind", "only of this kind", optional: true), cli.arg("name", "only this one's", optional: true)], flags: [as_json]),
+    cli.command("kind", "say which values a kind has, so that a wrong one is refused (leads)", args: [kind], flags: [cli.str_flag("fields", "like {\"cores\": {\"is\": \"int\", \"min\": 1}}; without it, show them")]),
+    cli.command("record", "add versions that were made elsewhere; those known here stay as they are (leads)", flags: [cli.str_flag("data", "a list of versions as JSON", required: true)]),
+  ])
+}
+
+const LIVE = "SELECT * FROM policy p WHERE version = (SELECT max(version) FROM policy WHERE kind = p.kind AND name = p.name)"
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  let a = c.args
+  if ["set", "rollback", "record"].contains(c.sub) || (c.sub == "kind" && a.is_set("fields")) {
+    if !c.lead { return Err("only a lead changes a policy") }
+  }
+  match c.sub {
+    "get" => {
+      let r = rows(st.query("${LIVE} AND kind = ? AND name = ?", [sql.str(a.arg("kind")), sql.str(a.arg("name"))])?)?.first() ?? return Err("no ${a.arg("kind")} '${a.arg("name")}'")
+      Ok(if a.bool("json") { r.body.encode() + "\n" } else { line(r, now) })
+    }
+    "list" => {
+      let kind = sql.str(a.arg_opt("kind") ?? "")
+      show(rows(st.query("${LIVE} AND (?1 = '' OR kind = ?1) ORDER BY kind, name", [kind])?)?, a.bool("json"), now)
+    }
+    "log" => {
+      let l = rows(st.query("SELECT * FROM policy WHERE (?1 = '' OR kind = ?1) AND (?2 = '' OR name = ?2) ORDER BY kind, name, version DESC LIMIT 200", [sql.str(a.arg_opt("kind") ?? ""), sql.str(a.arg_opt("name") ?? "")])?)?
+      show(l, a.bool("json"), now)
+    }
+    "kind" => {
+      let kind = word(a.arg("kind"))?
+      if !a.is_set("fields") {
+        let r = st.query("SELECT fields FROM policy_kinds WHERE kind = ?", [sql.str(kind)])?.first() ?? return Err("nobody said which values '${kind}' has")
+        return Ok(r.str("fields").map_err(db_err)? + "\n")
+      }
+      let v = json.parse_value(a.str("fields")) ?? e => return Err("--fields: ${e}")
+      let fields = fields_of(v)?
+      st.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+        // The rows there are must keep their meaning.
+        let live = rows(tx.query("${LIVE} AND kind = ?", [sql.str(kind)]).map_err(db_err)?)?
+        for r in live {
+          let bad = wrong(fields, r.name, r.body, live)
+          if !bad.is_empty() { return Err("${kind} ${r.name} would be wrong: ${bad.join("; ")}") }
+        }
+        let _ = tx.exec("INSERT INTO policy_kinds (kind, fields, by, at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET fields = ?2, by = ?3, at_ms = ?4", [sql.str(kind), sql.str(v.encode()), sql.str(c.who), sql.int(now)]).map_err(db_err)?
+        Ok("${kind} has ${fields.len()} values\n")
+      })
+    }
+    "record" => {
+      let l = json.decode[List[Row]](a.str("data").bytes()) ?? e => return Err("--data: ${e}")
+      let added = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+        var added = 0
+        for r in l {
+          let _ = word(r.kind)?
+          let _ = word(r.name)?
+          if r.version < 1 { return Err("${r.kind} ${r.name}: a version is a number from 1") }
+          added += tx.query("INSERT INTO policy (kind, name, version, body, why, by, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING version", [sql.str(r.kind), sql.str(r.name), sql.int(r.version), sql.str(r.body.encode()), sql.str(commands.clip(r.why, MAX_WHY)), sql.str(r.by), sql.int(r.at_ms)]).map_err(db_err)?.len()
+        }
+        Ok(added)
+      })?
+      Ok("recorded ${added}, knew ${l.len() - added}\n")
+    }
+    _ => {
+      let kind = word(a.arg("kind"))?
+      let name = word(a.arg("name"))?
+      let why = commands.clip(a.str("why").trim(), MAX_WHY)
+      if why == "" { return Err("--why says what the change is for") }
+      let given = if c.sub == "set" { Some(json.parse_value(a.str("data")) ?? e => return Err("--data: ${e}")) } else { None }
+      st.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+        let old = rows(tx.query("SELECT * FROM policy WHERE kind = ? AND name = ? ORDER BY version DESC LIMIT 2", [sql.str(kind), sql.str(name)]).map_err(db_err)?)?
+        let body = match given {
+          Some(b) => b
+          None => if old.len() == 2 { old[1].body } else { return Err("${kind} ${name} has no version before") }
+        }
+        if body.encode().len() > MAX_BODY { return Err("the values are ${body.encode().len()} bytes; the most is ${MAX_BODY}") }
+        let live = rows(tx.query("${LIVE} AND kind = ?", [sql.str(kind)]).map_err(db_err)?)?
+        let fields = match tx.query("SELECT fields FROM policy_kinds WHERE kind = ?", [sql.str(kind)]).map_err(db_err)?.first() {
+          Some(r) => fields_of(json.parse_value(r.str("fields").map_err(db_err)?) ?? e => return Err("policy: ${e}"))?
+          None => return Err("nobody said which values '${kind}' has: xw policy kind ${kind} --fields ...")
+        }
+        let bad = wrong(fields, name, body, live)
+        if !bad.is_empty() { return Err("${kind} ${name}: ${bad.join("; ")}") }
+        let v = (old.first().map(fn(r) { r.version }) ?? 0) + 1
+        let _ = tx.exec("INSERT INTO policy (kind, name, version, body, why, by, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", [sql.str(kind), sql.str(name), sql.int(v), sql.str(body.encode()), sql.str(why), sql.str(c.who), sql.int(now)]).map_err(db_err)?
+        Ok("${kind} ${name} is at version ${v}\n")
+      })
+    }
+  }
+}
+
+fn word(s: Str) -> Str ! Str { if s == "" || s.len() > 64 || s.contains(" ") { Err("'${s}' is not one word of at most 64 bytes") } else { Ok(s) } }
+
+fn rows(rs: List[sql.Row]) -> List[Row] ! Str {
+  var out: List[Row] = []
+  for r in rs {
+    out.push(Row{
+      kind: r.str("kind").map_err(db_err)?, name: r.str("name").map_err(db_err)?, version: r.int("version").map_err(db_err)?,
+      body: json.parse_value(r.str("body").map_err(db_err)?) ?? e => return Err("policy: ${e}"),
+      why: r.str("why").map_err(db_err)?, by: r.str("by").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?,
+    })
+  }
+  Ok(out)
+}
+
+fn show(l: List[Row], as_json: Bool, now: Int) -> Str ! Str {
+  if as_json { return Ok(json.encode(l).to_str_lossy() + "\n") }
+  Ok(if l.is_empty() { "no policy\n" } else { l.map(fn(r) { line(r, now) }).join("") })
+}
+
+fn line(r: Row, now: Int) -> Str { "${r.kind} ${r.name} v${r.version} (${r.by}, ${commands.ago(now - r.at_ms)} ago: ${commands.clip(r.why, 100)})\n  ${r.body.encode()}\n" }
+
+fn fields_of(v: json.Value) -> List[(Str, Field)] ! Str {
+  match v {
+    json.Value.Object(l) => {
+      var out: List[(Str, Field)] = []
+      for (k, x) in l {
+        let f = json.from_value[Field](x) ?? e => return Err("${k}: ${e}")
+        if !TYPES.contains(f.is) { return Err("${k}: the type is one of ${TYPES.join(", ")}") }
+        if f.row && f.is != "text" { return Err("${k}: the name of a row is text") }
+        out.push((k, f))
+      }
+      Ok(out)
+    }
+    _ => Err("the fields are a JSON object")
+  }
+}
+
+/// What is wrong with `body` as the row `name`, beside the rows `live` of its
+/// kind.
+pub fn wrong(fields: List[(Str, Field)], name: Str, body: json.Value, live: List[Row]) -> List[Str] {
+  let have = match body {
+    json.Value.Object(l) => l
+    _ => return ["the values are a JSON object"]
+  }
+  var out: List[Str] = []
+  for (k, _) in have { if !fields.any(fn(f) { f.0 == k }) { out.push("there is no value '${k}'") } }
+  for (k, f) in fields {
+    let v = body.get(k) ?? json.Value.Null
+    let n: Float? = match (v, f.is) {
+      (json.Value.Null, _) => {
+        if !f.optional { out.push("${k} is missing") }
+        continue
+      }
+      (json.Value.Int(i), "int") => Some(Float(i))
+      (json.Value.Int(i), "num") => Some(Float(i))
+      (json.Value.Num(x), "num") => Some(x)
+      (json.Value.Bool(_), "bool") => None
+      (json.Value.List(_), "list") => None
+      (json.Value.Object(_), "object") => None
+      (json.Value.Str(s), "text") => {
+        if f.row {
+          if let Some(e) = circle(k, name, s, live) { out.push(e) }
+        }
+        None
+      }
+      _ => {
+        out.push("${k} is not of the type ${f.is}")
+        continue
+      }
+    }
+    if let Some(x) = n {
+      if let Some(m) = f.min { if x < m { out.push("${k} is ${x}, less than ${m}") } }
+      if let Some(m) = f.max { if x > m { out.push("${k} is ${x}, more than ${m}") } }
+      if let Some(m) = f.above { if x <= m { out.push("${k} is ${x}, not more than ${m}") } }
+    }
+  }
+  out
+}
+
+fn circle(field: Str, name: Str, first: Str, live: List[Row]) -> Str? {
+  var seen = [name]
+  var at = first
+  while true {
+    if seen.contains(at) { return Some("${field} '${first}' leads back to '${at}'") }
+    let r = live.find(fn(r) { r.name == at }) ?? return Some("${field}: there is no '${at}'")
+    seen.push(at)
+    match r.body.get(field) {
+      Some(json.Value.Str(s)) => at = s
+      _ => break
+    }
+  }
+  None
+}

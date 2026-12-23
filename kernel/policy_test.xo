@@ -1,0 +1,33 @@
+test "settings are checked, versioned and read" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "policy")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let run = fn(who: Str, line: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line) }
+  let set = fn(who: Str, name: Str, data: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { run(who, ["policy", "set", "machine", name, "--data", data, "--why", "a test"]) }
+  let fields = """{"cores": {"is": "int", "min": 1, "max": 64}, "factor": {"is": "num", "above": 0, "optional": true}, "on": {"is": "text", "row": true, "optional": true}, "lanes": {"is": "list", "optional": true}}"""
+  expect(run("ann", ["policy", "list"])) == Ok("no policy\n")
+  expect(set("lead", "a", "{}").is_err()) == true
+  expect(run("ann", ["policy", "kind", "machine", "--fields", fields])) == Err("only a lead changes a policy")
+  expect(run("lead", ["policy", "kind", "machine", "--fields", """{"x": {"is": "float"}}"""]).is_err()) == true
+  expect(run("lead", ["policy", "kind", "machine", "--fields", fields])) == Ok("machine has 4 values\n")
+  expect(set("ann", "a", """{"cores": 8}""")) == Err("only a lead changes a policy")
+  expect(set("lead", "a", """{"cores": 8, "factor": 1.5, "lanes": ["x"], "on": null}""")) == Ok("machine a is at version 1\n")
+  expect(set("lead", "b", """{"cores": 4, "on": "a"}""")) == Ok("machine b is at version 1\n")
+  expect(set("lead", "a", """{"cores": 8, "on": "b"}""")) == Err("machine a: on 'b' leads back to 'a'")
+  expect(set("lead", "a", """{"cores": 0, "factor": 0, "on": "c", "lanes": "x", "core": 1}""")) == Err("machine a: there is no value 'core'; cores is 0.0, less than 1.0; factor is 0.0, not more than 0.0; on: there is no 'c'; lanes is not of the type list")
+  expect(set("lead", "a", "{}")) == Err("machine a: cores is missing")
+  expect(set("lead", "a", "[]")) == Err("machine a: the values are a JSON object")
+  expect(set("lead", "a", """{"cores": 16}""")) == Ok("machine a is at version 2\n")
+  expect(run("ann", ["policy", "get", "machine", "a", "--json"])) == Ok("{\"cores\":16}\n")
+  expect(run("lead", ["policy", "rollback", "machine", "a", "--why", "too many"])) == Ok("machine a is at version 3\n")
+  expect(run("ann", ["policy", "get", "machine", "a", "--json"])) == Ok("{\"cores\":8,\"factor\":1.5,\"lanes\":[\"x\"],\"on\":null}\n")
+  expect(run("lead", ["policy", "rollback", "machine", "b", "--why", "x"])) == Err("machine b has no version before")
+  expect(run("ann", ["policy", "log", "machine", "a"])?.lines().filter(fn(l) { l.starts_with("machine a v") }).map(fn(l) { l[..12] })) == ["machine a v3", "machine a v2", "machine a v1"]
+  expect(run("ann", ["policy", "list", "machine", "--json"])?.contains("\"name\":\"b\",\"version\":1,\"body\":{\"cores\":4,\"on\":\"a\"},\"why\":\"a test\",\"by\":\"lead\"")) == true
+  // A kind cannot change under the settings there are.
+  expect(run("lead", ["policy", "kind", "machine", "--fields", """{"cores": {"is": "int"}}"""]).is_err()) == true
+  let old = """[{"kind":"machine","name":"a","version":3,"body":{},"why":"","by":"x","at_ms":1},{"kind":"rules","name":"r","version":7,"body":{"n":1},"why":"old","by":"x","at_ms":1}]"""
+  expect(run("lead", ["policy", "record", "--data", old])) == Ok("recorded 1, knew 1\n")
+  expect(run("ann", ["policy", "get", "rules", "r", "--json"])) == Ok("{\"n\":1}\n")
+  k.stop()?
+}

@@ -48,8 +48,9 @@ const KEEP_MS = 7_776_000_000
 /// The most jobs one report holds, and steps and tests of one job.
 const MAX_REPORT = 200
 const MAX_STEPS = 2_000
-/// An end older than this is no news.
-const NEWS_MS = 7_200_000
+/// An end older than this is no news, and of the newer ones only so many are.
+const NEWS_MS = 1_800_000
+const MAX_NEWS = 8
 /// Jobs that wait this long for one place are a problem.
 const WAIT_MS = 3_600_000
 /// A job shorter than this never runs too long.
@@ -135,7 +136,8 @@ pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, f
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("jobs", [("00001_jobs.sql", SCHEMA)])?
       let _ = ctx.provide_fn("inbox:jobs", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
-        let l = find(st, "agent = ? AND tell = 1 AND ended_ms > ? ORDER BY ended_ms", [sql.str(ambient.get_str(v, "agent")), sql.int(st.now_ms() - NEWS_MS)])?
+        // A failure is no news once a later run of the same job passed.
+        let l = with_steps(st, find(st, "id IN (SELECT id FROM jobs j WHERE agent = ?1 AND tell = 1 AND ended_ms > ?2 AND (code IS 0 OR NOT EXISTS (SELECT 1 FROM jobs WHERE kind = j.kind AND name = j.name AND agent = ?1 AND code = 0 AND ended_ms > j.ended_ms)) ORDER BY ended_ms DESC LIMIT ?3) ORDER BY ended_ms", [sql.str(ambient.get_str(v, "agent")), sql.int(st.now_ms() - NEWS_MS), sql.int(MAX_NEWS)])?)?
         Ok(json.to_value(l.map(fn(r) { commands.Item{key: "job:${r.id}", text: news(r)} })))
       })
       let _ = ctx.provide_fn("check:jobs", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st)?)) })
@@ -418,8 +420,18 @@ fn line(r: Row, now: Int) -> Str {
 
 fn news(r: Row) -> Str {
   let t = r.started_ms.map(fn(s) { " after ${took((r.ended_ms ?? s) - s)}" }) ?? ""
-  let how = if r.started_ms.is_none() { "never started" } else if r.code == Some(0) { "passed" } else { "FAILED${r.code.map(fn(c) { " (${c})" }) ?? ""}" }
-  "your ${title(r)} ${how}${t}${because(r)}${if r.code != Some(0) { "\n  (xw job show ${r.id}${if r.log != "" { "; log ${r.log}" } else { "" }})" } else { "" }}"
+  let bad = bad_tests(r)
+  // Without a failed step nobody knows that this end is a failure: a test that
+  // runs before its fix should not pass.
+  let how = if r.started_ms.is_none() { "never started" } else {
+    match r.code {
+      Some(0) => "passed"
+      Some(c) => if r.steps.any(fn(s) { !s.ok }) { "FAILED (${c})" } else { "ended with ${c}" }
+      None => "stopped, nobody knows how"
+    }
+  }
+  let which = if bad.is_empty() { "" } else { ": ${top(bad, 3).join(", ")}${if bad.len() > 3 { " and ${bad.len() - 3} more" } else { "" }}" }
+  "your ${title(r)} ${how}${t}${because(r)}${which}${if r.code != Some(0) { "\n  (xw job show ${r.id}${if r.log != "" { "; log ${r.log}" } else { "" }})" } else { "" }}"
 }
 
 /// 850ms, 12s, 3m05s, 2h07m.

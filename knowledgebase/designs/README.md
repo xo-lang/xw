@@ -12,3 +12,4 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [panel.md](panel.md): the team's work on a screen, inside Hxo and on its hub (Built).
 - [jobs.md](jobs.md): what ran, how long it waited, and whose failure it is (Built).
 - [holds-and-claims.md](holds-and-claims.md): paths nobody may change now, and numbers nobody takes twice (Built).
+- [policy.md](policy.md): settings that programs read, checked and with every change kept (Built).

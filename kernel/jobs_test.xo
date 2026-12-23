@@ -14,7 +14,7 @@ test "jobs are reported, waited for, judged and told" uses (clock, fs, net, log,
   expect(go("ann", "job list")?.contains("runs for 40m00s, waited 30m00s")) == true
   expect(go("ann", "inbox")?.contains("gate-ann")) == false
   let _ = go("ci", """job report --data [{"id":"g1","ended_ms":${now - min},"code":1,"note":"unit-failed","steps":[{"step":"unit","ms":9000,"ok":false,"peak_mb":512},{"step":"unit","check":"TestA","ms":7000,"ok":false},{"step":"unit","check":"TestB","ms":100}]}]""")?
-  expect(go("ann", "inbox")?.contains("your gate gate-ann (linux) FAILED (1) after 39m00s: unit-failed")) == true
+  expect(go("ann", "inbox")?.contains("your gate gate-ann (linux) FAILED (1) after 39m00s: unit-failed: TestA\n")) == true
   let show = go("ann", "job show gate-ann")?
   expect(show.contains("FAILED (1) 1m ago, took 39m00s, waited 30m00s: unit-failed")) == true
   expect(show.contains("FAILED unit TestA 7s") && !show.contains("TestB")) == true
@@ -27,6 +27,12 @@ test "jobs are reported, waited for, judged and told" uses (clock, fs, net, log,
   expect(go("ann", "job steps")?.contains("2 ended, 1 passed, 1 failed (flake 1)")) == true
   expect(go("ann", "job usual full")) == Ok("2 runs: median 39m00s, longest 39m00s, ended with 0 1 (newest first)\n")
   expect(go("ann", "job usual nothing")) == Ok("no earlier run\n")
+  // Only the newest word on a job is news, and without a failed step an end is no failure.
+  expect(go("ann", "inbox")?.contains("FAILED")) == false
+  let _ = go("ci", """job report --data [{"id":"n1","name":"n","agent":"ann","started_ms":${now - min},"ended_ms":${now},"code":3,"tell":true},{"id":"n2","name":"old","agent":"ann","started_ms":${now - 50 * min},"ended_ms":${now - 40 * min},"code":0,"tell":true}]""")?
+  expect(go("ann", "inbox")?.contains("your n ended with 3 after 1m00s")) == true
+  expect(go("ann", "inbox")?.contains("old")) == false
+  let _ = go("ci", """job report --data [{"id":"n1","kind":"other"},{"id":"n2","kind":"other"}]""")?
   // Gone from the queue: neither a failure nor a run.
   let _ = go("ci", """job report --data [{"id":"g3","name":"gone","queued_ms":${now - min},"ended_ms":${now}}]""")?
   expect(go("ann", "job list")?.contains("never started")) == true

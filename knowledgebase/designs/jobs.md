@@ -47,6 +47,11 @@ flake because another platform's part passed.
   half of what its lead was woken for.
 - One for a job that runs twice as long as the last 30 of the same work, if
   there were at least 5, and for at least 30 minutes.
-- With `tell`, the agent hears of the end in its session.
+- With `tell`, the agent hears of the end in its session, and an idle session is
+  woken for it: at most the newest 8 of the last half hour, and no failure that a
+  later run of the same job made good.
+- Such a line says FAILED only if a step failed, and then names the tests. Else it
+  says which code a job ended with: a test that runs before its fix should not
+  pass.
 
 Limits: 200 jobs in a report, 2,000 steps and tests a job; kept for 90 days.
