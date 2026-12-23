@@ -1,0 +1,26 @@
+test "a name may use a burst, then its rate; others are not touched" uses sync {
+  let l = limits(60)
+  let t = 1_000_000_000
+  for i in 0..30 { expect((i, l.wait("ann", 60, t))) == (i, None) }
+  expect(l.wait("ann", 60, t)) == Some(1)
+  expect(l.wait("bob", 60, t)) == None
+  // A second gives one more call.
+  expect(l.wait("ann", 60, t + 1000)) == None
+  expect(l.wait("ann", 60, t + 1000)) == Some(1)
+  // Looking does not count.
+  for _ in 0..50 { expect(l.wait("eve", 60, t, count: false)) == None }
+  expect(l.wait("eve", 60, t)) == None
+  // After a rest the whole burst is back, and never more.
+  for i in 0..30 { expect((i, l.wait("ann", 60, t + 3_600_000))) == (i, None) }
+  expect(l.wait("ann", 60, t + 3_600_000).is_some()) == true
+  // A clock set back locks nobody out.
+  expect(l.wait("ann", 60, t - 86_400_000)) == None
+  expect(l.wait("ann", 0, t)) == None
+}
+
+test "a slow rate still allows a call, and the names do not pile up" uses sync {
+  let l = limits(1)
+  expect((l.wait("ann", 1, 5000), l.wait("ann", 1, 5000), l.wait("ann", 1, 65_000))) == (None, Some(60), None)
+  for i in 0..25_000 { let _ = l.wait("at ${i}", 60, 5000 + i) }
+  expect(l.busy.with_read(fn(m: Map[Str, Int]) -> Int { m.len() }) <= MANY) == true
+}

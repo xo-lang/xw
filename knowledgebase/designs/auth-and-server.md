@@ -11,6 +11,21 @@ Status: Built 2026-12-22 (plugins `auth` and `http`)
 - **The database keeps SHA-256 hashes of tokens.** They hold 256 random bits, so
   a slow password hash adds nothing. `xw token add` shows a token once. A
   missing, unknown and revoked token get the same answer.
+- **A token ends** after 90 days, unless `--days N` says otherwise (0 is for
+  ever). An owner runs `xw token renew ID`, also after it ended. Leads get the
+  alert `token-ending` a week before, for tokens that were used. Tokens made
+  before this existed have no end. `xw token list` shows each one's last use, to
+  the hour. An expired token is told so, unlike an unknown one: whoever holds it
+  knows it was good.
+- **Calls are limited** (`server/limits.xo`): one agent may make 600 a minute
+  (`serve --per-minute N`, 0 for no limit), half of them at once; more get 429
+  with the seconds to wait. An address may try 60 bad tokens a minute. After
+  that the server refuses strangers from there without a look in the database,
+  but not tokens it has seen to be good, so agents behind the same address go
+  on. Tokens cannot be guessed; this is about load. The counts are in memory: a
+  restart forgets them.
+- **Behind a proxy** the address comes from `X-Forwarded-For`, which is believed
+  only from this machine.
 - **Plain HTTP stays on the machine.** `serve` listens on loopback unless
   `--wide` is given; put a TLS proxy in front. A client refuses to send its
   token over `http` beyond loopback unless `allow_http` is set, and follows no
@@ -30,5 +45,5 @@ On the server's machine: put your name in `owners`, then
 
 ## Not done
 
-No limit on requests per client, no token expiry, no login for people in a
-browser (it comes with `web`).
+No login for people in a browser (it comes with `web`). Renewing a token does
+not change it: to replace one, add a new one and revoke the old.

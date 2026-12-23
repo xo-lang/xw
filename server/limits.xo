@@ -1,0 +1,55 @@
+// How often a client may ask. Kept in memory: a restart forgets it.
+
+/// Calls a minute without a known token, for one address.
+const STRANGER_PER_MINUTE = 60
+/// More names than this are not kept apart.
+const MANY = 10_000
+
+/// Each name may use up a burst (half a minute's calls), then its rate.
+pub struct Limits {
+  /// Calls a minute for one agent, 0 for no limit.
+  per_minute: Int
+  /// When a name will have worked off its calls, in microseconds.
+  busy: Mutex[Map[Str, Int]]
+  /// The hashes of tokens that were good: strangers at the same address do not
+  /// lock them out.
+  good: Mutex[Map[Str, Bool]]
+}
+
+pub fn limits(per_minute: Int) -> Limits {
+  Limits{per_minute: per_minute, busy: Mutex.new({}), good: Mutex.new({})}
+}
+
+/// Counts a call of `name` at `now` (ms): None when it may go on, else the
+/// seconds to wait. With `count: false` it only looks.
+fn (l: Limits) wait(name: Str, per_minute: Int, now: Int, count: Bool = true) -> Int? uses sync {
+  if per_minute <= 0 { return None }
+  let each = 60_000_000 / per_minute
+  let us = now * 1000
+  let burst = 30_000_000.max(each)
+  l.busy.with(fn(var m: Map[Str, Int]) -> Int? {
+    let left = (m.get(name) ?? us).max(us) - us
+    // More than a burst ahead: the clock was set back. It locks nobody out.
+    let ahead = if left > burst { 0 } else { left }
+    let over = ahead + each - burst
+    if over > 0 { return Some((over + 999_999) / 1_000_000) }
+    if count {
+      if m.len() >= MANY {
+        var kept: Map[Str, Int] = {}
+        for (k, v) in m { if v > us { kept[k] = v } }
+        m = if kept.len() < MANY { kept } else { {} }
+      }
+      m[name] = us + ahead + each
+    }
+    None
+  })
+}
+
+fn (l: Limits) knows(hash: Str) -> Bool uses sync {
+  l.good.with_read(fn(m: Map[Str, Bool]) -> Bool { m.contains(hash) })
+}
+
+fn (l: Limits) met(hash: Str) uses sync {
+  if l.knows(hash) { return }
+  l.good.with(fn(var m: Map[Str, Bool]) { m[hash] = true })
+}

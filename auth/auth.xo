@@ -22,8 +22,23 @@ CREATE TABLE auth_tokens (
 );
 """
 
+const EXPIRY = """
+-- +goose Up
+ALTER TABLE auth_tokens ADD COLUMN expires_ms INTEGER;
+ALTER TABLE auth_tokens ADD COLUMN used_ms INTEGER;
+"""
+
+const DAY_MS = 86_400_000
+/// How long a new token lasts, in days, unless asked otherwise.
+const DAYS = 90
+/// The leads hear of a token this long before it ends.
+const SOON_MS = 604_800_000
+/// The last use is noted this often, not at each call.
+const USED_MS = 3_600_000
+
 /// The `auth` plugin. `auth:check` takes `{token}` and answers `{name, role}`,
-/// or fails without saying why.
+/// with the role "expired" for a token that was good once, or fails without
+/// saying why.
 pub fn plugin[fx: Effects](st: store.Store, rnd: Rand[rand], cmds: commands.Commands[(net.dial, fs, clock, log, rand, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, rand, fx)] {
   ambient.PluginSpec{
     name: "auth",
@@ -33,58 +48,107 @@ pub fn plugin[fx: Effects](st: store.Store, rnd: Rand[rand], cmds: commands.Comm
         input: ambient.Shape.Fields(fields: [("token", "str")]),
         output: ambient.Shape.Fields(fields: [("name", "str"), ("role", "str")]),
       },
+      ambient.ServiceContract{name: "check:auth"},
       ambient.ServiceContract{name: "cmd:token"},
     ]}),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, rand, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
-      st.migrate("auth", [("00001_auth.sql", SCHEMA)])?
+      st.migrate("auth", [("00001_auth.sql", SCHEMA), ("00002_expiry.sql", EXPIRY)])?
       let _ = ctx.provide_fn("auth:check", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
         let (name, role) = check(st, ambient.get_str(v, "token"))?
         Ok(ambient.jobj([("name", ambient.jstr(name)), ("role", ambient.jstr(role))]))
       })
+      let _ = ctx.provide_fn("check:auth", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, rand, fx) { Ok(json.to_value(problems(st)?)) })
       cmds.add(ctx, "token", token_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, rand, fx) { run(st, rnd, c) })
     },
   }
 }
 
 fn token_command() -> cli.Command {
+  let days = cli.int_flag("days", "how many days it lasts, 0 for ever", default: DAYS)
   cli.command("token", "who may use the server (owners)", commands: [
     cli.command("add", "make a token and show it once", args: [cli.arg("name", "the agent it speaks for"), cli.rest("note", "where it is used")], flags: [
       cli.choice_flag("role", "what it may do", ["agent", "lead", "owner"], default: "agent"),
+      days,
     ]),
     cli.command("list", "every token, without the token itself"),
+    cli.command("renew", "let a token last longer from now on, also one that expired", args: [cli.arg("id", "its number in the list")], flags: [days]),
     cli.command("revoke", "end a token", args: [cli.arg("id", "its number in the list")]),
   ])
 }
 
 fn hash(token: Str) -> Str { crypto.sha256(token.bytes()).to_hex() }
 
-/// The name and role of a live token.
-fn check(st: store.Store, token: Str) -> (Str, Str) ! Str uses (net.dial, fs) {
-  let rows = st.query("SELECT name, role FROM auth_tokens WHERE hash = ? AND revoked_ms IS NULL", [sql.str(hash(token))])?
+fn bad(e: sql.SqlErr) -> Str { "auth: ${e}" }
+
+/// When a token made or renewed now ends, or NULL.
+fn ends(days: Int, now: Int) -> sql.SqlValue ! Str {
+  if days < 0 || days > 3650 { return Err("--days is 1 to 3650, or 0 for ever") }
+  Ok(if days == 0 { sql.null() } else { sql.int(now + days * DAY_MS) })
+}
+
+/// The tokens in use that end soon, or ended this week.
+fn problems(st: store.Store) -> List[commands.Problem] ! Str uses (net.dial, fs, clock) {
+  let now = st.now_ms()
+  var out: List[commands.Problem] = []
+  for r in st.query("SELECT id, name, expires_ms FROM auth_tokens WHERE revoked_ms IS NULL AND expires_ms BETWEEN ? AND ? AND used_ms IS NOT NULL ORDER BY id", [sql.int(now - SOON_MS), sql.int(now + SOON_MS)])? {
+    let id = r.int("id").map_err(bad)?
+    let name = r.str("name").map_err(bad)?
+    let left = r.int("expires_ms").map_err(bad)? - now
+    let what = if left > 0 { "ends in ${commands.ago(left)}" } else { "ended ${commands.ago(-left)} ago" }
+    out.push(commands.Problem{key: "token:${id}", kind: "token-ending", agent: name, text: "token #${id} of ${name} ${what} (an owner: xw token renew ${id})"})
+  }
+  Ok(out)
+}
+
+/// The name and role of a token that is not revoked.
+fn check(st: store.Store, token: Str) -> (Str, Str) ! Str uses (net.dial, fs, clock, sync) {
+  let rows = st.query("SELECT id, name, role, expires_ms, used_ms FROM auth_tokens WHERE hash = ? AND revoked_ms IS NULL", [sql.str(hash(token))])?
   let r = rows.first() ?? return Err("not signed in")
-  let bad = fn(e: sql.SqlErr) -> Str { "auth: ${e}" }
-  Ok((r.str("name").map_err(bad)?, r.str("role").map_err(bad)?))
+  let now = st.now_ms()
+  let name = r.str("name").map_err(bad)?
+  if let Some(end) = r.int_opt("expires_ms").map_err(bad)? {
+    if end <= now { return Ok((name, "expired")) }
+  }
+  let used = r.int_opt("used_ms").map_err(bad)? ?? 0
+  if now - used >= USED_MS || used > now {
+    let id = r.int("id").map_err(bad)?
+    st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE auth_tokens SET used_ms = ? WHERE id = ?", [sql.int(now), sql.int(id)]).map_err(bad)?
+      Ok(())
+    })?
+  }
+  Ok((name, r.str("role").map_err(bad)?))
 }
 
 fn run(st: store.Store, rnd: Rand[rand], c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, rand, sync) {
   if !c.owner { return Err("only an owner manages tokens") }
   let now = st.now_ms()
-  let bad = fn(e: sql.SqlErr) -> Str { "auth: ${e}" }
+  let number = fn(s: Str) -> Int ! Str { Int.parse(s.trim_prefix("#")).or_err("'${s}' is not a token's number") }
   match c.sub {
     "add" => {
       let name = c.args.arg("name")
       if !commands.is_agent_name(name) { return Err("'${name}' is not an agent name (a-z, 0-9, - and _)") }
+      let end = ends(c.args.int("days"), now)?
       let token = "xw_" + crypto.token(rnd)
       st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
-        let _ = tx.exec("INSERT INTO auth_tokens (hash, name, role, note, created_by, created_ms) VALUES (?, ?, ?, ?, ?, ?)", [
-          sql.str(hash(token)), sql.str(name), sql.str(c.args.str("role")), sql.str(c.args.rest("note").join(" ")), sql.str(c.who), sql.int(now),
+        let _ = tx.exec("INSERT INTO auth_tokens (hash, name, role, note, created_by, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+          sql.str(hash(token)), sql.str(name), sql.str(c.args.str("role")), sql.str(c.args.rest("note").join(" ")), sql.str(c.who), sql.int(now), end,
         ]).map_err(bad)?
         Ok(())
       })?
       Ok("${token}\n")
     }
+    "renew" => {
+      let id = number(c.args.arg("id"))?
+      let end = ends(c.args.int("days"), now)?
+      let found = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+        Ok(!tx.query("UPDATE auth_tokens SET expires_ms = ? WHERE id = ? AND revoked_ms IS NULL RETURNING id", [end, sql.int(id)]).map_err(bad)?.is_empty())
+      })?
+      if !found { return Err("no token #${id}, or it is revoked") }
+      Ok(if c.args.int("days") == 0 { "token #${id} lasts for ever\n" } else { "token #${id} lasts ${c.args.int("days")} more days\n" })
+    }
     "revoke" => {
-      let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a token's number")
+      let id = number(c.args.arg("id"))?
       let gone = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
         Ok(!tx.query("UPDATE auth_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL RETURNING id", [sql.int(now), sql.int(id)]).map_err(bad)?.is_empty())
       })?
@@ -92,9 +156,18 @@ fn run(st: store.Store, rnd: Rand[rand], c: commands.Call) -> Str ! Str uses (ne
     }
     _ => {
       var out = ""
-      for r in st.query("SELECT id, name, role, note, created_ms, revoked_ms FROM auth_tokens ORDER BY id")? {
+      for r in st.query("SELECT id, name, role, note, created_ms, revoked_ms, expires_ms, used_ms FROM auth_tokens ORDER BY id")? {
         let note = r.str("note").map_err(bad)?
-        let state = if r.int_opt("revoked_ms").map_err(bad)?.is_some() { ", revoked" } else { "" }
+        let state = if r.int_opt("revoked_ms").map_err(bad)?.is_some() { ", revoked" } else {
+          let used = match r.int_opt("used_ms").map_err(bad)? {
+            Some(u) => ", used ${commands.ago((now - u).max(0))} ago"
+            None => ", not used"
+          }
+          used + match r.int_opt("expires_ms").map_err(bad)? {
+            Some(e) => if e > now { ", ends in ${commands.ago(e - now)}" } else { ", expired" }
+            None => ", never ends"
+          }
+        }
         out = "${out}#${r.int("id").map_err(bad)?} ${r.str("name").map_err(bad)?} (${r.str("role").map_err(bad)?}), ${commands.ago(now - r.int("created_ms").map_err(bad)?)} old${state}${if note == "" { "" } else { ": ${note}" }}\n"
       }
       Ok(if out == "" { "no tokens\n" } else { out })

@@ -1,6 +1,8 @@
+use github.com/xo-lang/ambient
 use github.com/xo-lang/xw/server
 use std/http
 use std/json
+use std/sql
 
 /// Mints a token as the owner.
 fn mint(k: Kernel, env: Env, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
@@ -17,7 +19,7 @@ test "the server runs commands as the token's agent, and nothing without one" us
   let l = os.net.listen("127.0.0.1:0")?
   let url = "http://${l.addr()}"
   let stopper = http.stopper()
-  let routes = server.routes(k.commands, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) })
+  let routes = server.routes(k.commands, os.clock, os.env, fn(v: json.Value) -> json.Value ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { k.rt.call_service("auth:check", v) }, server.limits(server.PER_MINUTE))
   let go = fn(token: Str, line: Str) -> (Int, Str) ! Str uses net.dial {
     let r = server.run(os.net, url, token, line.fields())?
     Ok((r.code, r.text))
@@ -68,4 +70,45 @@ test "a token is never sent in the clear, nor the server opened by accident" use
   let bare = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db", disabled: ["auth"])?
   expect(xw(bare, os.env, "own", ["serve"])) == Err("the server needs the auth plugin")
   bare.stop()?
+}
+
+test "a token ends, is renewed, and its end is announced" uses (clock, fs, net, log, env, rand, sync) {
+  let dir = temp(os.fs, os.clock, "expiry")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let role = fn(t: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    match k.rt.call_service("auth:check", ambient.jobj([("token", ambient.jstr(t))])) {
+      Ok(v) => Ok(ambient.get_str(v, "role"))
+      Err(_) => Ok("unknown")
+    }
+  }
+  let days = fn(n: Int) -> () ! Str uses (net.dial, fs, sync) {
+    k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { let _ = tx.exec("UPDATE auth_tokens SET expires_ms = expires_ms - ${n * 86_400_000}, used_ms = used_ms - ${n * 86_400_000}") ?? e => return Err("${e}"); Ok(()) })
+  }
+  let ann = mint(k, os.env, "ann --days 30 laptop")?
+  let ever = mint(k, os.env, "bob --days 0")?
+  let _idle = mint(k, os.env, "eve --days 30")?
+  expect(go("own", "token add x --days -1").is_err()) == true
+  expect((role(ann)?, role(ever)?)) == ("agent", "agent")
+  let l = go("own", "token list")?.lines()
+  expect((l[0].contains("used 0s ago, ends in 29d: laptop") || l[0].contains("used 0s ago, ends in 30d: laptop"), l[1].contains("used 0s ago, never ends"), l[2].contains("not used, ends in"))) == (true, true, true)
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  days(24)?
+  // One that nobody uses may end in silence.
+  let soon = go("lead", "alerts")?
+  expect((soon.contains("token-ending, 0s: token #1 of ann ends in"), soon.lines().len())) == (true, 1)
+  expect(role(ann)?) == "agent"
+  days(7)?
+  expect((role(ann)?, role(ever)?, role("xw_no")?)) == ("expired", "agent", "unknown")
+  expect((go("lead", "alerts")?.contains("token #1 of ann ended"), go("own", "token list")?.contains("expired: laptop"))) == (true, true)
+  expect(go("lead", "token renew 1")) == Err("only an owner manages tokens")
+  expect(go("own", "token renew 1 --days 60")) == Ok("token #1 lasts 60 more days\n")
+  expect((role(ann)?, go("lead", "alerts")?)) == ("agent", "no alerts\n")
+  // A revoked token stays revoked.
+  let _ = go("own", "token revoke 1")?
+  expect(go("own", "token renew 1")) == Err("no token #1, or it is revoked")
+  expect(role(ann)?) == "unknown"
+  expect(go("own", "token renew #2 --days 5").is_ok()) == true
+  k.stop()?
 }

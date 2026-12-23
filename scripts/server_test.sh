@@ -14,7 +14,7 @@ echo '{"owners":["own"]}' > "$XW_CONFIG"
 "$xw" --as own token add boss --role lead > "$t/token"
 
 up() {
-	"$xw" --as own serve --addr "127.0.0.1:$port" >> "$t/server.log" 2>&1 & pid=$!
+	"$xw" --as own serve --per-minute "${rate:-0}" --addr "127.0.0.1:$port" >> "$t/server.log" 2>&1 & pid=$!
 	for _ in $(seq 200); do curl -fs "$url/healthz" > /dev/null 2>&1 && return; sleep 0.02; done
 	echo "FAIL: the server did not start"; tail -3 "$t/server.log"; exit 1
 }
@@ -63,5 +63,16 @@ remote schedule list | grep -q 'far: ok on ann' || { echo "FAIL: a job through t
 
 kill -TERM "$pid"; code=0; wait "$pid" || code=$?; pid=
 [ "$code" = 0 ] || { echo "FAIL: SIGTERM ended the server with $code"; tail -3 "$t/server.log"; exit 1; }
+# One agent that asks without end is told to wait; the others are not. Behind a
+# proxy, strangers at one address do not lock out those at another.
+rate=20; up; many=0
+ask() { curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $1" -H "X-Forwarded-For: $2" -d '{"args":["queue"]}' "$url/v1/run"; }
+for _ in $(seq 14); do ask "$(cat "$t/token")" 192.0.2.1; done | sort | uniq -c | tr -s ' \n' ' ' > "$t/rate"
+[ "$(cat "$t/rate")" = " 10 200 4 429 " ] || { echo "FAIL: calls over the limit:$(cat "$t/rate")"; exit 1; }
+[ "$(ask "$(cat "$t/home/.config/xw/tokens/ann")" 192.0.2.1)" = 200 ] || { echo "FAIL: another agent waits too"; exit 1; }
+for _ in $(seq 40); do ask wrong 192.0.2.7; done | sort | uniq -c | tr -s ' \n' ' ' > "$t/rate"
+grep -qE '^ 3[0-2] 401 ([89]|10) 429 $' "$t/rate" || { echo "FAIL: strangers:$(cat "$t/rate")"; exit 1; }
+[ "$(ask wrong 192.0.2.8)$(ask "$(cat "$t/home/.config/xw/tokens/ann")" 192.0.2.7)" = 401200 ] || { echo "FAIL: strangers lock others out"; exit 1; }
+kill -TERM "$pid"; wait "$pid" || true; pid=
 ! grep -q "$(cat "$t/token")" "$t/server.log" || { echo "FAIL: the token is in the log"; exit 1; }
 echo "ok: server_test"

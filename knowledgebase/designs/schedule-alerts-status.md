@@ -77,6 +77,7 @@ remembers since when. When a check no longer reports a problem, its alert ends.
 | `job-failed` | a job's last run failed; stands until one passes |
 | `job-waiting` | no machine that is up can run a job, or it waits 30 min for a free one |
 | `no-runner` | there are jobs, and no machine was heard of for 10 min |
+| `token-ending` | a token in use ends within a week, or ended this week |
 | `broken-check` | a check itself fails |
 
 - The checks run when someone looks: at most once a minute for a lead's hook,

@@ -65,7 +65,7 @@ pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand]
   let rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)] = ambient.new_ambient_with()
   let bus = events.new_bus(rt, st)?
   let cmds = commands.new_commands(rt)
-  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, env_, bus, cmds), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), jobs.plugin(st, cmds), holds.plugin(st, cmds), claims.plugin(st, cmds), policy.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
+  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, clock_, env_, bus, cmds), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), jobs.plugin(st, cmds), holds.plugin(st, cmds), claims.plugin(st, cmds), policy.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
     if disabled.contains(spec.name) { continue }
     let _ = rt.mount(spec)?
   }
