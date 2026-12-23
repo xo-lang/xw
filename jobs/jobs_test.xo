@@ -1,0 +1,47 @@
+fn run(id: Str, rev: Str, at: Int, code: Int, steps: List[Step], baseline: Bool = false, base: Str = "") -> Row {
+  Row{id: id, kind: "gate", name: id, agent: "", place: "", what: "", rev: rev, base: base, baseline: baseline, queued_ms: at, started_ms: Some(at), ended_ms: Some(at), code: Some(code), note: "", log: "", steps: steps}
+}
+
+fn t(name: Str, ok: Bool) -> Step { Step{step: "unit", check: name, ok: ok} }
+
+test "whose failure it is" {
+  let bad = run("a", "aaaaaaaa1", 10, 1, [t("A", false), t("B", true)])
+  expect(cause(bad, [bad])) == "own"
+  // The same version passed later, whole or test by test; not before.
+  expect(cause(bad, [bad, run("b", "aaaaaaaa1", 20, 0, [])])) == "flake"
+  expect(cause(bad, [bad, run("b", "aaaaaaaa1", 20, 1, [t("A", true), t("B", false)])])) == "flake"
+  expect(cause(bad, [run("b", "aaaaaaaa1", 5, 0, []), bad])) == "own"
+  expect(cause(bad, [bad, run("b", "aaaaaaaa2", 20, 0, [])])) == "own"
+  // One version, cut shorter; a pass of other steps, or of one part, is no pass.
+  expect(cause(bad, [bad, run("b", "aaaaaaaa12", 20, 0, [])])) == "flake"
+  let step = fn(id: Str, at: Int, code: Int, name: Str) -> Row { run(id, "aaaaaaaa1", at, code, [Step{step: name, ok: code == 0}]) }
+  expect(cause(step("a", 10, 1, "build"), [step("b", 20, 0, "docs")])) == "untested"
+  expect(cause(step("a", 10, 1, "build"), [step("b", 20, 0, "build")])) == "flake"
+  var part = step("b", 20, 0, "build")
+  part.what = "part 1 of 4"
+  expect(cause(step("a", 10, 1, "build"), [part])) == "untested"
+  part.code = None
+  expect(cause(part, [])) == "stopped"
+  // The main line failed it before, and its newest word counts.
+  let main = fn(at: Int, ok: Bool) -> Row { run("m${at}", "bbbbbbb${at}", at, if ok { 0 } else { 1 }, [t("A", ok)], baseline: true) }
+  expect(cause(bad, [main(5, false), bad])) == "main"
+  expect(cause(bad, [main(5, false), main(7, true), bad])) == "own"
+  expect(cause(bad, [bad, main(20, false)])) == "own"
+  expect(cause(main(5, false), [])) == "main"
+  // The main line flakes too.
+  expect(cause(main(5, false), [run("m6", "bbbbbbb5", 6, 0, [], baseline: true)])) == "flake"
+  // The version it builds on failed it, seen only later.
+  let on = run("a", "aaaaaaaa1", 10, 1, [t("A", false)], base: "bbbbbbb20")
+  expect(cause(on, [on, main(20, false)])) == "main"
+  expect(cause(run("c", "aaaaaaaa3", 10, 1, [Step{step: "build", ok: false}]), [])) == "untested"
+}
+
+test "time spans" {
+  expect(back("90m")) == Ok(5_400_000)
+  expect(back("7d")) == Ok(604_800_000)
+  expect(back("1d12h")) == Ok(129_600_000)
+  for s in ["", "d", "xd", "2", "-2h", "0m", "400d"] { expect(back(s).is_err()) == true }
+  expect(took(850)) == "850ms"
+  expect(took(185_000)) == "3m05s"
+  expect(took(7_620_000)) == "2h07m"
+}

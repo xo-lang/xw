@@ -10,6 +10,7 @@ use github.com/xo-lang/xw/auth
 use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/decisions
 use github.com/xo-lang/xw/importer
+use github.com/xo-lang/xw/jobs
 use github.com/xo-lang/xw/messages
 use github.com/xo-lang/xw/panel
 use github.com/xo-lang/xw/schedule
@@ -38,7 +39,7 @@ pub struct Config {
 } derive Json
 
 /// Every plugin that is compiled in.
-pub const PLUGINS = ["agents", "alerts", "asks", "auth", "decisions", "http", "import", "messages", "panel", "schedule", "search", "sessions", "status", "tasks"]
+pub const PLUGINS = ["agents", "alerts", "asks", "auth", "decisions", "http", "import", "jobs", "messages", "panel", "schedule", "search", "sessions", "status", "tasks"]
 
 pub struct Kernel {
   pub rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)]
@@ -61,7 +62,7 @@ pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand]
   let rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)] = ambient.new_ambient_with()
   let bus = events.new_bus(rt, st)?
   let cmds = commands.new_commands(rt)
-  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, env_, bus, cmds), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
+  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, env_, bus, cmds), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), jobs.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
     if disabled.contains(spec.name) { continue }
     let _ = rt.mount(spec)?
   }

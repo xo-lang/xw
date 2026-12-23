@@ -10,3 +10,4 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [sessions-and-harnesses.md](sessions-and-harnesses.md): how Claude Code and Hxo tell an agent what is new (Built).
 - [schedule-alerts-status.md](schedule-alerts-status.md): repeated jobs, what is wrong now, and the overview (Built).
 - [panel.md](panel.md): the team's work on a screen, inside Hxo and on its hub (Built).
+- [jobs.md](jobs.md): what ran, how long it waited, and whose failure it is (Built).

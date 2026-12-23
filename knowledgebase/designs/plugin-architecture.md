@@ -3,7 +3,7 @@
 Status: Accepted 2026-12-22 (built on Ambient, everything is a plugin); the
 plugin list is a draft. Built so far: `tasks`, `messages`,
 `auth`, `http`, `agents`, `decisions`, `asks`, `import`, `sessions`,
-`schedule`, `alerts`, `status`, `search` and `panel`
+`schedule`, `jobs`, `alerts`, `status`, `search` and `panel`
 ([the screen](panel.md), which takes the place of `web`).
 
 | Layer | Plugins |

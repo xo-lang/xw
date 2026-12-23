@@ -1,0 +1,43 @@
+test "jobs are reported, waited for, judged and told" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "jobs")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let now = os.clock.now().unix_millis()
+  let min = 60_000
+  // Queued, then started, then ended: three reports make one job.
+  expect(go("ci", """job report --data [{"id":"g1","name":"gate-ann","kind":"gate","agent":"ann","place":"linux","what":"full","rev":"abc1234","queued_ms":${now - 70 * min},"note":"no-slot","tell":true}]""")) == Ok("noted 1\n")
+  expect(go("ann", "status")?.contains("gate gate-ann (linux): waits for 1h10m: no-slot")) == true
+  expect(go("lead", "alerts")?.contains("gate gate-ann (linux) waits for 1h10m: no-slot")) == true
+  let _ = go("ci", """job report --data [{"id":"g1","started_ms":${now - 40 * min}}]""")?
+  expect(go("lead", "alerts")) == Ok("no alerts\n")
+  expect(go("ann", "job list")?.contains("runs for 40m00s, waited 30m00s")) == true
+  expect(go("ann", "inbox")?.contains("gate-ann")) == false
+  let _ = go("ci", """job report --data [{"id":"g1","ended_ms":${now - min},"code":1,"note":"unit-failed","steps":[{"step":"unit","ms":9000,"ok":false,"peak_mb":512},{"step":"unit","check":"TestA","ms":7000,"ok":false},{"step":"unit","check":"TestB","ms":100}]}]""")?
+  expect(go("ann", "inbox")?.contains("your gate gate-ann (linux) FAILED (1) after 39m00s: unit-failed")) == true
+  let show = go("ann", "job show gate-ann")?
+  expect(show.contains("FAILED (1) 1m ago, took 39m00s, waited 30m00s: unit-failed")) == true
+  expect(show.contains("FAILED unit TestA 7s") && !show.contains("TestB")) == true
+  let s = go("ann", "job steps")?
+  expect(s.contains("1 ended, 0 passed, 1 failed (own 1)")) == true
+  expect(s.contains("unit: 1, 9s, 9s, 512 MB") && s.contains("unit TestA: 1, gate-ann")) == true
+  expect(go("ann", "job steps bob")) == Ok("no jobs with steps ended in the last 24h\n")
+  // The same report again changes nothing; a rerun that passes makes it a flake.
+  let _ = go("ci", """job report --data [{"id":"g1","code":1},{"id":"g2","name":"gate-ann","kind":"gate","agent":"ann","place":"linux","what":"full","rev":"abc1234","started_ms":${now - min},"ended_ms":${now - 1000},"code":0,"steps":[{"step":"unit","check":"TestA","ms":5000}]}]""")?
+  expect(go("ann", "job steps")?.contains("2 ended, 1 passed, 1 failed (flake 1)")) == true
+  expect(go("ann", "job usual full")) == Ok("2 runs: median 39m00s, longest 39m00s, ended with 0 1 (newest first)\n")
+  expect(go("ann", "job usual nothing")) == Ok("no earlier run\n")
+  // Gone from the queue: neither a failure nor a run.
+  let _ = go("ci", """job report --data [{"id":"g3","name":"gone","queued_ms":${now - min},"ended_ms":${now}}]""")?
+  expect(go("ann", "job list")?.contains("never started")) == true
+  expect(go("ann", "job list")?.contains("  1 job: 0 not over, 0 failed, waited 1m00s, ran 0ms\n  2 gates: 0 not over, 1 failed")) == true
+  // Runs far longer than the same work ever did.
+  for i in 0..5 { let _ = go("ci", """job report --data [{"id":"f${i}","name":"f","what":"quick","started_ms":${now - 90 * min},"ended_ms":${now - 80 * min},"code":0}]""")? }
+  let _ = go("ci", """job report --data [{"id":"f9","name":"f","what":"quick","agent":"ann","started_ms":${now - 40 * min}}]""")?
+  expect(go("lead", "alerts")?.contains("f runs for 40m; the last 5 like it took at most 10m")) == true
+  // Nobody changes another's report.
+  expect(go("bob", """job report --data [{"id":"g1","code":0}]""")) == Err("g1 was reported by ci, not by bob")
+  expect(go("ci", """job report --data [{"id":"g9"}]""")) == Err("g9: a new job needs a name")
+  expect(go("ci", """job report --data [{"id":"g9","name":"x","agent":"No Such"}]""").is_err()) == true
+  k.stop()?
+}

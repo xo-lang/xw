@@ -1,0 +1,521 @@
+// Jobs: what ran, how long it waited, and why it failed. xw runs none of them.
+// Whoever does (a build script, a CI, a small program that reads their logs)
+// reports each with `xw job report`; agents and leads ask about them here.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY,
+  by TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  agent TEXT NOT NULL DEFAULT '',
+  place TEXT NOT NULL DEFAULT '',
+  what TEXT NOT NULL DEFAULT '',
+  rev TEXT NOT NULL DEFAULT '',
+  base TEXT NOT NULL DEFAULT '',
+  baseline INTEGER NOT NULL DEFAULT 0,
+  queued_ms INTEGER NOT NULL,
+  started_ms INTEGER,
+  ended_ms INTEGER,
+  code INTEGER,
+  note TEXT NOT NULL DEFAULT '',
+  log TEXT NOT NULL DEFAULT '',
+  tell INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX jobs_queued ON jobs (queued_ms);
+CREATE INDEX jobs_ended ON jobs (ended_ms);
+CREATE INDEX jobs_name ON jobs (name, queued_ms);
+CREATE TABLE jobs_steps (
+  job TEXT NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+  step TEXT NOT NULL,
+  name TEXT NOT NULL,
+  ms INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  peak_mb INTEGER NOT NULL
+);
+CREATE INDEX jobs_steps_job ON jobs_steps (job);
+"""
+
+/// Jobs are forgotten after this long.
+const KEEP_MS = 7_776_000_000
+/// The most jobs one report holds, and steps and tests of one job.
+const MAX_REPORT = 200
+const MAX_STEPS = 2_000
+/// An end older than this is no news.
+const NEWS_MS = 7_200_000
+/// Jobs that wait this long for one place are a problem.
+const WAIT_MS = 3_600_000
+/// A job shorter than this never runs too long.
+const LONG_MS = 1_800_000
+/// A job without a report of its end for this long is one that nobody ended.
+const LOST_MS = 86_400_000
+/// How far back a failure is compared with other runs, beside the asked time.
+const COMPARE_MS = 86_400_000
+
+/// A part of a job, or one test (`check`) of that part.
+pub struct Step {
+  pub step: Str
+  pub check: Str = ""
+  pub ms: Int = 0
+  pub ok: Bool = true
+  /// The most memory it held.
+  pub peak_mb: Int = 0
+} derive Json
+
+/// What a reporter knows of a job now. A later report of the same `id` adds to
+/// it: what is empty or missing there stays as it was.
+pub struct Report {
+  pub id: Str
+  pub name: Str = ""
+  /// Like job, lease or gate.
+  pub kind: Str = ""
+  /// Whose job it is.
+  pub agent: Str = ""
+  /// The machine, slot or lane it runs in.
+  pub place: Str = ""
+  /// What it runs, in a word or two ("": all of it). Not the command line, which
+  /// can hold secrets.
+  pub what: Str = ""
+  /// The version it tests, and the version of the main line that one builds on.
+  pub rev: Str = ""
+  pub base: Str = ""
+  /// It tests the main line itself: its failures are nobody's change.
+  pub baseline: Bool = false
+  pub queued_ms: Int = 0
+  pub started_ms: Int? = None
+  pub ended_ms: Int? = None
+  pub code: Int? = None
+  /// Why it waited, failed or never started, in a line.
+  pub note: Str = ""
+  /// Where its output is.
+  pub log: Str = ""
+  /// Tell the agent when it ends.
+  pub tell: Bool = false
+  /// All of them at once, in the report that has them.
+  pub steps: List[Step] = []
+} derive Json
+
+pub struct Row {
+  pub id: Str
+  pub kind: Str
+  pub name: Str
+  pub agent: Str
+  pub place: Str
+  pub what: Str
+  pub rev: Str
+  pub base: Str
+  pub baseline: Bool
+  pub queued_ms: Int
+  pub started_ms: Int?
+  pub ended_ms: Int?
+  pub code: Int?
+  pub note: Str
+  pub log: Str
+  pub steps: List[Step] = []
+  /// Of a failed job with steps: see cause().
+  pub cause: Str = ""
+} derive Json
+
+fn db_err(e: sql.SqlErr) -> Str { "jobs: ${e}" }
+
+/// The `jobs` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "jobs",
+    contract: Some(ambient.PluginContract{
+      provides: ["cmd:job", "inbox:jobs", "check:jobs", "status:jobs"].map(fn(n) { ambient.ServiceContract{name: n} }),
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("jobs", [("00001_jobs.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("inbox:jobs", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let l = find(st, "agent = ? AND tell = 1 AND ended_ms > ? ORDER BY ended_ms", [sql.str(ambient.get_str(v, "agent")), sql.int(st.now_ms() - NEWS_MS)])?
+        Ok(json.to_value(l.map(fn(r) { commands.Item{key: "job:${r.id}", text: news(r)} })))
+      })
+      let _ = ctx.provide_fn("check:jobs", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st)?)) })
+      let _ = ctx.provide_fn("status:jobs", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        Ok(json.to_value(commands.Section{title: "jobs", lines: open_jobs(st)?.map(fn(r) { line(r, now) })}))
+      })
+      cmds.add(ctx, "job", job_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn job_command() -> cli.Command {
+  let since = fn(d: Str) -> cli.Flag { cli.str_flag("since", "how far back, like 90m, 2h or 7d", default: d) }
+  let kind = cli.str_flag("kind", "only of this kind, like job, lease or gate")
+  let as_json = cli.bool_flag("json", "as JSON")
+  cli.command("job", "what ran, how long it waited, and why it failed", commands: [
+    cli.command("list", "the jobs that run, wait or ended lately, and what they waited for", flags: [since("2h"), kind,
+      cli.str_flag("agent", "only this agent's"),
+      cli.str_flag("place", "only on this machine, slot or lane"),
+      cli.str_flag("name", "only whose name holds this"),
+      cli.bool_flag("failed", "only those that failed"),
+      cli.bool_flag("all", "every job, not only the longest waits"),
+      as_json,
+    ]),
+    cli.command("steps", "the steps and tests of the jobs that ended: time, memory, and what failed", args: [cli.arg("agent", "only this agent's", optional: true)], flags: [since("24h"), kind,
+      cli.str_flag("test", "only tests whose name holds this"),
+      as_json,
+    ]),
+    cli.command("show", "one job with its steps", args: [cli.arg("job", "its id, or its name for the newest")], flags: [as_json]),
+    cli.command("usual", "how long the newest runs of the same work took, for whoever is about to start it", args: [cli.arg("work", "what it runs, or a job's name")], flags: [kind,
+      cli.str_flag("place", "only on this machine, slot or lane"),
+      cli.int_flag("last", "how many of the newest runs", default: 10),
+      as_json,
+    ]),
+    cli.command("report", "what whoever runs jobs calls, with one or more as JSON", flags: [cli.str_flag("data", "a list of jobs", required: true)]),
+  ])
+}
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  let a = c.args
+  match c.sub {
+    "report" => {
+      let l = json.decode[List[Report]](a.str("data").bytes()) ?? e => return Err("--data: ${e}")
+      report(st, c.who, l)?
+      Ok("noted ${l.len()}\n")
+    }
+    "show" => {
+      let j = a.arg("job")
+      let r = find(st, "id = ?1 OR name = ?1 ORDER BY id = ?1 DESC, queued_ms DESC LIMIT 1", [sql.str(j)])?.first() ?? return Err("no job '${j}'")
+      let full = with_steps(st, [r])?[0]
+      if a.bool("json") { return Ok(json.encode(full).to_str_lossy() + "\n") }
+      var out = "${line(full, now)}\n"
+      for (k, v) in [("id", full.id), ("runs", full.what), ("version", full.rev), ("on", full.base), ("log", full.log)] { if v != "" { out += "  ${k}: ${v}\n" } }
+      for s in full.steps.filter(fn(s) { s.check == "" || !s.ok }) { out += "  ${if s.ok { "ok" } else { "FAILED" }} ${s.step}${if s.check != "" { " ${s.check}" } else { "" }} ${took(s.ms)}${peak(s.peak_mb)}\n" }
+      Ok(out)
+    }
+    "usual" => {
+      let u = usual(st, a.arg("work"), a.str("kind"), a.str("place"), a.int("last"))?
+      if a.bool("json") { return Ok(json.encode(u).to_str_lossy() + "\n") }
+      if u.runs == 0 { return Ok("no earlier run\n") }
+      Ok("${u.runs} runs: median ${took(u.median_ms)}, longest ${took(u.longest_ms)}, ended with ${u.codes.map(fn(c) { "${c}" }).join(" ")} (newest first)\n")
+    }
+    "list" => {
+      let from = now - back(a.str("since"))?
+      var l = find(st, "queued_ms > ?1 OR started_ms > ?1 OR ended_ms > ?1 OR (ended_ms IS NULL AND queued_ms > ?2) ORDER BY queued_ms", [sql.int(from), sql.int(now - LOST_MS)])?
+      l = l.filter(fn(r) { is(a.str("kind"), r.kind) && is(a.str("agent"), r.agent) && is(a.str("place"), r.place) && r.name.contains(a.str("name")) && (!a.bool("failed") || failed(r)) })
+      if a.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
+      Ok(listing(l, now, a.str("since"), a.bool("all") || a.bool("failed")))
+    }
+    _ => {
+      let from = now - back(a.str("since"))?
+      // Older ones too: whether a test failed before says whose failure it is.
+      let all = with_steps(st, find(st, "ended_ms > ? ORDER BY ended_ms", [sql.int(from - COMPARE_MS)])?)?
+      // A gate that was stopped has no steps, but the others of its kind do.
+      var kinds: List[Str] = []
+      for r in all { if !r.steps.is_empty() && !kinds.contains(r.kind) { kinds.push(r.kind) } }
+      var l: List[Row] = []
+      for r in all {
+        if (r.ended_ms ?? 0) <= from || !is(a.str("kind"), r.kind) || !is(a.arg_opt("agent") ?? "", r.agent) || (a.str("kind") == "" && !kinds.contains(r.kind)) { continue }
+        var x = r
+        if failed(r) { x.cause = cause(r, all) }
+        l.push(x)
+      }
+      if a.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
+      Ok(steps(l, a.str("since"), a.str("test")))
+    }
+  }
+}
+
+/// The newest runs of the same work.
+pub struct Usual {
+  pub runs: Int
+  pub median_ms: Int
+  pub longest_ms: Int
+  /// How each ended, the newest first.
+  pub codes: List[Int]
+} derive Json
+
+fn usual(st: store.Store, work: Str, kind: Str, place: Str, last: Int) -> Usual ! Str uses (net.dial, fs, clock) {
+  let l = find(st, "(what = ?1 OR name = ?1) AND started_ms IS NOT NULL AND ended_ms > ?2 AND (?3 = '' OR kind = ?3) AND (?4 = '' OR place = ?4) ORDER BY ended_ms DESC LIMIT ?5", [sql.str(work), sql.int(st.now_ms() - KEEP_MS), sql.str(kind), sql.str(place), sql.int(last.max(1))])?
+  let t = l.map(fn(r) { run_of(r, 0) }).sort()
+  // The upper of two middle ones, as a guess should rather be too long.
+  Ok(Usual{runs: l.len(), median_ms: t.get(t.len() / 2) ?? 0, longest_ms: t.last() ?? 0, codes: l.map(fn(r) { r.code ?? -1 })})
+}
+
+fn is(want: Str, have: Str) -> Bool { want == "" || want == have }
+
+fn failed(r: Row) -> Bool { r.ended_ms.is_some() && r.started_ms.is_some() && r.code != Some(0) }
+
+/// "90m", "2h", "7d" or "1d12h" in milliseconds.
+pub fn back(s: Str) -> Int ! Str {
+  let bad = "'${s}' is not a time span like 90m, 2h or 7d"
+  let (days, rest) = match s.find("d") {
+    Some(i) => ((Int.parse(s[..i]) ?? { return Err(bad) }), s[i + 1..])
+    None => (0, s)
+  }
+  let d = if rest == "" && s != "" { 0 } else { (Duration.parse(rest) ?? _ => return Err(bad)).millis() }
+  let ms = days * 86_400_000 + d
+  if ms <= 0 || ms > KEEP_MS { Err("${bad}, of at most ${KEEP_MS / 86_400_000} days") } else { Ok(ms) }
+}
+
+fn report(st: store.Store, by: Str, l: List[Report]) -> () ! Str uses (net.dial, fs, clock, sync) {
+  if l.len() > MAX_REPORT { return Err("at most ${MAX_REPORT} jobs in one report") }
+  for r in l {
+    if r.id == "" || r.id.len() > 200 { return Err("a job needs an id of at most 200 bytes") }
+    if r.agent != "" && !commands.is_agent_name(r.agent) { return Err("${r.id}: '${r.agent}' is not an agent name") }
+    if r.steps.len() > MAX_STEPS { return Err("${r.id}: more than ${MAX_STEPS} steps and tests") }
+  }
+  let now = st.now_ms()
+  st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("DELETE FROM jobs WHERE queued_ms < ?", [sql.int(now - KEEP_MS)]).map_err(db_err)?
+    for r in l {
+      let old = tx.query("SELECT by, name FROM jobs WHERE id = ?", [sql.str(r.id)]).map_err(db_err)?.first()
+      match old {
+        Some(o) => if o.str("by").map_err(db_err)? != by { return Err("${r.id} was reported by ${o.str("by").map_err(db_err)?}, not by ${by}") }
+        None => if r.name == "" { return Err("${r.id}: a new job needs a name") }
+      }
+      let opt = fn(v: Int?) -> sql.SqlValue { v.map(sql.int) ?? sql.null() }
+      let queued = if r.queued_ms > 0 { r.queued_ms } else { r.started_ms ?? r.ended_ms ?? now }
+      let _ = tx.exec("INSERT INTO jobs (id, by, name, kind, agent, place, what, rev, base, baseline, queued_ms, started_ms, ended_ms, code, note, log, tell) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) ON CONFLICT DO UPDATE SET name = coalesce(nullif(?3, ''), name), kind = coalesce(nullif(?4, ''), kind), agent = coalesce(nullif(?5, ''), agent), place = coalesce(nullif(?6, ''), place), what = coalesce(nullif(?7, ''), what), rev = coalesce(nullif(?8, ''), rev), base = coalesce(nullif(?9, ''), base), baseline = max(baseline, ?10), queued_ms = CASE WHEN ?18 THEN ?11 ELSE queued_ms END, started_ms = coalesce(?12, started_ms), ended_ms = coalesce(?13, ended_ms), code = coalesce(?14, code), note = coalesce(nullif(?15, ''), note), log = coalesce(nullif(?16, ''), log), tell = max(tell, ?17)", [
+        sql.str(r.id), sql.str(by), sql.str(commands.clip(r.name, 200)), sql.str(commands.clip(r.kind, 40)), sql.str(r.agent), sql.str(commands.clip(r.place, 100)), sql.str(commands.clip(r.what, 200)),
+        sql.str(commands.clip(r.rev, 64)), sql.str(commands.clip(r.base, 64)), sql.int(if r.baseline { 1 } else { 0 }), sql.int(queued), opt(r.started_ms), opt(r.ended_ms), opt(r.code),
+        sql.str(commands.clip(r.note, 300)), sql.str(commands.clip(r.log, 300)), sql.int(if r.tell { 1 } else { 0 }), sql.int(if r.queued_ms > 0 { 1 } else { 0 }),
+      ]).map_err(db_err)?
+      if r.steps.is_empty() { continue }
+      let _ = tx.exec("DELETE FROM jobs_steps WHERE job = ?", [sql.str(r.id)]).map_err(db_err)?
+      for s in r.steps {
+        let _ = tx.exec("INSERT INTO jobs_steps (job, step, name, ms, ok, peak_mb) VALUES (?, ?, ?, ?, ?, ?)", [sql.str(r.id), sql.str(commands.clip(s.step, 100)), sql.str(commands.clip(s.check, 200)), sql.int(s.ms), sql.int(if s.ok { 1 } else { 0 }), sql.int(s.peak_mb)]).map_err(db_err)?
+      }
+    }
+    Ok(())
+  })
+}
+
+fn find(st: store.Store, where_: Str, args: List[sql.SqlValue]) -> List[Row] ! Str uses (net.dial, fs) {
+  var out: List[Row] = []
+  for r in st.query("SELECT * FROM jobs WHERE ${where_}", args)? { out.push(read(r).map_err(db_err)?) }
+  Ok(out)
+}
+
+fn read(r: sql.Row) -> Row ! sql.SqlErr {
+  Ok(Row{
+    id: r.str("id")?,
+    kind: r.str("kind")?,
+    name: r.str("name")?,
+    agent: r.str("agent")?,
+    place: r.str("place")?,
+    what: r.str("what")?,
+    rev: r.str("rev")?,
+    base: r.str("base")?,
+    baseline: r.int("baseline")? != 0,
+    queued_ms: r.int("queued_ms")?,
+    started_ms: r.int_opt("started_ms")?,
+    ended_ms: r.int_opt("ended_ms")?,
+    code: r.int_opt("code")?,
+    note: r.str("note")?,
+    log: r.str("log")?,
+  })
+}
+
+fn with_steps(st: store.Store, l: List[Row]) -> List[Row] ! Str uses (net.dial, fs) {
+  if l.is_empty() { return Ok(l) }
+  let from = l.map(fn(r) { r.queued_ms }).min() ?? 0
+  var of: Map[Str, List[Step]] = {}
+  // One query, not one a job.
+  for r in st.query("SELECT s.* FROM jobs_steps s JOIN jobs j ON j.id = s.job WHERE j.queued_ms >= ? ORDER BY s.rowid", [sql.int(from)])? {
+    let s = Step{step: r.str("step").map_err(db_err)?, check: r.str("name").map_err(db_err)?, ms: r.int("ms").map_err(db_err)?, ok: r.int("ok").map_err(db_err)? != 0, peak_mb: r.int("peak_mb").map_err(db_err)?}
+    let id = r.str("job").map_err(db_err)?
+    var have = of.remove(id) ?? []
+    have.push(s)
+    of[id] = have
+  }
+  Ok(l.map(fn(r) {
+    var x = r
+    x.steps = of.get(r.id) ?? []
+    x
+  }))
+}
+
+fn bad_tests(r: Row) -> List[Str] { r.steps.filter(fn(s) { !s.ok && s.check != "" }).map(fn(s) { s.check }) }
+
+/// Two names of one version, which can be cut to different lengths.
+fn same(a: Str, b: Str) -> Bool { a.len().min(b.len()) >= 7 && (a.starts_with(b) || b.starts_with(a)) }
+
+/// Whether `x` ran all that `r` ran.
+fn covers(x: Row, r: Row) -> Bool {
+  (x.what == r.what || x.what == "") && r.steps.all(fn(s) { s.check != "" || x.steps.any(fn(y) { y.step == s.step }) })
+}
+
+/// Whose failure it is: "stopped" when nobody knows how it ended; "flake" when
+/// the same version passed all of it later, or each of its failing tests did;
+/// "main" when it tests the main line, or each test failed there before it and
+/// not passed there since; "untested" when no test is named; else "own", the
+/// change's.
+pub fn cause(r: Row, all: List[Row]) -> Str {
+  if r.code.is_none() { return "stopped" }
+  let bad = bad_tests(r)
+  let at = r.ended_ms ?? 0
+  let again = all.filter(fn(x) { x.kind == r.kind && same(x.rev, r.rev) && (x.ended_ms ?? 0) > at })
+  // A pass of other steps says nothing about this one.
+  if again.any(fn(x) { x.code == Some(0) && covers(x, r) }) { return "flake" }
+  let passed = fn(x: Row, t: Str) -> Bool { x.steps.any(fn(s) { s.check == t && s.ok }) }
+  if !bad.is_empty() && bad.all(fn(t) { again.any(fn(x) { passed(x, t) }) }) { return "flake" }
+  if r.baseline { return "main" }
+  if bad.is_empty() { return "untested" }
+  let main = all.filter(fn(x) { x.baseline && ((x.ended_ms ?? 0) <= at || same(x.rev, r.base)) })
+  let red = fn(t: Str) -> Bool {
+    // The newest word of the main line on this test.
+    let l = main.filter(fn(x) { x.steps.any(fn(s) { s.check == t }) })
+    match l.last() {
+      Some(x) => !passed(x, t)
+      None => false
+    }
+  }
+  if bad.all(red) { "main" } else { "own" }
+}
+
+fn open_jobs(st: store.Store) -> List[Row] ! Str uses (net.dial, fs, clock) { find(st, "ended_ms IS NULL AND queued_ms > ? ORDER BY queued_ms", [sql.int(st.now_ms() - LOST_MS)]) }
+
+fn problems(st: store.Store) -> List[commands.Problem] ! Str uses (net.dial, fs, clock) {
+  let now = st.now_ms()
+  var out: List[commands.Problem] = []
+  let open = open_jobs(st)?
+  // One for a place, not one a job: what blocks them is the same.
+  for (k, x) in groups(open.filter(fn(r) { r.started_ms.is_none() && now - r.queued_ms >= WAIT_MS }), fn(r) { "${r.kind}:${r.place}" }) {
+    let r = x[0]
+    out.push(commands.Problem{key: "wait:${k}", kind: "job-queued", agent: "", text: "${title(r)} waits for ${commands.ago(now - r.queued_ms)}${because(r)}${if x.len() > 1 { " (and ${x.len() - 1} more there)" } else { "" }}"})
+  }
+  for r in open {
+    match r.started_ms {
+      None => {}
+      Some(s) => {
+        // Far beyond what the same work took before: it may hang.
+        let past = st.query("SELECT max(t) AS t, count(*) AS n FROM (SELECT ended_ms - started_ms AS t FROM jobs WHERE kind = ? AND what = ? AND what <> '' AND place = ? AND ended_ms IS NOT NULL AND started_ms IS NOT NULL ORDER BY ended_ms DESC LIMIT 30)", [sql.str(r.kind), sql.str(r.what), sql.str(r.place)])?
+        let p = past.first() ?? continue
+        let usual = p.int_opt("t").map_err(db_err)? ?? 0
+        if p.int("n").map_err(db_err)? < 5 || now - s < 2 * usual || now - s < LONG_MS { continue }
+        out.push(commands.Problem{key: "long:${r.id}", kind: "job-long", agent: r.agent, text: "${title(r)} runs for ${commands.ago(now - s)}; the last ${p.int("n").map_err(db_err)?} like it took at most ${commands.ago(usual)}"})
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn because(r: Row) -> Str { if r.note != "" { ": ${r.note}" } else { "" } }
+
+fn title(r: Row) -> Str { "${if r.kind != "" { "${r.kind} " } else { "" }}${r.name}${if r.place != "" { " (${r.place})" } else { "" }}" }
+
+fn line(r: Row, now: Int) -> Str {
+  let waited = fn(s: Int) -> Str { if s - r.queued_ms >= 1000 { ", waited ${took(s - r.queued_ms)}" } else { "" } }
+  match (r.started_ms, r.ended_ms) {
+    (None, None) => "${title(r)}: waits for ${took(now - r.queued_ms)}${because(r)}"
+    (Some(s), None) => "${title(r)}: runs for ${took(now - s)}${waited(s)}"
+    (Some(s), Some(e)) => "${title(r)}: ${if r.code == Some(0) { "ok" } else { "FAILED${r.code.map(fn(c) { " (${c})" }) ?? ""}" }} ${commands.ago(now - e)} ago, took ${took(e - s)}${waited(s)}${because(r)}"
+    (None, Some(e)) => "${title(r)}: never started, gone ${commands.ago(now - e)} ago after ${took(e - r.queued_ms)}${because(r)}"
+  }
+}
+
+fn news(r: Row) -> Str {
+  let t = r.started_ms.map(fn(s) { " after ${took((r.ended_ms ?? s) - s)}" }) ?? ""
+  let how = if r.started_ms.is_none() { "never started" } else if r.code == Some(0) { "passed" } else { "FAILED${r.code.map(fn(c) { " (${c})" }) ?? ""}" }
+  "your ${title(r)} ${how}${t}${because(r)}${if r.code != Some(0) { "\n  (xw job show ${r.id}${if r.log != "" { "; log ${r.log}" } else { "" }})" } else { "" }}"
+}
+
+/// 850ms, 12s, 3m05s, 2h07m.
+pub fn took(ms: Int) -> Str {
+  let two = fn(n: Int) -> Str { if n < 10 { "0${n}" } else { "${n}" } }
+  let s = ms / 1000
+  if ms < 1000 { "${ms.max(0)}ms" } else if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m${two(s % 60)}s" } else { "${s / 3600}h${two(s % 3600 / 60)}m" }
+}
+
+fn peak(mb: Int) -> Str { if mb > 0 { ", ${mb} MB" } else { "" } }
+
+fn wait_of(r: Row, now: Int) -> Int { (r.started_ms ?? r.ended_ms ?? now) - r.queued_ms }
+
+fn run_of(r: Row, now: Int) -> Int { r.started_ms.map(fn(s) { (r.ended_ms ?? now) - s }) ?? 0 }
+
+fn top[T](l: List[T], n: Int) -> List[T] { l[..n.min(l.len())] }
+
+/// The parts of `l` by a name, in the order they first come.
+fn groups[T](l: List[T], key: fn(T) -> Str) -> List[(Str, List[T])] {
+  var at: Map[Str, List[T]] = {}
+  var order: List[Str] = []
+  for x in l {
+    let k = key(x)
+    var have = match at.remove(k) {
+      Some(h) => h
+      None => {
+        order.push(k)
+        []
+      }
+    }
+    have.push(x)
+    at[k] = have
+  }
+  order.map(fn(k) { (k, at.get(k) ?? []) })
+}
+
+fn listing(l: List[Row], now: Int, since: Str, all: Bool) -> Str {
+  if l.is_empty() { return "no jobs in the last ${since}\n" }
+  let sum = fn(x: List[Row], f: fn(Row, Int) -> Int) -> Int { x.map(fn(r) { f(r, now) }).fold(0, fn(a, b) { a + b }) }
+  let open = l.filter(fn(r) { r.ended_ms.is_none() })
+  var out = "the last ${since}:\n"
+  // One kind can hold another (a gate runs in a lease), so there is no sum of all.
+  for (k, x) in groups(l, fn(r) { r.kind }).sort_by(fn(g) { g.0 }) {
+    out += "  ${x.len()} ${if k == "" { "job" } else { k }}${if x.len() == 1 { "" } else { "s" }}: ${x.filter(fn(r) { r.ended_ms.is_none() }).len()} not over, ${x.filter(failed).len()} failed, waited ${took(sum(x, wait_of))}, ran ${took(sum(x, run_of))}\n"
+  }
+  if !open.is_empty() {
+    out += "now:\n"
+    for r in open { out += "  ${line(r, now)}\n" }
+  }
+  out += "by place (jobs, waited, ran):\n"
+  for (k, x) in groups(l, fn(r) { "${r.kind} ${if r.started_ms.is_none() && r.ended_ms.is_some() { "never started" } else { r.place }}".trim() }).sort_by(fn(g) { -sum(g.1, wait_of) }) {
+    out += "  ${k}: ${x.len()}, ${took(sum(x, wait_of))}, ${took(sum(x, run_of))}\n"
+  }
+  let over = l.filter(fn(r) { r.ended_ms.is_some() })
+  let shown = if all { over } else { top(over.filter(fn(r) { wait_of(r, now) >= 1000 }).sort_by(fn(r) { -wait_of(r, now) }), 12) }
+  if !shown.is_empty() { out += if all { "ended:\n" } else { "longest waits (--all for every job):\n" } }
+  for r in shown { out += "  ${line(r, now)}\n" }
+  out
+}
+
+struct Seen {
+  row: Row
+  step: Step
+}
+
+fn steps(l: List[Row], since: Str, only: Str) -> Str {
+  if l.is_empty() { return "no jobs with steps ended in the last ${since}\n" }
+  let bad = l.filter(failed)
+  var out = "the last ${since}: ${l.len()} ended, ${l.len() - bad.len()} passed, ${bad.len()} failed${if bad.is_empty() { "" } else { " (${groups(bad, fn(r) { r.cause }).map(fn(g) { "${g.0} ${g.1.len()}" }).join(", ")})" }}\n"
+  for r in bad { out += "  ${r.cause}: ${title(r)}${because(r)}${bad_tests(r).first().map(fn(t) { ": ${t}" }) ?? ""}\n" }
+  var parts: List[Seen] = []
+  var tests: List[Seen] = []
+  for r in l { for s in r.steps { if s.check == "" { parts.push(Seen{row: r, step: s}) } else if s.check.contains(only) { tests.push(Seen{row: r, step: s}) } } }
+  let times = fn(x: List[Seen]) -> List[Int] { x.map(fn(s) { s.step.ms }).sort() }
+  if only == "" && !parts.is_empty() {
+    out += "steps (runs, median, longest, most memory):\n"
+    for (k, x) in groups(parts, fn(s) { s.step.step }).sort_by(fn(g) { -times(g.1).fold(0, fn(a, b) { a + b }) }) {
+      let t = times(x)
+      let mb = x.map(fn(s) { s.step.peak_mb }).max() ?? 0
+      // Not every step says how long it took.
+      if t[t.len() - 1] == 0 && mb == 0 { continue }
+      out += "  ${k}: ${t.len()}${if t[t.len() - 1] == 0 { "" } else { ", ${took(t[(t.len() - 1) / 2])}, ${took(t[t.len() - 1])}" }}${peak(mb)}\n"
+    }
+  }
+  if !tests.is_empty() {
+    let by = groups(tests, fn(s) { "${s.step.step} ${s.step.check}" })
+    out += "slowest tests (runs, median, longest):\n"
+    for (k, x) in top(by.sort_by(fn(g) { -(times(g.1).last() ?? 0) }), if only == "" { 10 } else { 40 }) {
+      let t = times(x)
+      out += "  ${k}: ${t.len()}, ${took(t[(t.len() - 1) / 2])}, ${took(t[t.len() - 1])}\n"
+    }
+    let red = by.map(fn(g) { (g.0, g.1.filter(fn(s) { !s.step.ok })) }).filter(fn(g) { !g.1.is_empty() })
+    if !red.is_empty() {
+      out += "failing tests (times, newest job):\n"
+      for (k, x) in top(red.sort_by(fn(g) { -g.1.len() }), 20) { out += "  ${k}: ${x.len()}, ${x[x.len() - 1].row.name}\n" }
+    }
+  }
+  out
+}
