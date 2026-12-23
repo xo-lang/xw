@@ -33,3 +33,19 @@ keeps running until this one is proven.
    sends each command to the right system. Left in the old one: holds, claims
    and their alerts, news of ended jobs, and what scripts ask before a run
    (estimates, checks, plans). To build: `claims`, `policy`, `notify`.
+7. A scan of the whole history for secrets and private names, a security
+   review of login, tokens and the web UI, a license, then public.
+8. The old repository is archived, not deleted.
+
+## Reusing code from the old private repository
+
+Decided by the owner, 2026-12-22: allowed, as long as nothing sensitive is
+in it. For each file or function brought over:
+
+1. Read it whole before it is added here.
+2. Leave behind anything about one organization: hosts, addresses, accounts,
+   paths, agent names, internal tools and task numbers, in code, comments,
+   tests and sample data. What a plugin needs of these is configuration.
+3. Run `scripts/leakcheck.sh` before the commit
+   ([how it works](../infrastructure/leak-check.md)). History counts: what
+   was committed once is published later.
