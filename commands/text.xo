@@ -67,14 +67,15 @@ pub struct Hit {
   /// Its number, with its state in brackets.
   pub ref_: Str
   pub text: Str
-  /// RFC 3339, UTC: when it last changed.
+  /// RFC 3339, UTC, in whole seconds (some readers take no other fractions
+  /// than 3 or 6 digits): when it last changed.
   pub at: Str
 } derive Json
 
 /// The hits of a query that answers ref_, text and at_ms.
 pub fn hits(src: Str, rs: List[sql.Row]) -> List[Hit] ! sql.SqlErr {
   var out: List[Hit] = []
-  for r in rs { out.push(Hit{src: src, ref_: r.str("ref_")?, text: r.str("text")?, at: time.format(Time.from_unix_millis(r.int("at_ms")?), time.utc(), time.RFC3339)}) }
+  for r in rs { out.push(Hit{src: src, ref_: r.str("ref_")?, text: r.str("text")?, at: time.format(Time.from_unix_millis(r.int("at_ms")? / 1000 * 1000), time.utc(), time.RFC3339)}) }
   Ok(out)
 }
 

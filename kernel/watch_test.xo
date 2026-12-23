@@ -281,6 +281,7 @@ test "search finds every word, in any plugin's things" uses (clock, fs, net, log
   expect(go("bob", "search 100__sure")) == Ok("nothing found\n")
   expect(go("bob", "search nothing --json")) == Ok("[]\n")
   let hit = json.decode[List[commands.Hit]](go("bob", "search o/r#12 --json")?.bytes()) ?? e => return Err("${e}")
+  expect((hit[0].at.len(), hit[0].at.ends_with("Z"))) == (20, true)
   expect((hit[0].src, hit[0].ref_, hit[0].at.ends_with("Z"))) == ("task", "#1 [done] ann", true)
   k.stop()?
 }
