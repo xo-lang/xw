@@ -1,13 +1,16 @@
 // Which agent a session is: XW_AS, or what `xw register` noted for it. So a
 // session that already runs can take a name without a restart.
 use std/json
+use std/path
 
 /// What is known of a registered session.
 pub struct Bound {
   pub agent: Str
-  /// The Crosswalk terminal it runs in, or "": how an idle agy session is told
-  /// that something came.
-  pub crosswalk: Str = ""
+  /// agy only: where the process that holds the conversation listens on this
+  /// machine, and what it wants to see. Only the commands an agent runs know
+  /// them. They end with that process.
+  pub address: Str = ""
+  pub token: Str = ""
 } derive Json
 
 pub struct Session {
@@ -44,10 +47,35 @@ pub fn name_here(os: Os, home: Str) -> Str uses (env, fs) {
 }
 
 fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
-  // Started from a Claude session, its terminal is that one's.
-  let own = s.harness != "agy" || os.env.get("CLAUDE_CODE_SESSION_ID").is_none()
-  let cw = os.env.get("CROSSWALK_SESSION") ?? ""
-  let b = Bound{agent: agent, crosswalk: if own && is_id(cw) { cw } else { "" }}
-  os.fs.create_dir_all("${home}/.local/state/xw/sessions").map_err(fn(e) { "${e}" })?
-  os.fs.write(bind_file(home, s.id), json.encode(b)).map_err(fn(e) { "${e}" })
+  var b = Bound{agent: agent}
+  // Only of the session it runs in: another's would take its messages here.
+  if s.harness == "agy" && session_here(os.env).map(fn(h) { h.id }) == Some(s.id) {
+    let at = os.env.get("ANTIGRAVITY_LS_ADDRESS") ?? ""
+    if is_local(at) { b = Bound{agent: agent, address: at, token: os.env.get("ANTIGRAVITY_CSRF_TOKEN") ?? ""} }
+  }
+  let file = bind_file(home, s.id)
+  if let Some(old) = bound(os.fs, home, s.id) {
+    if old.agent == b.agent && old.address == b.address && old.token == b.token { return Ok(()) }
+  }
+  os.fs.create_dir_all(path.dir(file)).map_err(fn(e) { "${e}" })?
+  // A temporary file is only its owner's to read, and stays so when renamed.
+  let new = os.fs.create_temp(path.dir(file), "new-").map_err(fn(e) { "${e}" })?
+  os.fs.write(new, json.encode(b)).map_err(fn(e) { "${e}" })?
+  os.fs.rename(new, file).map_err(fn(e) { "${e}" })
+}
+
+/// HOST:PORT on this machine.
+pub fn is_local(address: Str) -> Bool {
+  let i = address.find(":") ?? return false
+  let (host, port) = (address[..i], address[i + 1..])
+  ["127.0.0.1", "localhost"].contains(host) && port != "" && port.runes().all(fn(c) { c >= '0' && c <= '9' })
+}
+
+/// Notes again where an agy session listens, for its process may be a new one:
+/// each xw command that its agent runs does this.
+pub fn refresh(os: Os, home: Str) uses (env, fs) {
+  let s = session_here(os.env) ?? return
+  if s.harness != "agy" || !is_local(os.env.get("ANTIGRAVITY_LS_ADDRESS") ?? "") { return }
+  let b = bound(os.fs, home, s.id) ?? return
+  bind(os, home, s, b.agent).ignore_err("the command matters more")
 }

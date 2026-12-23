@@ -1,6 +1,7 @@
 #!/bin/bash
 # Sessions that take a name while they run, and idle ones that are told of
-# news: Claude Code by its socket, Hxo by its mailbox, agy by its terminal.
+# news: Claude Code by its socket, Hxo by its mailbox, agy by
+# the process that holds the conversation.
 # All three are stand-ins; no real session is touched.
 #
 #   scripts/wake_test.sh [XW]     (default bin/xw; needs sqlite3 and python3)
@@ -8,8 +9,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 xw=$PWD/${1:-bin/xw}; t=$(mktemp -d /tmp/xwwake.XXXXXX); pids=()
 trap 'for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$t"' EXIT
-export HOME=$t/home XW_DB=$t/xw.db XW_CONFIG=$t/config.json CROSSWALK_ENDPOINT=$t/endpoint.json
-unset XW_AS XW_SERVER XW_TOKEN CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID HXO_SESSION_ID CROSSWALK_SESSION || true
+export HOME=$t/home XW_DB=$t/xw.db XW_CONFIG=$t/config.json
+unset XW_AS XW_SERVER XW_TOKEN CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID HXO_SESSION_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN || true
 mkdir -p "$HOME/.claude/sessions" "$HOME/.hxo/active"; echo '{"leads":["lead"]}' > "$XW_CONFIG"
 fail() { echo "FAIL: $*"; tail -5 "$t/wake.log" 2>/dev/null || true; exit 1; }
 wait_for() { for _ in $(seq 100); do eval "$2" && return; sleep 0.1; done; fail "$1"; }
@@ -23,10 +24,11 @@ CLAUDE_CODE_SESSION_ID=c1 "$xw" register ann | grep -q 'claude session is ann no
 CLAUDE_CODE_SESSION_ID=c1 "$xw" msg send hal hi > /dev/null
 "$xw" --as hal msg inbox | grep -q 'ann' || fail "a registered session does not speak as its agent"
 CLAUDE_CODE_SESSION_ID=c1 "$xw" --as gem msg send hal hi > /dev/null || fail "--as in a registered session"
-# agy started from a Claude session must not take that one's terminal.
-CLAUDE_CODE_SESSION_ID=c1 CROSSWALK_SESSION=t1 ANTIGRAVITY_CONVERSATION_ID=g0 "$xw" register gem > /dev/null
-grep -q t1 "$HOME/.local/state/xw/sessions/g0.json" && fail "an inherited terminal was noted"
-CROSSWALK_SESSION=t1 ANTIGRAVITY_CONVERSATION_ID=g1 "$xw" register gem > /dev/null
+note=$HOME/.local/state/xw/sessions/g1.json
+ANTIGRAVITY_CONVERSATION_ID=g1 "$xw" register gem > /dev/null
+# An address elsewhere is not noted: the token would go there.
+ANTIGRAVITY_CONVERSATION_ID=g1 ANTIGRAVITY_LS_ADDRESS=example.com:80 ANTIGRAVITY_CSRF_TOKEN=tok "$xw" msg inbox > /dev/null
+grep -q 'example\|tok"' "$note" && fail "noted an address that is not of this machine"
 
 hook() { case $1 in
 	claude) echo '{"hook_event_name":"'$2'","session_id":"c1"}' | "$xw" hook-run claude ;;
@@ -48,20 +50,17 @@ def claude():
 threading.Thread(target=claude, daemon=True).start()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def answer(self, body):
-        ok = self.headers.get("X-Crosswalk-Token") == "tok"
-        self.send_response(200 if ok else 403); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-    def do_GET(self): self.answer(json.dumps({"status": open(t + "/terminal").read().strip(), "running": True, "idle_seconds": 9.5}).encode())
     def do_POST(self):
-        b = self.rfile.read(int(self.headers["Content-Length"]))
-        open(t + "/typed", "a").write(self.path + " " + json.loads(b)["text"].replace("\r", "ENTER") + "\n"); self.answer(b"{}")
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        ok = self.headers.get("x-codeium-csrf-token") == "tok" and self.path.endswith("LanguageServerService/SendUserCascadeMessage")
+        if ok: open(t + "/agy", "a").write(b["cascadeId"] + " " + b["items"][0]["text"] + "\n")
+        self.send_response(200 if ok else 401); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
 h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-open(t + "/endpoint.json", "w").write(json.dumps({"url": "http://127.0.0.1:%d" % h.server_port, "token": "tok"}))
+open(t + "/port", "w").write(str(h.server_port))
 h.serve_forever()
 P
-echo working > "$t/terminal"
 python3 "$t/stand-ins.py" "$t" & pids+=($!)
-wait_for "the stand-ins" '[ -s "$t/endpoint.json" ]'
+wait_for "the stand-ins" '[ -s "$t/port" ]'
 echo '{"sessionId":"c1","peerProtocol":1,"messagingSocketPath":"'"$t"'/c.sock"}' > "$HOME/.claude/sessions/1.json"
 echo '{}' > "$HOME/.hxo/active/h1.json"
 
@@ -71,14 +70,15 @@ sleep 1; [ ! -e "$t/claude" ] || fail "a session was woken the moment it stopped
 sqlite3 "$XW_DB" "UPDATE sessions SET seen_ms = seen_ms - 6000"
 wait_for "Claude Code" 'grep -q "new for you, ann" "$t/claude" 2>/dev/null'
 wait_for "Hxo" 'grep -q "new for you, hal" "$HOME/.hxo/mailboxes/h1.jsonl" 2>/dev/null'
-wait_for "a busy terminal is left alone" 'grep -q "its terminal is working" "$t/wake.log"'
-[ ! -e "$t/typed" ] || fail "typed into a busy terminal"
-echo waiting > "$t/terminal"
-wait_for "agy" 'grep -q "^/api/v1/sessions/t1/input ENTER" "$t/typed" 2>/dev/null'
-grep -q 'new for you, gem' "$t/typed" || fail "what was typed: $(cat "$t/typed")"
+wait_for "agy's address is not known" 'grep -q "until its agent runs an xw command" "$t/wake.log"'
+sleep 0.6; [ "$(grep -c "was not told" "$t/wake.log")" -eq 1 ] || fail "the same failure was logged again"
+# Any command its agent runs brings the address.
+ANTIGRAVITY_CONVERSATION_ID=g1 ANTIGRAVITY_LS_ADDRESS=127.0.0.1:$(cat "$t/port") ANTIGRAVITY_CSRF_TOKEN=tok "$xw" queue > /dev/null
+[ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$note")" = 0o600 ] || fail "others can read agy's token"
+wait_for "agy" 'grep -q "^g1 xw: .* new for you, gem" "$t/agy" 2>/dev/null'
 sleep 1
-[ "$(grep -c msg_id "$t/claude")" -eq 1 ] && [ "$(wc -l < "$HOME/.hxo/mailboxes/h1.jsonl")" -eq 1 ] && [ "$(grep -c ENTER "$t/typed")" -eq 1 ] || fail "a session was told twice"
-! grep -q SECRET-NEWS "$t/claude" "$t/typed" "$HOME/.hxo/mailboxes/h1.jsonl" || fail "the news itself was sent, not only that there is some"
+[ "$(grep -c msg_id "$t/claude")" -eq 1 ] && [ "$(wc -l < "$HOME/.hxo/mailboxes/h1.jsonl")" -eq 1 ] && [ "$(wc -l < "$t/agy")" -eq 1 ] || fail "a session was told twice"
+! grep -q SECRET-NEWS "$t/claude" "$t/agy" "$HOME/.hxo/mailboxes/h1.jsonl" || fail "the news itself was sent, not only that there is some"
 hook agy PreInvocation | grep -q SECRET-NEWS || fail "the hook brings the news"
 kill -TERM "$w"; wait "$w" || fail "SIGTERM ended wake-run with $?"
 CLAUDE_CODE_SESSION_ID=c1 "$xw" unregister > /dev/null

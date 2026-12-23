@@ -131,6 +131,7 @@ fn run(os: Os) -> server.RunReply ! Str {
   let cfg = read_config(os.fs, os.env.get("XW_CONFIG") ?? "${home}/.config/xw/config.json")?
   let args = os.env.args()
   let h = Here{os: os, cfg: cfg, home: home, server: os.env.get("XW_SERVER") ?? cfg.server}
+  client.refresh(os, home)
   if client.is_mine(args) { return h.beside(args) }
   let me = client.name_here(os, home)
   if h.server != "" && args.first() != Some("serve") {

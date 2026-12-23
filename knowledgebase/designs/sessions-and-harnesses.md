@@ -52,11 +52,16 @@ each a one-line notice, never the news itself; the hook then brings that.
 | --- | --- |
 | Claude Code | its own messaging socket, named in `~/.claude/sessions`. Not an API: a version with another protocol number is left alone |
 | Hxo | a line in the session's mailbox, under Hxo's lock |
-| agy | typed into its Crosswalk terminal, only while that waits at its prompt and was quiet for 3 s |
+| agy | a message to the process that holds the conversation, on this machine. Not an API either. Its address and token are known only to the commands an agent runs, so each xw command notes them (in the session's file, mode 600) |
 
 - The same news is told at most 3 times, 10 min apart. An alert alone wakes
   nobody. A session that says it works and was silent for 30 min counts as idle:
   an interrupted turn has no stop.
+- Two ways to agy were tried on 2026-12-23 and dropped. Typed into its terminal,
+  the notice started a second conversation, for the terminal showed another one
+  than the agent's. `agy --conversation ID --print` starts a second process, and
+  what is said there is lost when the first one goes on. `agy server start` goes
+  on with every interrupted conversation, so nothing may start it.
 - Nothing starts a session that was closed: its news waits for its next start.
 
 ## Who a session is

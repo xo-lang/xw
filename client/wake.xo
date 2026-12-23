@@ -10,8 +10,6 @@ use std/task
 const TRIES = 3
 const AGAIN_MS = 600_000
 const LIMIT = 5s
-/// Nobody typed in a terminal for this long, in seconds.
-const QUIET = 3.0
 
 struct Told {
   keys: List[Str]
@@ -21,9 +19,11 @@ struct Told {
 
 /// Asks xw which sessions wait, and wakes those of this machine, until asked
 /// to stop.
-pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (net.dial, fs, env, clock, log, e) {
+pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (net.dial, fs, clock, log, e) {
   if beat < 100ms { return Err("--beat is at least 100ms") }
   var told: Map[Str, Told] = {}
+  // The last failure of each session: said once, not at every beat.
+  var failed: Map[Str, Str] = {}
   log.info("waking idle sessions")
   while !task.stop_requested() {
     match call(["sessions", "--waiting"]) {
@@ -39,9 +39,13 @@ pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str
             None => {}
             Some(Ok(_)) => {
               told[w.id] = Told{keys: w.keys, times: if news { 1 } else { t.times + 1 }, at_ms: now}
+              let _ = failed.remove(w.id)
               log.info("told a session", {"agent": w.agent, "harness": w.harness, "things": w.keys.len()})
             }
-            Some(Err(e)) => log.warn("a session was not told", {"agent": w.agent, "harness": w.harness, "error": e})
+            Some(Err(e)) => {
+              if failed.get(w.id) != Some(e) { log.warn("a session was not told", {"agent": w.agent, "harness": w.harness, "error": e}) }
+              failed[w.id] = e
+            }
           }
         }
       }
@@ -51,7 +55,7 @@ pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str
   Ok(())
 }
 
-fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.dial, fs, env, clock) {
+fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.dial, fs, clock) {
   if !is_id(w.id) { return None }
   let text = "xw: ${w.keys.len()} new for you, ${w.agent}. If it is not shown to you now, run: xw inbox"
   match w.harness {
@@ -62,8 +66,7 @@ fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.di
     "hxo" => hxo_post(os, home, w, text)
     "agy" => {
       let b = bound(os.fs, home, w.id) ?? return None
-      if b.crosswalk == "" { return Some(Err("it runs in no Crosswalk terminal, the only way to an idle agy session")) }
-      Some(type_line(os, home, b.crosswalk, text))
+      Some(agy_post(os, b, w.id, text))
     }
     _ => None
   }
@@ -120,33 +123,16 @@ fn hxo_post(os: Os, home: Str, w: sessions.Waiting, body: Str) -> Result[(), Str
   Some(os.fs.append("${dir}/mailboxes/${w.id}.jsonl", (json.encode(m).to_str_lossy() + "\n").bytes()).map_err(fn(e) { "${e}" }))
 }
 
-struct Endpoint {
-  url: Str
-  token: Str
-} derive Json
-
-struct Terminal {
-  status: Str = ""
-  idle_seconds: Float = 0.0
-} derive Json
-
-/// Types `line` and Enter in a Crosswalk terminal, only while it waits at its
-/// prompt and nobody types there.
-fn type_line(os: Os, home: Str, id: Str, line: Str) -> () ! Str uses (net.dial, fs, env, clock) {
-  let file = os.env.get("CROSSWALK_ENDPOINT") ?? "${home}/Library/Application Support/Crosswalk/endpoint.json"
-  let e = json.decode[Endpoint](os.fs.read(file) ?? _ => return Err("Crosswalk does not run here")) ?? _ => return Err("Crosswalk's address is not readable")
-  if !["http://127.0.0.1:", "http://localhost:"].any(fn(p) { e.url.starts_with(p) }) { return Err("Crosswalk is not on this machine") }
-  let base = "${e.url.trim_suffix("/")}/api/v1/sessions/${id}"
+/// One message in the conversation, as agy's own programs send it to the process
+/// that holds it. Not an API: a version that changes it gets none. Never by
+/// `agy --conversation`: a second process on a conversation loses messages.
+fn agy_post(os: Os, b: Bound, id: Str, body: Str) -> () ! Str uses net.dial {
+  if !is_local(b.address) { return Err("where it listens is not known until its agent runs an xw command") }
   let c = http.client(os.net, timeout: LIMIT).with_redirects(0)
-  let ask = fn(method: Str, path: Str, body: Bytes) -> http.Response ! Str uses net.dial {
-    let r = c.send(http.new_request(method, "${base}/${path}", headers: {"X-Crosswalk-Token": e.token, "Content-Type": "application/json"}, body: body)) ?? _ => return Err("Crosswalk did not answer")
-    if r.status >= 300 { Err("Crosswalk answered ${r.status}") } else { Ok(r) }
-  }
-  let t = ask("GET", "status", b"")?.decode_json[Terminal]() ?? _ => return Err("Crosswalk's status is not readable")
-  if !["waiting", "idle"].contains(t.status) || t.idle_seconds < QUIET { return Err("its terminal is ${if t.status == "" { "unknown" } else { t.status }}, or someone types there") }
-  let _ = ask("POST", "input", json.encode({"text": line}))?
-  // In one write a terminal program can take the two as a paste.
-  os.clock.sleep(150ms)
-  let _ = ask("POST", "input", json.encode({"text": "\r"}))?
-  Ok(())
+  let r = c.send(http.new_request("POST", "http://${b.address}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", headers: {"Content-Type": "application/json", "x-codeium-csrf-token": b.token}, body: agy_body(id, body).bytes())) ?? _ => return Err("agy did not answer: its process may have ended")
+  if r.status == 200 { Ok(()) } else { Err("agy answered ${r.status}") }
+}
+
+pub fn agy_body(id: Str, body: Str) -> Str {
+  "{\"cascadeId\":${json.encode_str(id)},\"items\":[{\"text\":${json.encode_str(body)}}]}"
 }
