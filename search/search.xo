@@ -1,0 +1,37 @@
+// `xw search`: finds text in whatever the plugins hold.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+
+/// The `search` plugin. A plugin's things are found once it provides
+/// `search:NAME`, which takes `{terms}` (a JSON list of lower-case words that
+/// must all be there) and answers a list of commands.Hit, newest first.
+pub fn plugin[fx: Effects](rt: ambient.Ambient[fx], cmds: commands.Commands[fx]) -> ambient.PluginSpec[fx] {
+  ambient.PluginSpec{
+    name: "search",
+    contract: Some(ambient.PluginContract{
+      provides: [ambient.ServiceContract{name: "cmd:search"}],
+      calls: [ambient.ServiceContract{name: "search:*"}],
+    }),
+    apply: fn(ctx: ambient.Context[fx]) -> () ! Str uses (sync, fx) {
+      cmds.add(ctx, "search", cli.command("search", "find tasks, decisions and questions that hold every word", args: [cli.rest("words", "words, or parts of them", min: 1)], flags: [
+        cli.bool_flag("json", "as JSON"),
+        cli.int_flag("limit", "at most this many", default: 40),
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, fx) {
+        let terms = c.args.rest("words").join(" ").to_lower().fields()
+        if terms.is_empty() { return Err("search for what?") }
+        var out: List[commands.Hit] = []
+        for s in rt.active_services().filter(fn(n) { n.starts_with("search:") }).sort() {
+          let v = ctx.call_service(s, ambient.jobj([("terms", ambient.jstr(json.encode(terms).to_str_lossy()))]))?
+          for h in json.from_value[List[commands.Hit]](v) ?? e => return Err("${s}: ${e}") { out.push(h) }
+        }
+        let n = c.args.int("limit")
+        out = out.sort_by(fn(h) { h.at }).reverse()
+        if n >= 0 && out.len() > n { out = out[..n] }
+        if c.args.bool("json") { return Ok(json.encode(out).to_str_lossy() + "\n") }
+        Ok(if out.is_empty() { "nothing found\n" } else { out.map(fn(h) { "${h.src} ${h.ref_}: ${commands.clip(h.text.replace("\n", " "), 200)}\n" }).join("") })
+      })
+    },
+  }
+}

@@ -1,3 +1,4 @@
+use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/schedule
 use std/json
 use std/sql
@@ -45,6 +46,33 @@ test "a session hears each thing once, and is sent on to its next task" uses (cl
   let _ = go("ann", "hook end --harness claude --session s1")?
   expect(go("ann", "sessions")?.contains("s1")) == false
   expect(go("ann", "hook start --harness vim --session s1")) == Err("no harness 'vim'")
+  k.stop()?
+}
+
+test "an idle session with news is waiting, once told it is not" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "wait")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let past = fn(ms: Int) -> () ! Str uses (net.dial, fs, sync) { k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { let _ = tx.exec("UPDATE sessions SET seen_ms = seen_ms - ${ms}") ?? e => return Err("${e}"); Ok(()) }) }
+  let hook = fn(event: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { go("ann", "hook ${event} --harness agy --session g1") }
+  let _ = go("lead", "agent set ann")?
+  expect(hook("start")) == Ok("")
+  let _ = go("bob", "msg send ann hello")?
+  expect(go("mac", "sessions --waiting")) == Ok("[]\n")
+  past(6_000)?
+  expect(go("mac", "sessions --waiting")) == Ok("[{\"id\":\"g1\",\"agent\":\"ann\",\"harness\":\"agy\",\"keys\":[\"m1\"]}]\n")
+  expect(hook("prompt")?.starts_with("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"xw, for ann")) == true
+  let _ = go("bob", "msg send ann more")?
+  past(6_000)?
+  // It works; after a long silence it was interrupted.
+  expect(go("mac", "sessions --waiting")) == Ok("[]\n")
+  past(1_800_000)?
+  expect(go("mac", "sessions --waiting")?.contains("m2")) == true
+  expect(hook("stop")?.starts_with("{\"decision\":\"continue\"")) == true
+  expect(hook("stop")) == Ok("")
+  past(6_000)?
+  expect(go("mac", "sessions --waiting")) == Ok("[]\n")
   k.stop()?
 }
 
@@ -238,12 +266,31 @@ test "any free machine runs a job, each run on one only" uses (clock, fs, net, l
   k.stop()?
 }
 
+test "search finds every word, in any plugin's things" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "search")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let _ = go("lead", "task add ann Fix 100%_sure o/r#12 crash")?
+  let _ = go("ann", "task start 1")?
+  let _ = go("ann", "task done 1 aaaaaaa")?
+  let _ = go("lead", "decide --to ann no crash is fine")?
+  let _ = go("ann", "ask is a crash fine?")?
+  expect(go("bob", "search CRASH fine")?.lines().len()) == 2
+  expect(go("bob", "search o/r#12")?) == "task #1 [done] ann: Fix 100%_sure o/r#12 crash\n"
+  expect(go("bob", "search 100__sure")) == Ok("nothing found\n")
+  expect(go("bob", "search nothing --json")) == Ok("[]\n")
+  let hit = json.decode[List[commands.Hit]](go("bob", "search o/r#12 --json")?.bytes()) ?? e => return Err("${e}")
+  expect((hit[0].src, hit[0].ref_, hit[0].at.ends_with("Z"))) == ("task", "#1 [done] ann", true)
+  k.stop()?
+}
+
 test "every plugin can be left out" uses (clock, fs, net, log, env, rand) {
   for off in PLUGINS {
     let dir = temp(os.fs, os.clock, "off")?
     defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
     let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db", disabled: [off])?
-    for line in ["task add ann x", "status", "alerts", "inbox", "hook stop --harness claude --session s"] {
+    for line in ["task add ann x", "status", "alerts", "inbox", "search x", "hook stop --harness claude --session s"] {
       match xw(k, os.env, "ann", line.fields()) {
         Ok(_) => {}
         // Only a command of the plugin that is gone may be missing.

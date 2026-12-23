@@ -54,6 +54,24 @@ pub fn hxo_step(event: Str, id: Str) -> Step? {
   Some(Step{event: e, harness: "hxo", session: id, again: false})
 }
 
+/// agy: JSON on standard input.
+pub fn agy_step(input: Str) -> Step? {
+  let v = json.parse_value(input) ?? _ => return None
+  let event = match text(v, "hookEventName") {
+    "SessionStart" => "start"
+    "PreInvocation" => "prompt"
+    "Stop" => "stop"
+    _ => return None
+  }
+  let id = text(v, "conversationId")
+  if id == "" { return None }
+  let again = match v.get("executionNum") {
+    Some(json.Value.Int(n)) => n > 0
+    _ => false
+  }
+  Some(Step{event: event, harness: "agy", session: id, again: again})
+}
+
 /// The configuration that makes a harness run `xw hook-run HARNESS`.
 pub fn hook_config(harness: Str, xw: Str) -> Str ! Str {
   let q = json.encode_str("${xw} hook-run ${harness}")
@@ -61,12 +79,18 @@ pub fn hook_config(harness: Str, xw: Str) -> Str ! Str {
     "claude" => {
       let one = "[{\"hooks\": [{\"type\": \"command\", \"command\": ${q}, \"timeout\": 10}]}]"
       let rows = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"].map(fn(e) { "    \"${e}\": ${one}" })
-      Ok("Add this to .claude/settings.json (or your user settings), and set XW_AS to the agent's name:\n\n{\n  \"hooks\": {\n${rows.join(",\n")}\n  }\n}\n")
+      Ok("Add this to .claude/settings.json (or your user settings), and set XW_AS to the agent's name\n(or run `xw register NAME` in the session):\n\n{\n  \"hooks\": {\n${rows.join(",\n")}\n  }\n}\n")
     }
     "hxo" => {
       let rows = ["before_turn", "on_finish"].map(fn(e) { "    {\"event\": \"${e}\", \"command\": ${q}, \"timeout_s\": 10}" })
       Ok("Add these to the \"hooks\" of your Hxo profile. A session is the agent of its name:\n\n{\n  \"hooks\": [\n${rows.join(",\n")}\n  ]\n}\n")
     }
-    _ => Err("there is setup for claude and hxo, not for '${harness}'")
+    "agy" => {
+      // agy takes no answer for a refusal, so a failing hook says nothing.
+      let c = json.encode_str("${xw} hook-run agy 2>/dev/null || echo '{}'")
+      let rows = ["SessionStart", "PreInvocation", "Stop"].map(fn(e) { "    \"${e}\": [{\"type\": \"command\", \"command\": ${c}, \"timeout\": 10}]" })
+      Ok("Put this in hooks.json of an agy plugin, and set XW_AS to the agent's name\n(or run `xw register NAME` in the session):\n\n{\n  \"xw\": {\n${rows.join(",\n")}\n  }\n}\n")
+    }
+    _ => Err("there is setup for claude, hxo and agy, not for '${harness}'")
   }
 }

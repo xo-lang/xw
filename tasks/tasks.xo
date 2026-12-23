@@ -67,6 +67,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "tasks:import"},
         ambient.ServiceContract{name: "check:tasks"},
+        ambient.ServiceContract{name: "search:tasks"},
         ambient.ServiceContract{name: "status:tasks"},
         ambient.ServiceContract{name: "inbox:tasks", input: ambient.Shape.Fields(fields: [("agent", "str"), ("stop", "bool")])},
         ambient.ServiceContract{name: "cmd:task"},
@@ -96,6 +97,9 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         Ok(json.to_value(t.queue(ambient.get_str(v, "agent"), ambient.get_bool(v, "done", false))?))
       })
       let _ = ctx.provide_fn("tasks:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { t.import_(v) })
+      let _ = ctx.provide_fn("search:tasks", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(commands.hits("task", st.query("SELECT '#' || id || ' [' || state || '] ' || agent AS ref_, title || CASE WHEN reason <> '' THEN ' (' || reason || ')' ELSE '' END AS text, updated_ms AS at_ms FROM tasks WHERE ${commands.holds("title || ' ' || reason")} ORDER BY updated_ms DESC LIMIT 200", [sql.str(ambient.get_str(v, "terms"))])?).map_err(fn(e) { "tasks: ${e}" })?))
+      })
       let _ = ctx.provide_fn("check:tasks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(t.problems()?)) })
       let _ = ctx.provide_fn("status:tasks", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(t.status()?)) })
       let _ = ctx.provide_fn("inbox:tasks", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {

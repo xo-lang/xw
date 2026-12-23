@@ -123,7 +123,11 @@ fn run(os: Os) -> server.RunReply ! Str {
   let args = os.env.args()
   let h = Here{os: os, cfg: cfg, home: home, server: os.env.get("XW_SERVER") ?? cfg.server}
   if client.is_mine(args) { return h.beside(args) }
-  if h.server != "" && args.first() != Some("serve") { h.remote(os.env.get("XW_AS") ?? "", args) } else { h.local(args) }
+  let me = client.name_here(os, home)
+  if h.server != "" && args.first() != Some("serve") { return h.remote(me, args) }
+  // A registered session has no XW_AS; --as in the command line comes first.
+  let named = os.env.get("XW_AS").is_some() || me == "" || args.any(fn(a) { a.starts_with("--as") })
+  h.local(if named { args } else { ["--as=${me}"] + args })
 }
 
 fn main(os: Os) {

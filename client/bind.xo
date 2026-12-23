@@ -1,0 +1,53 @@
+// Which agent a session is: XW_AS, or what `xw register` noted for it. So a
+// session that already runs can take a name without a restart.
+use std/json
+
+/// What is known of a registered session.
+pub struct Bound {
+  pub agent: Str
+  /// The Crosswalk terminal it runs in, or "": how an idle agy session is told
+  /// that something came.
+  pub crosswalk: Str = ""
+} derive Json
+
+pub struct Session {
+  /// claude, hxo or agy.
+  pub harness: Str
+  pub id: Str
+}
+
+/// The session a command runs in, from what its harness sets. The innermost
+/// first: a harness started from another one inherits that one's variables.
+pub fn session_here(env_: Env) -> Session? uses env {
+  for (name, harness) in [("ANTIGRAVITY_CONVERSATION_ID", "agy"), ("HXO_SESSION_ID", "hxo"), ("CLAUDE_CODE_SESSION_ID", "claude")] {
+    let id = env_.get(name) ?? ""
+    if is_id(id) { return Some(Session{harness: harness, id: id}) }
+  }
+  None
+}
+
+/// Whether `id` can be a file's name.
+pub fn is_id(id: Str) -> Bool { id != "" && id.len() <= 128 && id.runes().all(fn(c) { c.is_letter() || c.is_digit() || c == '-' || c == '_' }) }
+
+fn bind_file(home: Str, id: Str) -> Str { "${home}/.local/state/xw/sessions/${id}.json" }
+
+pub fn bound(files: Fs, home: Str, id: Str) -> Bound? uses fs {
+  if !is_id(id) { return None }
+  json.decode[Bound](files.read(bind_file(home, id)) ?? _ => return None).ok()
+}
+
+/// Whose session this is: XW_AS, else the registered name, else "".
+pub fn name_here(os: Os, home: Str) -> Str uses (env, fs) {
+  if let Some(n) = os.env.get("XW_AS") { return n }
+  let s = session_here(os.env) ?? return ""
+  bound(os.fs, home, s.id).map(fn(b) { b.agent }) ?? ""
+}
+
+fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
+  // Started from a Claude session, its terminal is that one's.
+  let own = s.harness != "agy" || os.env.get("CLAUDE_CODE_SESSION_ID").is_none()
+  let cw = os.env.get("CROSSWALK_SESSION") ?? ""
+  let b = Bound{agent: agent, crosswalk: if own && is_id(cw) { cw } else { "" }}
+  os.fs.create_dir_all("${home}/.local/state/xw/sessions").map_err(fn(e) { "${e}" })?
+  os.fs.write(bind_file(home, s.id), json.encode(b)).map_err(fn(e) { "${e}" })
+}

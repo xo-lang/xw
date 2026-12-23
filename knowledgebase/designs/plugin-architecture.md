@@ -9,7 +9,7 @@ plugin list is a draft. Built so far: `tasks`, `messages`,
 | --- | --- |
 | Base | `store.sqlite`, `auth`, `http`, `cli`, `events`, `policy` |
 | Work | `tasks`, `decisions`, `asks`, `messages`, `claims`, `agents` |
-| Automation | `schedule`, `jobs`, `alerts`, `status`, `notify` |
+| Automation | `schedule`, `jobs`, `alerts`, `status`, `search`, `notify` |
 | Clients | `sessions` (all harnesses, [why](sessions-and-harnesses.md)), `mcp`, `web` |
 
 - These are compiled in. An organization's own operations (its build

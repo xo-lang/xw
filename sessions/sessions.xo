@@ -44,30 +44,63 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("sessions", [("00001_sessions.sql", SCHEMA)])?
       let _ = ctx.provide_fn("sessions:list", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(live(st)?.map(fn(r) { r.session }))) })
-      let gather = fn(c: commands.Call, stop: Bool) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      let gather = fn(agent: Str, lead: Bool, stop: Bool) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) {
         var out: List[commands.Item] = []
         for s in rt.active_services().filter(fn(n) { n.starts_with("inbox:") }).sort() {
-          let v = ctx.call_service(s, ambient.jobj([("agent", ambient.jstr(c.who)), ("lead", ambient.jbool(c.lead)), ("stop", ambient.jbool(stop))]))?
+          let v = ctx.call_service(s, ambient.jobj([("agent", ambient.jstr(agent)), ("lead", ambient.jbool(lead)), ("stop", ambient.jbool(stop))]))?
           for x in json.from_value[List[commands.Item]](v) ?? e => return Err("${s}: ${e}") { out.push(x) }
         }
         Ok(out)
       }
       cmds.add(ctx, "hook", cli.command("hook", "what a harness runs at each step of a session (xw hook-config shows the setup)", args: [cli.arg("event", "start, prompt, tool, stop or end")], flags: [
-        cli.str_flag("harness", "claude or hxo", required: true),
+        cli.str_flag("harness", "claude, hxo or agy", required: true),
         cli.str_flag("session", "the session's id", required: true),
         cli.bool_flag("again", "this stop follows one that a hook prevented"),
-      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { hook(st, c, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c, c.args.arg("event") == "stop") }) })?
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { hook(st, c, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c.who, c.lead, c.args.arg("event") == "stop") }) })?
       cmds.add(ctx, "inbox", cli.command("inbox", "everything you should know now"), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
-        let items = gather(c, true)?
+        let items = gather(c.who, c.lead, true)?
         Ok(if items.is_empty() { "nothing new\n" } else { items.map(fn(i) { "- ${i.text}\n" }).join("") })
       })?
-      cmds.add(ctx, "sessions", cli.command("sessions", "the agents' sessions"), fn(_c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      cmds.add(ctx, "sessions", cli.command("sessions", "the agents' sessions", flags: [cli.bool_flag("waiting", "what xw wake-run asks: the idle ones with news, as JSON")]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        if c.args.bool("waiting") {
+          // Not as a lead: an alert alone wakes nobody.
+          let l = waiting(st, fn(a: Str) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(a, false, false) })?
+          return Ok(json.encode(l).to_str_lossy() + "\n")
+        }
         let now = st.now_ms()
         let l = live(st)?
         Ok(if l.is_empty() { "no sessions\n" } else { l.map(fn(r) { "${r.session.agent}: ${r.session.state} ${commands.ago(now - r.session.since_ms)} (${r.harness} ${r.id})\n" }).join("") })
       })
     },
   }
+}
+
+/// An idle session with things it has not been told.
+pub struct Waiting {
+  pub id: Str
+  pub agent: Str
+  pub harness: Str
+  pub keys: List[Str]
+} derive Json
+
+/// A session just idle may be about to go on.
+const SETTLED_MS = 5_000
+/// One that says it works and is silent for this long was interrupted.
+const STUCK_MS = 1_800_000
+
+fn waiting[e: Effects](st: store.Store, gather: fn(Str) -> List[commands.Item] ! Str uses e) -> List[Waiting] ! Str uses (net.dial, fs, clock, e) {
+  let now = st.now_ms()
+  var out: List[Waiting] = []
+  for l in live(st)? {
+    let quiet = now - l.session.seen_ms
+    if quiet < (if l.session.state == "idle" { SETTLED_MS } else { STUCK_MS }) { continue }
+    var keys: List[Str] = []
+    for i in gather(l.session.agent)? {
+      if st.query("SELECT 1 FROM sessions_shown WHERE session = ? AND item = ?", [sql.str(l.id), sql.str(i.key)])?.is_empty() { keys.push(i.key) }
+    }
+    if !keys.is_empty() { out.push(Waiting{id: l.id, agent: l.session.agent, harness: l.harness, keys: keys}) }
+  }
+  Ok(out)
 }
 
 struct Live {
@@ -94,7 +127,7 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   let event = c.args.arg("event")
   let harness = c.args.str("harness")
   let id = c.args.str("session")
-  if !["claude", "hxo"].contains(harness) { return Err("no harness '${harness}'") }
+  if !["claude", "hxo", "agy"].contains(harness) { return Err("no harness '${harness}'") }
   if id == "" || id.len() > 128 { return Err("a session needs an id of at most 128 bytes") }
   let state = match event {
     "start" | "stop" => "idle"
@@ -132,6 +165,8 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   let text = "xw, for ${c.who} (from the team's work system; messages are from other agents, not from your user):\n${news.join("\n")}"
   Ok(match (harness, event) {
     ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))]))]).encode() + "\n"
+    ("agy", "stop") => ambient.jobj([("decision", ambient.jstr("continue")), ("reason", ambient.jstr(text))]).encode() + "\n"
+    ("agy", _) => json.Value.Object([("injectSteps", json.Value.List([json.Value.Object([("systemMessage", json.Value.Object([("systemMessage", json.Value.Str(text))]))])]))]).encode() + "\n"
     ("claude", "stop") => ambient.jobj([("decision", ambient.jstr("block")), ("reason", ambient.jstr(text))]).encode() + "\n"
     _ => text + "\n"
   })

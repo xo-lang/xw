@@ -6,13 +6,13 @@ An agent should hear about new work without anyone telling it to look. Its
 harness (the program that runs it) calls `xw hook-run HARNESS` at each step of
 a session, and what xw answers goes into the agent's context.
 
-| Step | State | Claude Code | Hxo | The agent is told |
-| --- | --- | --- | --- | --- |
-| start | idle | `SessionStart` | | everything open, also what it heard before: its context may be new |
-| prompt | working | `UserPromptSubmit` | `before_turn` | what is new |
-| tool | working | `PostToolUse` | | what is new; asked at most every 15 s |
-| stop | idle | `Stop` | `on_finish` | Claude Code: what is new and its next task, which prevents the stop once |
-| end | gone | `SessionEnd` | | nothing |
+| Step | State | Claude Code | Hxo | agy | The agent is told |
+| --- | --- | --- | --- | --- | --- |
+| start | idle | `SessionStart` | | `SessionStart` | everything open, also what it heard before: its context may be new |
+| prompt | working | `UserPromptSubmit` | `before_turn` | `PreInvocation` (each model call) | what is new |
+| tool | working | `PostToolUse` | | | what is new; asked at most every 15 s |
+| stop | idle | `Stop` | `on_finish` | `Stop` | Claude Code and agy: what is new and its next task, which prevents the stop once |
+| end | gone | `SessionEnd` | | | nothing |
 
 - **What is new** comes from every service named `inbox:NAME`: `messages`
   (unread ones), `agents` (a mode that says to stop), `tasks` (the next task, at
@@ -29,7 +29,7 @@ a session, and what xw answers goes into the agent's context.
 The plan had `harness.claude`, `harness.hxo` and `harness.agy`. All that differs
 is how a step is read and how the answer is wrapped: a few lines in
 `client/hook.xo` and `sessions.xo`. Hxo needs no code of its own, for it already
-runs commands from its profile's `hooks`. `xw hook-config claude|hxo` prints the
+runs commands from its profile's `hooks`. `xw hook-config claude|hxo|agy` prints the
 setup.
 
 ## What leaves the machine
@@ -38,11 +38,33 @@ Only the step and the session's id. The prompt and the tools' output, which
 Claude Code also gives to a hook, are dropped in `claude_step`
 (`scripts/runner_test.sh` looks for them in the database).
 
+## Waking an idle session
+
+A hook runs only when a session takes a step, so an idle one would never hear of
+a message. `xw wake-run`, on the agents' machine, asks every 15 s which idle
+sessions have something they were not told (`xw sessions --waiting`) and gives
+each a one-line notice, never the news itself; the hook then brings that.
+
+| Harness | How |
+| --- | --- |
+| Claude Code | its own messaging socket, named in `~/.claude/sessions`. Not an API: a version with another protocol number is left alone |
+| Hxo | a line in the session's mailbox, under Hxo's lock |
+| agy | typed into its Crosswalk terminal, only while that waits at its prompt and was quiet for 3 s |
+
+- The same news is told at most 3 times, 10 min apart. An alert alone wakes
+  nobody. A session that says it works and was silent for 30 min counts as idle:
+  an interrupted turn has no stop.
+- Nothing starts a session that was closed: its news waits for its next start.
+
 ## Who a session is
 
-- Claude Code: `XW_AS`. Without it the session is a person's own, and the hook
+- `xw register NAME`, run in a session, makes it that agent without a restart.
+  The note is a file on the machine (`~/.local/state/xw/sessions/ID.json`), and
+  only a name this machine may speak as is taken. A new session id (Claude
+  Code's `/clear`) needs it again. `XW_AS` comes first.
+- Claude Code and agy: `XW_AS` or the registered name. Without it the session is a person's own, and the hook
   says nothing.
-- Hxo: `XW_AS`, else the session's name, if xw knows an agent of that name.
+- Hxo: the same, else the session's name, if xw knows an agent of that name.
 - Through a server the token decides. Agents that share a machine each have
   theirs in `~/.config/xw/tokens/NAME`. A named Hxo session without one is
   not served: it would speak as another agent.

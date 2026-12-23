@@ -1,0 +1,152 @@
+// `xw wake-run`: tells idle sessions on this machine that something came. Only
+// a harness's hooks carry the news itself; this makes the session take a step.
+use github.com/xo-lang/xw/sessions
+use std/http
+use std/json
+use std/log
+use std/task
+
+/// A session is told of the same things at most this often, this far apart.
+const TRIES = 3
+const AGAIN_MS = 600_000
+const LIMIT = 5s
+/// Nobody typed in a terminal for this long, in seconds.
+const QUIET = 3.0
+
+struct Told {
+  keys: List[Str]
+  times: Int
+  at_ms: Int
+}
+
+/// Asks xw which sessions wait, and wakes those of this machine, until asked
+/// to stop.
+pub fn wake_run[e: Effects](os: Os, home: Str, beat: Duration, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (net.dial, fs, env, clock, log, e) {
+  if beat < 100ms { return Err("--beat is at least 100ms") }
+  var told: Map[Str, Told] = {}
+  log.info("waking idle sessions")
+  while !task.stop_requested() {
+    match call(["sessions", "--waiting"]) {
+      Err(e) => log.error("no answer about the sessions", {"error": e})
+      Ok(text) => {
+        for w in json.decode[List[sessions.Waiting]](text.bytes()) ?? _ => [] {
+          let now = os.clock.now().unix_millis()
+          let t = told.get(w.id) ?? Told{keys: [], times: 0, at_ms: 0}
+          let news = w.keys.any(fn(k) { !t.keys.contains(k) })
+          if !news && (t.times >= TRIES || now - t.at_ms < AGAIN_MS) { continue }
+          match wake(os, home, w) {
+            // Not a session of this machine.
+            None => {}
+            Some(Ok(_)) => {
+              told[w.id] = Told{keys: w.keys, times: if news { 1 } else { t.times + 1 }, at_ms: now}
+              log.info("told a session", {"agent": w.agent, "harness": w.harness, "things": w.keys.len()})
+            }
+            Some(Err(e)) => log.warn("a session was not told", {"agent": w.agent, "harness": w.harness, "error": e})
+          }
+        }
+      }
+    }
+    pause(os.clock, beat)
+  }
+  Ok(())
+}
+
+fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.dial, fs, env, clock) {
+  if !is_id(w.id) { return None }
+  let text = "xw: ${w.keys.len()} new for you, ${w.agent}. If it is not shown to you now, run: xw inbox"
+  match w.harness {
+    "claude" => {
+      let sock = claude_socket(os.fs, home, w.id) ?? return None
+      Some(post(os, sock, claude_line("xw-${os.clock.now().unix_millis()}", text)))
+    }
+    "hxo" => hxo_post(os, home, w, text)
+    "agy" => {
+      let b = bound(os.fs, home, w.id) ?? return None
+      if b.crosswalk == "" { return Some(Err("it runs in no Crosswalk terminal, the only way to an idle agy session")) }
+      Some(type_line(os, home, b.crosswalk, text))
+    }
+    _ => None
+  }
+}
+
+/// The socket on which the Claude Code session `id` takes messages. That is
+/// Claude Code's own format, not an API: a version that changes it gets none.
+fn claude_socket(files: Fs, home: Str, id: Str) -> Str? uses fs {
+  for f in files.read_dir("${home}/.claude/sessions") ?? _ => [] {
+    if f.is_dir || !f.name.ends_with(".json") { continue }
+    let v = json.parse_value(files.read_text(f.path) ?? _ => continue) ?? _ => continue
+    if text(v, "sessionId") != id || v.get("peerProtocol") != Some(json.Value.Int(1)) { continue }
+    let s = text(v, "messagingSocketPath")
+    if s != "" { return Some(s) }
+  }
+  None
+}
+
+/// One message as a Claude Code session takes it from another.
+pub fn claude_line(id: Str, body: Str) -> Str {
+  let q = fn(t: Str) -> Str { json.encode_str(t) }
+  let m = "<cross-session-message from=\"xw\" from-name=\"xw\" from-mode=\"prompting\">\n${body}\n</cross-session-message>"
+  "{\"msgV\":1,\"msg_id\":${q(id)},\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${q(m)}},\"priority\":\"next\",\"from\":\"xw\"}\n"
+}
+
+fn post(os: Os, sock: Str, line: Str) -> () ! Str uses (net.dial, clock) {
+  let c = os.net.dial_timeout("unix:${sock}", LIMIT) ?? e => return Err("${e}")
+  defer { c.close() }
+  c.set_deadline(os.clock, Some(os.clock.now() + LIMIT))
+  let _ = c.write(line.bytes()) ?? e => return Err("${e}")
+  Ok(())
+}
+
+struct HxoMessage {
+  id: Str
+  from_id: Str
+  from_name: Str
+  to_id: Str
+  to_name: Str
+  body: Str
+  ts_ms: Int
+} derive Json
+
+/// Appends to the session's mailbox under its lock, as Hxo itself does. Only
+/// to a session that runs: another would read old news when it is opened.
+fn hxo_post(os: Os, home: Str, w: sessions.Waiting, body: Str) -> Result[(), Str]? uses (fs, clock) {
+  let dir = "${home}/.hxo"
+  if !(os.fs.exists("${dir}/active/${w.id}.json") ?? _ => false) { return None }
+  os.fs.create_dir_all("${dir}/mailboxes") ?? e => return Some(Err("${e}"))
+  let lock = os.fs.lock("${dir}/mailboxes/${w.id}.lock") ?? e => return Some(Err("${e}"))
+  defer { lock.unlock() }
+  let now = os.clock.now().unix_millis()
+  let m = HxoMessage{id: "xw-${now}", from_id: "xw", from_name: "xw", to_id: w.id, to_name: w.agent, body: body, ts_ms: now}
+  Some(os.fs.append("${dir}/mailboxes/${w.id}.jsonl", (json.encode(m).to_str_lossy() + "\n").bytes()).map_err(fn(e) { "${e}" }))
+}
+
+struct Endpoint {
+  url: Str
+  token: Str
+} derive Json
+
+struct Terminal {
+  status: Str = ""
+  idle_seconds: Float = 0.0
+} derive Json
+
+/// Types `line` and Enter in a Crosswalk terminal, only while it waits at its
+/// prompt and nobody types there.
+fn type_line(os: Os, home: Str, id: Str, line: Str) -> () ! Str uses (net.dial, fs, env, clock) {
+  let file = os.env.get("CROSSWALK_ENDPOINT") ?? "${home}/Library/Application Support/Crosswalk/endpoint.json"
+  let e = json.decode[Endpoint](os.fs.read(file) ?? _ => return Err("Crosswalk does not run here")) ?? _ => return Err("Crosswalk's address is not readable")
+  if !["http://127.0.0.1:", "http://localhost:"].any(fn(p) { e.url.starts_with(p) }) { return Err("Crosswalk is not on this machine") }
+  let base = "${e.url.trim_suffix("/")}/api/v1/sessions/${id}"
+  let c = http.client(os.net, timeout: LIMIT).with_redirects(0)
+  let ask = fn(method: Str, path: Str, body: Bytes) -> http.Response ! Str uses net.dial {
+    let r = c.send(http.new_request(method, "${base}/${path}", headers: {"X-Crosswalk-Token": e.token, "Content-Type": "application/json"}, body: body)) ?? _ => return Err("Crosswalk did not answer")
+    if r.status >= 300 { Err("Crosswalk answered ${r.status}") } else { Ok(r) }
+  }
+  let t = ask("GET", "status", b"")?.decode_json[Terminal]() ?? _ => return Err("Crosswalk's status is not readable")
+  if !["waiting", "idle"].contains(t.status) || t.idle_seconds < QUIET { return Err("its terminal is ${if t.status == "" { "unknown" } else { t.status }}, or someone types there") }
+  let _ = ask("POST", "input", json.encode({"text": line}))?
+  // In one write a terminal program can take the two as a paste.
+  os.clock.sleep(150ms)
+  let _ = ask("POST", "input", json.encode({"text": "\r"}))?
+  Ok(())
+}

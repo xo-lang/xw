@@ -8,6 +8,10 @@ test "a hook says which step it is, and nothing the user wrote" {
   }
   expect(hxo_step("before_turn", "h1").map(fn(x) { x.event })) == Some("prompt")
   expect(hxo_step("before_tool", "h1").is_none()) == true
+  let a = agy_step("{\"hookEventName\":\"Stop\",\"conversationId\":\"c1\",\"executionNum\":1}") ?? return Err("no step")
+  expect(a.args()) == ["hook", "stop", "--harness=agy", "--session=c1", "--again"]
+  expect(agy_step("{\"hookEventName\":\"Stop\"}").is_none()) == true
+  expect(is_id("../x")) == false
   expect(is_mine(["--as", "ann", "hook-run", "claude"])) == true
   expect(is_mine(["--as=ann", "queue"])) == false
 }

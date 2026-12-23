@@ -1,3 +1,6 @@
+use std/sql
+use std/time
+
 /// A time span for people: "40s", "12m", "3h05m", "4d".
 pub fn ago(ms: Int) -> Str {
   let s = ms / 1000
@@ -56,3 +59,24 @@ pub fn clip(s: Str, n: Int) -> Str {
   while end > 0 && (b[end] & 0xC0) == 0x80 { end -= 1 }
   s[..end] + "..."
 }
+
+/// Something `xw search` found.
+pub struct Hit {
+  /// task, decision or question.
+  pub src: Str
+  /// Its number, with its state in brackets.
+  pub ref_: Str
+  pub text: Str
+  /// RFC 3339, UTC: when it last changed.
+  pub at: Str
+} derive Json
+
+/// The hits of a query that answers ref_, text and at_ms.
+pub fn hits(src: Str, rs: List[sql.Row]) -> List[Hit] ! sql.SqlErr {
+  var out: List[Hit] = []
+  for r in rs { out.push(Hit{src: src, ref_: r.str("ref_")?, text: r.str("text")?, at: time.format(Time.from_unix_millis(r.int("at_ms")?), time.utc(), time.RFC3339)}) }
+  Ok(out)
+}
+
+/// The SQL condition that `text` holds every word of the JSON list `?1`.
+pub fn holds(text: Str) -> Str { "NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE instr(lower(${text}), value) = 0)" }

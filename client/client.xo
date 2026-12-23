@@ -11,15 +11,22 @@ pub struct Send[e: Effects] {
   pub knows: fn(Str) -> Bool uses e
 }
 
-const NAMES = ["hook-run", "hook-config", "schedule-run"]
+const NAMES = ["hook-run", "hook-config", "register", "unregister", "schedule-run", "wake-run"]
+const HARNESSES = ["claude", "hxo", "agy"]
 /// While an agent works, a harness calls a hook after every tool: one in this
 /// many seconds goes to xw.
 const TOOL_EVERY = 15s
 
 pub fn list() -> List[cli.Command] {
   [
-    cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude or hxo")]),
-    cli.command("hook-config", "the setup that makes a harness call xw", args: [cli.arg("harness", "claude or hxo")]),
+    cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")]),
+    cli.command("hook-config", "the setup that makes a harness call xw", args: [cli.arg("harness", "claude, hxo or agy")]),
+    cli.command("register", "make this session an agent's, without a restart", args: [cli.arg("agent", "the agent's name")], flags: [
+      cli.str_flag("harness", "claude, hxo or agy, when it is not seen by itself"),
+      cli.str_flag("session", "the session's id, when it is not seen by itself"),
+    ]),
+    cli.command("unregister", "make this session nobody's"),
+    cli.command("wake-run", "tell idle sessions on this machine what came, until stopped", flags: [cli.duration_flag("beat", "how often to look", default: 15s)]),
     cli.command("schedule-run", "let this machine run jobs of the schedule, until stopped", flags: [
       cli.str_flag("setup", "what may run here (default: ~/.config/xw/runner.json)"),
       cli.str_flag("logs", "where their output goes (default: ~/.local/state/xw/jobs)"),
@@ -36,9 +43,10 @@ pub fn is_mine(args: List[Str]) -> Bool {
   i < args.len() && NAMES.contains(args[i])
 }
 
-pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> Str ! Str uses (fs, env, clock, proc, stdio, sync, log, e) {
+pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> Str ! Str uses (net.dial, fs, env, clock, proc, stdio, sync, log, e) {
   let or = fn(v: Str, d: Str) -> Str { if v != "" { v } else { d } }
   let who = args.str("as")
+  let named = fn(id: Str) -> Str uses fs { if who != "" { who } else { bound(os.fs, home, id).map(fn(b) { b.agent }) ?? "" } }
   match args.command() {
     "hook-config" => hook_config(args.arg("harness"), "xw")
     "schedule-run" => {
@@ -46,23 +54,50 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
       run_jobs(os, r, fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
       Ok("")
     }
+    "wake-run" => {
+      wake_run(os, home, args.duration("beat"), fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
+      Ok("")
+    }
+    "register" => {
+      let name = args.arg("agent")
+      let given = Session{harness: args.str("harness"), id: args.str("session")}
+      let s = if given.id != "" { given } else { session_here(os.env) ?? return Err("no session is seen here: give --harness and --session") }
+      if !HARNESSES.contains(s.harness) || !is_id(s.id) { return Err("a session needs --harness (${HARNESSES.join(", ")}) and its id") }
+      if !commands.is_agent_name(name) || !(send.knows)(name) { return Err("this machine cannot speak as '${name}': no such agent, or no token for it here") }
+      bind(os, home, s, name)?
+      Ok("this ${s.harness} session is ${name} now\n" + (send.run)(name, ["inbox"])?)
+    }
+    "unregister" => {
+      let s = session_here(os.env) ?? return Err("no session is seen here")
+      os.fs.remove(bind_file(home, s.id)) ?? _ => return Ok("this session was nobody's\n")
+      Ok("this session is nobody's now\n")
+    }
     _ => match args.arg("harness") {
       "claude" => {
-        // A session without a name is a person's own.
-        if who == "" { return Ok("") }
         let step = claude_step(os.stdio.read_all() ?? e => return Err("${e}")) ?? return Ok("")
+        let name = named(step.session)
+        // A session without a name is a person's own.
+        if name == "" { return Ok("") }
         if step.event == "tool" && !tool_due(os, home, step.session) { return Ok("") }
-        (send.run)(who, step.args())
+        (send.run)(name, step.args())
+      }
+      "agy" => {
+        // agy wants an answer to every hook, if an empty one.
+        let step = agy_step(os.stdio.read_all() ?? e => return Err("${e}")) ?? return Ok("{}\n")
+        let name = named(step.session)
+        if name == "" { return Ok("{}\n") }
+        let answer = (send.run)(name, step.args())?
+        Ok(if answer == "" { "{}\n" } else { answer })
       }
       "hxo" => {
         let get = fn(n: Str) -> Str { os.env.get(n) ?? "" }
         let step = hxo_step(get("HXO_EVENT"), get("HXO_SESSION_ID")) ?? return Ok("")
-        let name = or(who, get("HXO_SESSION_NAME"))
+        let name = or(named(step.session), get("HXO_SESSION_NAME"))
         // Most sessions are a person's own: only a name xw knows is an agent.
         if !commands.is_agent_name(name) || !(send.knows)(name) { return Ok("") }
         (send.run)(name, step.args())
       }
-      h => Err("no hooks for '${h}' (claude, hxo)")
+      h => Err("no hooks for '${h}' (claude, hxo, agy)")
     }
   }
 }

@@ -39,6 +39,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       provides: [
         ambient.ServiceContract{name: "decisions:import"},
         ambient.ServiceContract{name: "check:decisions"},
+        ambient.ServiceContract{name: "search:decisions"},
         ambient.ServiceContract{name: "cmd:decide"},
         ambient.ServiceContract{name: "cmd:decisions"},
         ambient.ServiceContract{name: "cmd:ack"},
@@ -49,6 +50,9 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("decisions", [("00001_decisions.sql", SCHEMA)])?
       let _ = ctx.provide_fn("decisions:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { import_(st, bus, ctx, v) })
+      let _ = ctx.provide_fn("search:decisions", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        Ok(json.to_value(commands.hits("decision", st.query("SELECT '#' || id || ' ' || by AS ref_, text, at_ms FROM decisions WHERE ${commands.holds("text")} ORDER BY at_ms DESC LIMIT 200", [sql.str(ambient.get_str(v, "terms"))])?).map_err(db_err)?))
+      })
       let _ = ctx.provide_fn("check:decisions", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st, ctx)?)) })
       cmds.add(ctx, "decide", cli.command("decide", "record a decision and tell the agents it concerns (leads)", args: [cli.rest("text", "the decision", min: 1)], flags: [
         cli.str_flag("to", "who must confirm it: ann,bob or all", required: true),
