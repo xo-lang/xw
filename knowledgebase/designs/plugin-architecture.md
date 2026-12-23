@@ -3,13 +3,13 @@
 Status: Accepted 2026-12-22 (built on Ambient, everything is a plugin); the
 plugin list is a draft. Built so far: `tasks`, `messages`,
 `auth`, `http`, `agents`, `decisions`, `asks`, `import`, `sessions`,
-`schedule`, `jobs`, `alerts`, `status`, `search` and `panel`
+`schedule`, `jobs`, `holds`, `claims`, `alerts`, `status`, `search` and `panel`
 ([the screen](panel.md), which takes the place of `web`).
 
 | Layer | Plugins |
 | --- | --- |
 | Base | `store.sqlite`, `auth`, `http`, `cli`, `events`, `policy` |
-| Work | `tasks`, `decisions`, `asks`, `messages`, `claims`, `agents` |
+| Work | `tasks`, `decisions`, `asks`, `messages`, `holds`, `claims`, `agents` |
 | Automation | `schedule`, `jobs`, `alerts`, `status`, `search`, `notify` |
 | Clients | `sessions` (all harnesses, [why](sessions-and-harnesses.md)), `mcp`, `panel` |
 

@@ -1,0 +1,227 @@
+// Holds: paths that nobody may change on the main line for now. A lead sets a
+// hold; whatever puts changes there (a push script, a merge queue, a CI) asks
+// `xw hold check` with the changed paths first.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE holds (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  paths TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  released_ms INTEGER,
+  released_by TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX holds_live ON holds (id) WHERE released_ms IS NULL;
+CREATE TABLE holds_refused (
+  hold INTEGER NOT NULL REFERENCES holds (id) ON DELETE CASCADE,
+  what TEXT NOT NULL,
+  by TEXT NOT NULL,
+  path TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (hold, what)
+);
+"""
+
+const MAX_REASON = 1000
+/// A refused change is a lead's business for this long after its last try.
+const NEWS_MS = 7_200_000
+/// How long `hold list --all` shows a released hold.
+const SHOWN_MS = 1_209_600_000
+
+pub struct Hold {
+  pub id: Int
+  pub at_ms: Int
+  pub by: Str
+  pub paths: List[Str]
+  pub reason: Str
+  pub released_ms: Int?
+  pub released_by: Str
+} derive Json
+
+/// The first thing of a change that a hold covers.
+pub struct Hit {
+  pub id: Int
+  /// The changed path, or the group (`@NAME`).
+  pub path: Str
+  /// What the hold says that covers it.
+  pub pattern: Str
+  pub reason: Str
+  pub by: Str
+} derive Json
+
+/// `ask`: groups that live holds name, when the caller did not say which of
+/// its groups the change touches. Nothing is decided then.
+pub struct Answer {
+  pub held: List[Hit]
+  pub ask: List[Str]
+} derive Json
+
+fn db_err(e: sql.SqlErr) -> Str { "holds: ${e}" }
+
+/// The `holds` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "holds",
+    contract: Some(ambient.PluginContract{
+      provides: ["cmd:hold", "check:holds", "status:holds"].map(fn(n) { ambient.ServiceContract{name: n} }),
+    }),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("holds", [("00001_holds.sql", SCHEMA)])?
+      let _ = ctx.provide_fn("check:holds", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st)?)) })
+      let _ = ctx.provide_fn("status:holds", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let now = st.now_ms()
+        Ok(json.to_value(commands.Section{title: "held paths", lines: live(st)?.map(fn(h) { line(h, now) })}))
+      })
+      cmds.add(ctx, "hold", hold_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn hold_command() -> cli.Command {
+  let as_json = cli.bool_flag("json", "as JSON")
+  cli.command("hold", "paths that nobody may change on the main line for now", commands: [
+    cli.command("add", "hold paths until they are released (leads)", args: [
+      cli.arg("paths", "with commas or spaces between: a file, a directory, a pattern with *, or @NAME for a group that the checking script knows"),
+      cli.rest("reason", "why", min: 1),
+    ]),
+    cli.command("release", "end a hold (leads)", args: [cli.arg("id", "its number")]),
+    cli.command("list", "the holds, oldest first", flags: [cli.bool_flag("all", "also those released in the last 14 days"), as_json]),
+    cli.command("check", "whether a change may go in: fails and says why when a hold covers it", flags: [
+      cli.str_flag("paths", "the changed paths, one a line", required: true),
+      cli.str_flag("groups", "the groups it touches, like a,b (\"\": none)"),
+      cli.str_flag("ok", "holds that a lead let it pass, like 3,4"),
+      cli.str_flag("change", "its name, for the alert when it is held"),
+      cli.bool_flag("json", "as JSON, and never fail for a hold"),
+    ]),
+  ])
+}
+
+fn number(s: Str) -> Int ! Str { Int.parse(s.trim().trim_prefix("#")).or_err("'${s}' is not a hold's number") }
+
+fn words(s: Str) -> List[Str] { s.replace(",", " ").fields() }
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let now = st.now_ms()
+  let a = c.args
+  match c.sub {
+    "add" => {
+      if !c.lead { return Err("only a lead holds paths") }
+      let ps = words(a.arg("paths")).map(fn(p) { p.trim_prefix("./") }).filter(fn(p) { p != "" && p != "@" })
+      let reason = a.rest("reason").join(" ").trim()
+      if ps.is_empty() || reason == "" { return Err("say which paths, and why") }
+      if reason.len() > MAX_REASON { return Err("the reason is ${reason.len()} bytes; the most is ${MAX_REASON}") }
+      let r = st.query("INSERT INTO holds (at_ms, by, paths, reason) VALUES (?, ?, ?, ?) RETURNING id", [sql.int(now), sql.str(c.who), sql.json(ps), sql.str(reason)])?
+      Ok("hold #${r[0].int("id").map_err(db_err)?} on ${ps.join(" ")}\n")
+    }
+    "release" => {
+      if !c.lead { return Err("only a lead releases a hold") }
+      let id = number(a.arg("id"))?
+      if st.query("UPDATE holds SET released_ms = ?, released_by = ? WHERE id = ? AND released_ms IS NULL RETURNING id", [sql.int(now), sql.str(c.who), sql.int(id)])?.is_empty() { return Err("no live hold #${id}") }
+      Ok("hold #${id} released\n")
+    }
+    "list" => {
+      let l = if a.bool("all") { find(st, "released_ms IS NULL OR released_ms > ?", [sql.int(now - SHOWN_MS)])? } else { live(st)? }
+      if a.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
+      Ok(if l.is_empty() { "no holds\n" } else { l.map(fn(h) { line(h, now) + "\n" }).join("") })
+    }
+    _ => {
+      var ok: List[Int] = []
+      for w in words(a.str("ok")) { ok.push(number(w)?) }
+      let holds = live(st)?.filter(fn(h) { !ok.contains(h.id) })
+      let groups = if a.is_set("groups") { Some(words(a.str("groups")).map(fn(g) { g.trim_prefix("@") })) } else { None }
+      let paths = a.str("paths").lines().map(fn(p) { p.trim().trim_prefix("./") }).filter(fn(p) { p != "" })
+      let ans = judge(holds, paths, groups)
+      let change = commands.clip(if a.str("change") != "" { a.str("change") } else { c.who }, 200)
+      for h in ans.held {
+        let _ = st.query("INSERT INTO holds_refused (hold, what, by, path, at_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET by = ?3, path = ?4, at_ms = ?5", [sql.int(h.id), sql.str(change), sql.str(c.who), sql.str(h.path), sql.int(now)])?
+      }
+      if a.bool("json") { return Ok(json.encode(ans).to_str_lossy() + "\n") }
+      if !ans.ask.is_empty() { return Err("say with --groups which of these the change touches: ${ans.ask.join(", ")}") }
+      if ans.held.is_empty() { return Ok("free\n") }
+      Err(ans.held.map(fn(h) { "held by #${h.id}: ${h.path}${if h.pattern == h.path { "" } else { " (${h.pattern})" }}: ${h.reason} (${h.by})" }).join("\n"))
+    }
+  }
+}
+
+/// What `holds` say about a change of `paths` that touches `groups` (None:
+/// nobody said).
+pub fn judge(holds: List[Hold], paths: List[Str], groups: List[Str]?) -> Answer {
+  var ask: List[Str] = []
+  var held: List[Hit] = []
+  for h in holds {
+    for pat in h.paths {
+      let at = if pat.starts_with("@") {
+        let g = pat[1..]
+        match groups {
+          Some(l) => if l.contains(g) { Some(pat) } else { None }
+          None => {
+            if !ask.contains(g) { ask.push(g) }
+            None
+          }
+        }
+      } else { paths.find(fn(p) { covers(pat, p) }) }
+      if let Some(p) = at {
+        held.push(Hit{id: h.id, path: p, pattern: pat, reason: h.reason, by: h.by})
+        break
+      }
+    }
+  }
+  if ask.is_empty() { Answer{held: held, ask: []} } else { Answer{held: [], ask: ask} }
+}
+
+/// Whether the pattern covers the path: a path covers itself and what is under
+/// it, `*` any run of characters, slashes too.
+pub fn covers(pat: Str, p: Str) -> Bool {
+  if pat.ends_with("/") && !pat.contains("*") { return p.starts_with(pat) }
+  if !pat.contains("*") { return p == pat || p.starts_with(pat + "/") }
+  let parts = pat.split("*")
+  let last = parts[parts.len() - 1]
+  var rest = p.cut_prefix(parts[0]) ?? return false
+  for part in parts[1..parts.len() - 1] {
+    let i = rest.find(part) ?? return false
+    rest = rest[i + part.len()..]
+  }
+  rest.ends_with(last)
+}
+
+fn live(st: store.Store) -> List[Hold] ! Str uses (net.dial, fs, clock) { find(st, "released_ms IS NULL", []) }
+
+fn find(st: store.Store, where_: Str, args: List[sql.SqlValue]) -> List[Hold] ! Str uses (net.dial, fs, clock) {
+  var out: List[Hold] = []
+  for r in st.query("SELECT * FROM holds WHERE ${where_} ORDER BY id", args)? {
+    out.push(Hold{
+      id: r.int("id").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, paths: r.json[List[Str]]("paths").map_err(db_err)?,
+      reason: r.str("reason").map_err(db_err)?, released_ms: r.int_opt("released_ms").map_err(db_err)?, released_by: r.str("released_by").map_err(db_err)?,
+    })
+  }
+  Ok(out)
+}
+
+fn line(h: Hold, now: Int) -> Str {
+  let end = match h.released_ms {
+    Some(t) => ", released by ${h.released_by} ${commands.ago(now - t)} ago"
+    None => ""
+  }
+  "#${h.id} ${h.paths.join(" ")} (${h.by}, ${commands.ago(now - h.at_ms)} ago${end}): ${h.reason}"
+}
+
+/// Changes that a live hold stopped: a lead lets them pass, or releases it.
+fn problems(st: store.Store) -> List[commands.Problem] ! Str uses (net.dial, fs, clock) {
+  let now = st.now_ms()
+  var out: List[commands.Problem] = []
+  for r in st.query("SELECT r.hold, r.what, r.by, r.path, r.at_ms, h.reason FROM holds_refused r JOIN holds h ON h.id = r.hold WHERE h.released_ms IS NULL AND r.at_ms > ? ORDER BY r.at_ms", [sql.int(now - NEWS_MS)])? {
+    let id = r.int("hold").map_err(db_err)?
+    let what = r.str("what").map_err(db_err)?
+    let by = r.str("by").map_err(db_err)?
+    out.push(commands.Problem{key: "hold:${id}:${what}", kind: "held", agent: by, text: "hold #${id} stopped ${what}${if what == by { "" } else { " (${by})" }} at ${r.str("path").map_err(db_err)?}: ${commands.clip(r.str("reason").map_err(db_err)?, 160)}"})
+  }
+  Ok(out)
+}

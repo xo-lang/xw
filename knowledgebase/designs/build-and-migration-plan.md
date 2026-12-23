@@ -20,8 +20,8 @@ keeps running until this one is proven.
    took 150 ms, but over the internet. Through a server on the same machine
    the new one takes 4 ms; compare again when it is hosted.
 3. The other plugins. Enough for step 5 since 2026-12-22: the work plugins,
-   `sessions`, `schedule`, `alerts` and `status`. `jobs` since 2026-12-23.
-   Still to come: `notify`, `claims`, `policy`. `panel` took the place of `web`.
+   `sessions`, `schedule`, `alerts` and `status`. `jobs`, `holds` and
+   `claims` since 2026-12-23. Still to come: `notify`, `policy`. `panel` took the place of `web`.
 4. Done: an importer from the old database, rehearsed on that day's data
    ([result](team-plugins.md)).
 5. Skipped by the owner's choice (2026-12-22): both systems side by side.
@@ -32,7 +32,9 @@ keeps running until this one is proven.
    waits and exit codes as the old system. A small script on the agents' machine
    sends each command to the right system. Left in the old one: holds, claims
    and their alerts, news of ended jobs, and what scripts ask before a run
-   (estimates, checks, plans). To build: `claims`, `policy`, `notify`.
+   (estimates, checks, plans). [Holds and claims](holds-and-claims.md) are built
+   and answer as the old ones do (2,940 checks of real changes, 137 claims), not
+   switched yet. To build: `policy`, `notify`.
 7. A scan of the whole history for secrets and private names, a security
    review of login, tokens and the web UI, a license, then public.
 8. The old repository is archived, not deleted.

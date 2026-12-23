@@ -1,0 +1,17 @@
+fn h(id: Int, paths: List[Str]) -> Hold { Hold{id: id, at_ms: 0, by: "lead", paths: paths, reason: "why", released_ms: None, released_by: ""} }
+
+test "what a pattern covers" {
+  for (pat, p) in [("src/", "src/a/x.xo"), ("src", "src/a.xo"), ("a/b.xo", "a/b.xo"), ("a/*.xo", "a/b.xo"), ("*_test.xo", "a/b_test.xo"), ("a*b*c", "axxbyyc"), ("*", "é"), ("a*/", "ab/")] { expect((pat, p, covers(pat, p))) == (pat, p, true) }
+  for (pat, p) in [("src/", "srcx/a.xo"), ("src", "srcx"), ("a/*.xo", "a/b/c.go"), ("a*b*c", "axxcyyb"), ("ab*ba", "aba"), ("a*é", "aè"), ("é*", "è")] { expect((pat, p, covers(pat, p))) == (pat, p, false) }
+}
+
+test "what holds say about a change" {
+  let l = [h(1, ["docs/", "src/*.xo"]), h(2, ["@core"]), h(3, ["src/a.xo"])]
+  let a = judge(l, ["x", "src/a.xo"], Some([]))
+  expect(a.held.map(fn(x) { (x.id, x.path, x.pattern) })) == [(1, "src/a.xo", "src/*.xo"), (3, "src/a.xo", "src/a.xo")]
+  expect(judge(l, ["x"], Some(["core"])).held.map(fn(x) { (x.id, x.path) })) == [(2, "@core")]
+  // Until the caller says, nothing is decided.
+  let q = judge(l, ["src/a.xo"], None)
+  expect((q.held.len(), q.ask)) == (0, ["core"])
+  expect(judge([l[0]], ["x"], None).ask) == []
+}

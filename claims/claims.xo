@@ -1,0 +1,121 @@
+// Claims: the next number of a series, for agents that work at the same time.
+// Two of them can never get the same one, and a claimed number is never free
+// again.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE claims (
+  series TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  label TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  what TEXT NOT NULL,
+  PRIMARY KEY (series, n)
+);
+"""
+
+const MAX_WHAT = 300
+const MAX_DIGITS = 9
+const MAX_RECORD = 1000
+
+pub struct Claim {
+  pub series: Str
+  pub n: Int
+  /// The number as it is written: with its zeros, after the prefix.
+  pub label: Str
+  pub at_ms: Int
+  /// Whom it is for.
+  pub by: Str
+  pub what: Str = ""
+} derive Json
+
+fn db_err(e: sql.SqlErr) -> Str { "claims: ${e}" }
+
+/// The `claims` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "claims",
+    contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{name: "cmd:claim"}]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+      st.migrate("claims", [("00001_claims.sql", SCHEMA)])?
+      cmds.add(ctx, "claim", claim_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { command(st, c) })
+    },
+  }
+}
+
+fn claim_command() -> cli.Command {
+  cli.command("claim", "the next number of a series, never the same for two agents", commands: [
+    cli.command("next", "claim the next number and print it", args: [cli.arg("series", "what is numbered"), cli.rest("what", "what the number is for")], flags: [
+      cli.int_flag("after", "the highest number that is taken elsewhere, like in the files of the main line"),
+      cli.int_flag("digits", "write it with this many, zeros first; the series ends when they are used up"),
+      cli.str_flag("prefix", "write this before it"),
+      cli.str_flag("for", "whom it is for, when that is not you"),
+    ]),
+    cli.command("list", "the claimed numbers, oldest first", args: [cli.arg("series", "only this one's", optional: true)], flags: [cli.bool_flag("json", "as JSON")]),
+    cli.command("record", "add numbers that were claimed elsewhere; those known here stay as they are (leads)", flags: [cli.str_flag("data", "a list of claims as JSON", required: true)]),
+  ])
+}
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let a = c.args
+  match c.sub {
+    "next" => {
+      let what = commands.clip(a.rest("what").join(" ").trim(), MAX_WHAT)
+      let by = commands.clip(if a.str("for") != "" { a.str("for") } else { c.who }, 64)
+      Ok(next(st, series(a.arg("series"))?, a.int("after"), a.int("digits"), a.str("prefix"), by, what)? + "\n")
+    }
+    "record" => {
+      if !c.lead { return Err("only a lead records claims") }
+      let l = json.decode[List[Claim]](a.str("data").bytes()) ?? e => return Err("--data: ${e}")
+      if l.len() > MAX_RECORD { return Err("at most ${MAX_RECORD} claims at a time") }
+      for x in l {
+        let _ = series(x.series)?
+        if x.n < 1 || x.label == "" { return Err("${x.series}: a claim needs a number from 1 and its label") }
+      }
+      let added = st.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+        var added = 0
+        for x in l {
+          let r = tx.query("INSERT INTO claims (series, n, label, at_ms, by, what) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING n", [sql.str(x.series), sql.int(x.n), sql.str(x.label), sql.int(x.at_ms), sql.str(x.by), sql.str(commands.clip(x.what, MAX_WHAT))]).map_err(db_err)?
+          added += r.len()
+        }
+        Ok(added)
+      })?
+      Ok("recorded ${added}, knew ${l.len() - added}\n")
+    }
+    _ => {
+      var l: List[Claim] = []
+      for r in st.query("SELECT * FROM claims WHERE ?1 = '' OR series = ?1 ORDER BY at_ms, series, n", [sql.str(a.arg_opt("series") ?? "")])? {
+        l.push(Claim{series: r.str("series").map_err(db_err)?, n: r.int("n").map_err(db_err)?, label: r.str("label").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, what: r.str("what").map_err(db_err)?})
+      }
+      if a.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
+      let now = st.now_ms()
+      Ok(if l.is_empty() { "no claims\n" } else { l.map(fn(x) { "${x.series} ${x.label} ${x.by}, ${commands.ago(now - x.at_ms)} ago${if x.what == "" { "" } else { ": ${x.what}" }}\n" }).join("") })
+    }
+  }
+}
+
+fn series(s: Str) -> Str ! Str {
+  if s == "" || s.len() > 64 || s.contains(" ") { Err("'${s}' cannot name a series (one word, at most 64 bytes)") } else { Ok(s) }
+}
+
+fn next(st: store.Store, series: Str, after: Int, digits: Int, prefix: Str, by: Str, what: Str) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  if after < 0 || digits < 0 || digits > MAX_DIGITS || prefix.len() > 32 { return Err("--after is a number from 0, --digits at most ${MAX_DIGITS}, --prefix at most 32 bytes") }
+  let now = st.now_ms()
+  st.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+    let top = tx.query_one("SELECT coalesce(max(n), 0) AS n FROM claims WHERE series = ?", [sql.str(series)]).map_err(db_err)?.int("n").map_err(db_err)?
+    let n = top.max(after) + 1
+    var label = "${n}"
+    if digits > 0 && label.len() > digits { return Err("${series} is full: no number of ${digits} digits after ${n - 1}") }
+    while label.len() < digits { label = "0" + label }
+    label = prefix + label
+    let _ = tx.exec("INSERT INTO claims (series, n, label, at_ms, by, what) VALUES (?, ?, ?, ?, ?, ?)", [sql.str(series), sql.int(n), sql.str(label), sql.int(now), sql.str(by), sql.str(what)]).map_err(db_err)?
+    Ok(label)
+  })
+}

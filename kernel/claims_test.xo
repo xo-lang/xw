@@ -1,0 +1,53 @@
+test "a hold stops a change until it is let pass or released" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "holds")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let run = fn(who: Str, line: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line) }
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { run(who, line.fields()) }
+  expect(go("ann", "hold list")) == Ok("no holds\n")
+  expect(go("ann", "hold check --paths src/a.xo")) == Ok("free\n")
+  expect(go("ann", "hold add src/ mine")) == Err("only a lead holds paths")
+  expect(run("lead", ["hold", "add", "./src/, docs/x.md", "the", "rewrite"])) == Ok("hold #1 on src/ docs/x.md\n")
+  expect(run("ann", ["hold", "check", "--change", "ann-fix", "--paths", "README.md\nsrc/a b.xo\n"])) == Err("held by #1: src/a b.xo (src/): the rewrite (lead)")
+  expect(go("ann", "hold check --paths README.md")) == Ok("free\n")
+  expect(go("ann", "hold check --paths src/a.xo --ok #1")) == Ok("free\n")
+  expect(go("ann", "hold check --paths src/a.xo --ok x").is_err()) == true
+  expect(go("lead", "alerts")?.contains("hold #1 stopped ann-fix (ann) at src/a b.xo: the rewrite")) == true
+  expect(go("ann", "status")?.contains("#1 src/ docs/x.md (lead, 0s ago): the rewrite")) == true
+  expect(go("lead", "hold add @core until the release")) == Ok("hold #2 on @core\n")
+  expect(go("ann", "hold check --paths README.md")) == Err("say with --groups which of these the change touches: core")
+  expect(go("ann", "hold check --paths README.md --json")) == Ok("{\"held\":[],\"ask\":[\"core\"]}\n")
+  expect(run("ann", ["hold", "check", "--paths", "README.md", "--groups", ""])) == Ok("free\n")
+  expect(go("ann", "hold check --paths README.md --groups core --json")) == Ok("{\"held\":[{\"id\":2,\"path\":\"@core\",\"pattern\":\"@core\",\"reason\":\"until the release\",\"by\":\"lead\"}],\"ask\":[]}\n")
+  expect(go("ann", "hold release 1")) == Err("only a lead releases a hold")
+  expect(go("lead", "hold release #1")) == Ok("hold #1 released\n")
+  expect(go("lead", "hold release 1")) == Err("no live hold #1")
+  expect(go("lead", "hold list")?.contains("#1")) == false
+  expect(go("lead", "hold list --all")?.contains("released by lead 0s ago): the rewrite")) == true
+  expect(go("ann", "hold check --groups= --paths src/a.xo")) == Ok("free\n")
+  k.stop()?
+}
+
+test "a number is claimed once" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "claims")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  expect(go("ann", "claim list")) == Ok("no claims\n")
+  expect(go("ann", "claim next adr --after 727 --digits 4 http client")) == Ok("0728\n")
+  expect(go("bob", "claim next adr --after 3 --digits 4")) == Ok("0729\n")
+  expect(go("bob", "claim next E09 --after 22 --digits 2 --prefix E09 --for cy")) == Ok("E0923\n")
+  expect(go("bob", "claim next E09 --after 99 --digits 2")) == Err("E09 is full: no number of 2 digits after 99")
+  expect(go("bob", "claim next plain")) == Ok("1\n")
+  expect(go("bob", "claim next adr --after -1").is_err()) == true
+  expect(go("bob", "claim list adr")) == Ok("adr 0728 ann, 0s ago: http client\nadr 0729 bob, 0s ago\n")
+  expect(go("bob", "claim list E09")?.contains("E0923 cy")) == true
+  // What was claimed elsewhere, twice; what is known here wins.
+  let data = """claim record --data [{"series":"adr","n":729,"label":"0729","at_ms":1,"by":"x"},{"series":"adr","n":900,"label":"0900","at_ms":1,"by":"x","what":"old"}]"""
+  expect(go("ann", data)) == Err("only a lead records claims")
+  expect(go("lead", data)) == Ok("recorded 1, knew 1\n")
+  expect(go("lead", data)) == Ok("recorded 0, knew 2\n")
+  expect(go("bob", "claim next adr --digits 4")) == Ok("0901\n")
+  expect(go("bob", "claim list adr --json")?.contains("\"by\":\"bob\",\"what\":\"\"")) == true
+  k.stop()?
+}
