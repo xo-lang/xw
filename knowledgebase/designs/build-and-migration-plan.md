@@ -59,3 +59,7 @@ in it. For each file or function brought over:
 3. Run `scripts/leakcheck.sh` before the commit
    ([how it works](../infrastructure/leak-check.md)). History counts: what
    was committed once is published later.
+
+2026-12-23: the [security review](security.md) and the license (MIT) are done. Left
+before the public release: an Ambient version that `xo.mod` can name. There are no
+release binaries for now; build from source.

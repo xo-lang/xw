@@ -17,3 +17,7 @@ alerts work from the command line, on one machine or through a server
 (`xw hook-config`). It needs an
 Ambient version that is not released yet ([building](knowledgebase/infrastructure/building-and-testing.md)).
 The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
