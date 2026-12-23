@@ -18,7 +18,6 @@ alerts work from the command line, on one machine or through a server
 (`xw hook-config`).
 
 There are no release binaries yet: [build `xw` from source](knowledgebase/infrastructure/building-and-testing.md).
-That needs an Ambient version that is not released yet.
 The rest is in [knowledgebase/designs/](knowledgebase/designs/README.md).
 
 ## License

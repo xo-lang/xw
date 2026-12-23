@@ -2,9 +2,9 @@
 
 Last verified: 2026-12-23, with xo 0.63.2.
 
-Workstream needs a version of [Ambient](https://github.com/xo-lang/ambient) that is
-not released yet. Until it is, check out its branch `effects-prototype`, and
-point `xo.work` (ignored by git) at it:
+`xo` fetches [Ambient](https://github.com/xo-lang/ambient), the framework
+Workstream is built on, in the version that `xo.mod` names. To try a change to
+Ambient first, point an `xo.work` (ignored by git) at your copy:
 
 ```
 xo preview

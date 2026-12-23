@@ -5,7 +5,7 @@ Status: Accepted 2026-12-22
 Workstream replaced an older private system that was in daily use. The old one kept
 running until this one had taken over each part, and stopped on 2026-12-23.
 
-1. Done on a branch, not released: Ambient: permissions, contracts, safe unmount, then `store` and `events`.
+1. Done, Ambient v0.2.0: permissions, contracts, safe unmount, then `store` and `events`.
 2. A first slice here: the kernel, `store.sqlite`, `events`, `cli`, `tasks`
    and `messages`. It passes if:
    - a new task still delivers its message when the process is killed
