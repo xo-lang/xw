@@ -36,3 +36,10 @@ test "fixed times are in their zone, also when the clocks change" {
   expect(last) == ms("2026-03-07 02:30")?
   expect(next > last) == true
 }
+
+test "the end of a text starts with a whole character" {
+  expect(end_of("aéb".bytes(), 9)) == "aéb".bytes()
+  expect(end_of("aéb".bytes(), 3)) == "éb".bytes()
+  expect(end_of("aéb".bytes(), 2)) == b"b"
+  expect(end_of(b"", 2)) == b""
+}

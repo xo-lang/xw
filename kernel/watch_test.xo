@@ -172,6 +172,8 @@ test "any free machine runs a job, each run on one only" uses (clock, fs, net, l
   expect(go("lead", "schedule list")?.starts_with("often: running on a")) == true
   let _ = go("a", "schedule ended often --run 1 --code 3")?
   expect(go("lead", "alerts")?.contains("job-failed, 0s: often failed on a: exit code 3")) == true
+  expect(go("ann", "schedule log often")) == Err("only a lead reads a job's output")
+  expect(go("lead", "schedule log often")) == Ok("often sends nothing (xw schedule set --send-log); the whole output of its last run is on a\n")
   // Asked for, it runs on another machine; the old run's report changes nothing.
   let _ = go("lead", "schedule now often")?
   expect(beat("b", 1, 4, "")) == Ok("often#2")

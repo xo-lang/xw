@@ -38,6 +38,11 @@ CREATE TABLE schedule_runners (
 );
 """
 
+const LOG = """
+-- +goose Up
+ALTER TABLE schedule ADD COLUMN log TEXT NOT NULL DEFAULT '';
+"""
+
 const SILENT_MS = 600_000
 /// A job that is due for this long and does not start is a problem.
 const LATE_MS = 1_800_000
@@ -78,7 +83,7 @@ pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, f
       provides: ["check:schedule", "status:schedule", "cmd:schedule"].map(fn(n) { ambient.ServiceContract{name: n} }),
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("schedule", [("00001_schedule.sql", SCHEMA)])?
+      st.migrate("schedule", [("00001_schedule.sql", SCHEMA), ("00002_log.sql", LOG)])?
       let _ = ctx.provide_fn("check:schedule", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(problems(st)?)) })
       let _ = ctx.provide_fn("status:schedule", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let now = st.now_ms()
@@ -104,16 +109,18 @@ fn schedule_command() -> cli.Command {
       cli.str_flag("on", "the only runner that may run it"),
       cli.strs_flag("needs", "a label its runner must have (repeat for more)"),
       cli.bool_flag("again", "it may safely start over on another machine when its own is lost"),
+      cli.bool_flag("send-log", "when it fails, send the last 4 KB of its output to xw (it must print no secrets)"),
     ]),
     cli.command("remove", "forget a job (leads)", args: [name]),
     cli.command("pause", "start it no more (leads)", args: [name]),
     cli.command("resume", "start it again from its next time (leads)", args: [name]),
     cli.command("now", "start it once, soon (leads)", args: [name]),
+    cli.command("log", "the end of a failed job's output, if it was set with --send-log (leads)", args: [name]),
     cli.command("runners", "the machines that run jobs"),
     cli.command("admit", "let an agent's machine run jobs (leads)", args: [machine]),
     cli.command("dismiss", "give a runner no more jobs (leads)", args: [machine]),
     cli.command("beat", "what a runner calls: which jobs to start", flags: [cli.str_flag("state", "what it is and runs, as JSON", required: true)]),
-    cli.command("ended", "what a runner calls: a job ended", args: [name], flags: [cli.int_flag("run", "the run's number", required: true), cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it")]),
+    cli.command("ended", "what a runner calls: a job ended", args: [name], flags: [cli.int_flag("run", "the run's number", required: true), cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it"), cli.str_flag("log", "the end of its output")]),
   ])
 }
 
@@ -215,7 +222,7 @@ fn problems(st: store.Store) -> List[commands.Problem] ! Str uses (net.dial, fs,
   }
   for r in all {
     // A failure stands until the job passes, also while it runs again.
-    if r.code != 0 { out.push(commands.Problem{key: "job:${r.job.name}", kind: "job-failed", agent: r.runner, text: "${r.job.name} failed on ${r.runner}: ${r.how()}"}) }
+    if r.code != 0 { out.push(commands.Problem{key: "job:${r.job.name}", kind: "job-failed", agent: r.runner, text: "${r.job.name} failed on ${r.runner}: ${r.how()}${if r.job.send_log { " (xw schedule log ${r.job.name})" } else { "" }}"}) }
     if r.running() || up.is_empty() { continue }
     let why = up.map(fn(m) { unfit(r.job, m.name, m.labels, m.allow).map(fn(w) { "${m.name}: ${w}" }) ?? "" })
     let wait = if why.all(fn(w) { w != "" }) { "no machine that is up can run ${r.job.name} (${why.join("; ")})" } else {
@@ -256,14 +263,14 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
   if c.sub == "ended" {
     // A runner repeats a report until it is taken, and a run that was counted
     // as lost is over: neither may touch a newer run.
-    exec("UPDATE schedule SET ended_ms = ?, code = ?, note = ?, retried = 0 WHERE name = ? AND run = ? AND runner = ? AND ended_ms IS NULL", [sql.int(now), sql.int(c.args.int("code")), sql.str(commands.clip(c.args.str("note"), 200)), sql.str(name), sql.int(c.args.int("run")), sql.str(c.who)])?
+    exec("UPDATE schedule SET ended_ms = ?, code = ?, note = ?, log = ?, retried = 0 WHERE name = ? AND run = ? AND runner = ? AND ended_ms IS NULL", [sql.int(now), sql.int(c.args.int("code")), sql.str(commands.clip(c.args.str("note"), 200)), sql.str(end_of(c.args.str("log").bytes(), LOG_END).to_str_lossy()), sql.str(name), sql.int(c.args.int("run")), sql.str(c.who)])?
     return Ok("noted\n")
   }
-  if c.sub != "show" && !c.lead { return Err("only a lead changes the schedule") }
+  if c.sub != "show" && !c.lead { return Err(if c.sub == "log" { "only a lead reads a job's output" } else { "only a lead changes the schedule" }) }
   match c.sub {
     "set" => {
       let a = c.args
-      let j = Job{name: name, run: a.rest("run"), every: a.str("every"), at: a.strs("at"), zone: a.str("zone"), dir: a.str("dir"), timeout: a.str("timeout"), on: a.str("on"), needs: a.strs("needs"), again: a.bool("again")}
+      let j = Job{name: name, run: a.rest("run"), every: a.str("every"), at: a.strs("at"), zone: a.str("zone"), dir: a.str("dir"), timeout: a.str("timeout"), on: a.str("on"), needs: a.strs("needs"), again: a.bool("again"), send_log: a.bool("send-log")}
       check(j).map_err(fn(e) { "${name}: ${e}" })?
       let old = rows(st)?.find(fn(r) { r.job.name == name })
       // A new time counts from now on; an unchanged one that is due stays due.
@@ -288,6 +295,12 @@ fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, c
   let r = rows(st)?.find(fn(r) { r.job.name == name }) ?? return Err("no job '${name}' (xw schedule list)")
   match c.sub {
     "show" => return Ok(json.encode(r.job).to_str_lossy() + "\n")
+    "log" => {
+      let log = st.query("SELECT log FROM schedule WHERE name = ?", [sql.str(name)])?.first().or_err("no job '${name}'")?.str("log").map_err(db_err)?
+      if log != "" { return Ok(log.trim_end() + "\n") }
+      let whole = if r.runner == "" { "" } else { "; the whole output of its last run is on ${r.runner}" }
+      return Ok(if r.job.send_log { "nothing was sent${whole}\n" } else { "${name} sends nothing (xw schedule set --send-log)${whole}\n" })
+    }
     "remove" => {
       // Added again under its old name, it could run twice at once.
       if r.running() { return Err("${name} runs on ${r.runner}: pause it, and remove it when it has ended") }
@@ -336,7 +349,7 @@ fn beat(st: store.Store, who: Str, lead: Bool, b: Beat) -> Answer ! Str uses (ne
       }
       // Once only: a job that takes its machine down must not take them all.
       let retry = r.job.again && !r.retried && !r.paused
-      let _ = tx.exec("UPDATE schedule SET ended_ms = ?1, code = -1, note = ?2, retried = ?3, asked_ms = CASE WHEN ?3 THEN ?1 ELSE asked_ms END WHERE name = ?4", [sql.int(now), sql.str(lost), sql.int(if retry { 1 } else { 0 }), sql.str(r.job.name)]).map_err(db_err)?
+      let _ = tx.exec("UPDATE schedule SET ended_ms = ?1, code = -1, note = ?2, log = '', retried = ?3, asked_ms = CASE WHEN ?3 THEN ?1 ELSE asked_ms END WHERE name = ?4", [sql.int(now), sql.str(lost), sql.int(if retry { 1 } else { 0 }), sql.str(r.job.name)]).map_err(db_err)?
     }
     var due: List[(Int, Row)] = []
     for r in read_rows(tx.query(ROWS, []).map_err(db_err)?)? {

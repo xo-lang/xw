@@ -41,6 +41,9 @@ there:
 - A job gets no shell and no input. Its output stays on the machine that ran it,
   in `~/.local/state/xw/jobs/NAME.log` (the last run, at most 20 MB); xw learns
   the exit code only.
+- With `--send-log`, xw also gets the last 4 KB of what a *failed* run printed;
+  leads read it with `xw schedule log NAME`. It is off unless asked for, since
+  output can hold secrets. Only the last run's is kept.
 - At its timeout (1 h unless set), or when the runner is stopped, a job and its
   children get SIGTERM, and SIGKILL 5 s later. What a job leaves behind when it
   ends is killed too: a job cannot start a service.

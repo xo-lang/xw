@@ -6,6 +6,8 @@ use std/time
 /// A runner that was not heard of for this long has lost its jobs, so it must
 /// stop them earlier by itself (package client).
 pub const SILENT = 10m
+/// How much of a failed job's output xw may get, in bytes.
+pub const LOG_END = 4_096
 
 /// One job: `every` ("30m"), or `at` (["05:00", "17:00"], in `zone`).
 pub struct Job {
@@ -26,6 +28,8 @@ pub struct Job {
   pub needs: List[Str] = []
   /// It may safely start over: when its machine is lost, another runs it again.
   pub again: Bool = false
+  /// When it fails, xw gets the end of its output (LOG_END).
+  pub send_log: Bool = false
 } derive Json
 
 /// A run of a job. Its number keeps a late report from ending a newer run.
@@ -55,6 +59,14 @@ pub struct Answer {
   pub replaced: Bool
   pub start: List[Start]
 } derive Json
+
+/// The last `n` bytes of `b`, from the start of a character.
+pub fn end_of(b: Bytes, n: Int) -> Bytes {
+  if b.len() <= n { return b }
+  var i = b.len() - n
+  while i < b.len() && (b[i] & 0xC0) == 0x80 { i += 1 }
+  b[i..]
+}
 
 pub fn span(s: Str) -> Duration ! Str {
   let d = Duration.parse(s) ?? _ => return Err("'${s}' is not a time span like 30m or 8h")

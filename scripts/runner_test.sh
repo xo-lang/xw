@@ -45,7 +45,9 @@ mkdir "$t/jobs" "$t/a" "$t/b"
 job() { printf '#!/bin/sh\n%s\n' "$2" > "$t/jobs/$1"; chmod +x "$t/jobs/$1"; }
 lead() { "$xw" --as lead "$@"; }
 job tick "echo \$RUNNER >> $t/ticks; echo SECRET-OUTPUT"
-job bad 'exit 7'
+job bad 'echo SECRET-OUTPUT; exit 7'
+job told 'head -c 30000000 /dev/zero | tr "\0" x; echo; echo the reason; exit 3'
+job fine 'echo SECRET-OUTPUT'
 job hang "sleep 300 & echo \$! > $t/hang.pid; wait"
 job stubborn "trap '' TERM; echo \$\$ > $t/stubborn.pid; while :; do sleep 0.2; done"
 job leaves "sleep 300 & echo \$! > $t/left.pid"
@@ -56,6 +58,7 @@ set_() { local n=$1; shift; lead schedule set "$n" "$@" > /dev/null; }
 set_ tick --every 1s -- "$t/jobs/tick"
 for n in bad loud leaves; do set_ $n --every 1h -- "$t/jobs/$n"; done
 for n in hang stubborn; do set_ $n --every 1h --timeout 1s -- "$t/jobs/$n"; done
+set_ told --every 1h --send-log -- "$t/jobs/told"; set_ fine --every 1h --send-log -- "$t/jobs/fine"
 set_ none --every 1h -- "$t/jobs/no-such-program"
 set_ slow --every 1h --on a --again -- "$t/jobs/slow"
 set_ daily --at 00:00 --zone UTC -- "$t/jobs/daily"
@@ -78,6 +81,9 @@ wait_for "a job that leaves a child" 'state leaves | grep -q ": ok"'
 wait_for "a loud job" 'state loud | grep -q ": ok"'
 for f in hang stubborn left; do ! kill -0 "$(cat "$t/$f.pid")" 2>/dev/null || fail "$f still runs"; done
 [ "$(wc -c < "$t/a/loud.log")" -le 20000000 ] || fail "a log grew past its limit"
+wait_for "a job that sends its log" 'state told | grep -q "FAILED (exit code 3)"'
+lead schedule log told > "$t/told"; [ "$(tail -1 "$t/told")" = "the reason" ] && [ "$(wc -c < "$t/told")" -le 4097 ] || fail "the end of a failed job's output: $(wc -c < "$t/told") bytes"
+wait_for "a job that passes" 'state fine | grep -q ": ok"'
 [ ! -e "$t/daily" ] || fail "a new job did not wait for its time"
 [ ! -e "$t/evil" ] || fail "a program ran that the machine does not allow"
 lead alerts | grep -q 'job-waiting.*evil (a: /bin/sh is not allowed there)' || fail "no alert for a job nobody allows"
