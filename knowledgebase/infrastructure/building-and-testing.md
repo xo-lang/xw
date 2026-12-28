@@ -1,6 +1,6 @@
 # Building and testing
 
-Last verified: 2026-12-23, with xo 0.63.2.
+Last verified: 2026-12-28, with xo 0.66.7.
 
 `xo` fetches [Ambient](https://github.com/xo-lang/ambient), the framework
 Workstream is built on, in the version that `xo.mod` names. To try a change to
