@@ -8,7 +8,7 @@ Workstream starts a session on a machine to do the work. Today
 Workstream records work, and can only wake a session that is already open.
 
 Left out on purpose, for later: leads that hand out such work, and agents
-registered on demand. Until then every started session is one agent, `worker`.
+registered on demand (now in [projects-solo-team.md](projects-solo-team.md)). Until then every started session is one agent, `worker`.
 
 ## An example
 
