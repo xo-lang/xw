@@ -70,7 +70,9 @@ blocked  -> underway, cancelled
 - **`blocked` always means blocked on the owner.** Whether it is a question or
   something broken is in the report. To people it is shown under "Needs you".
 - **`waiting` never does.** It becomes `blocked` when it cannot end by itself: what
-  it waits for was cancelled or is gone, two wait for each other, or it took too long.
+  it waits for was cancelled or is gone, two wait for each other, or it took
+  longer than the project's limit. That is a day, unless the assistant sets another
+  when it adds or changes the project, by how urgent it is.
 - **In a team the lead comes first.** The project stays `underway` while anyone can go
   on, and is `blocked` only when the lead cannot solve it either.
 - A task's state `blocked` is wider: a task can be blocked on anything. A blocked
@@ -141,14 +143,39 @@ project only, and ends with the session.
 - **Which model** is a name that the machine knows, such as `strong` or `fast`. Its
   `runner.json` says which harness and model that is. The server sends only the
   name, never a command line.
-- **The owner approves a project once, before its first start**, on the phone: goal,
-  folder, models, and how many sessions at most and for how long. A lead can start
-  workers within that without asking again. Anything more is a new question.
+- **The owner approves every project before it starts**, see [Approvals](#approvals).
 - The rule that only a task with an approved skill is started stays. Two general
   skills, `solo` and `team-lead`, say how to work and report. They are
   approved like any other.
 - A start is never repeated by itself. A lead may start a worker again. When a lead
   or a solo dies, its project is `blocked`, and the owner decides.
+
+## Approvals
+
+What needs an approval depends on what the work can touch, not on its size.
+
+| What | Approval on the owner's phone |
+|---|---|
+| starting a project, solo or team | once for each project: goal, folder, models, how many sessions at most, and for how long |
+| a lead starting workers within that | none |
+| going beyond what was approved | again |
+| signing in, changing something on a website, sending a message, spending, deploying, deleting what cannot be brought back | each time, showing exactly what will happen |
+
+- **The machine enforces this, not the assistant**, which can be misled. The assistant
+  and the leads can ask for an approval and never give one.
+- **A spoken yes answers a question and approves nothing.** "Keep the old menu" is an
+  answer. Everything in the table takes the phone.
+- Only sign-ins, changes on websites and new skill versions are approved this way
+  today. For the rest, a started session must not hold the keys itself (deploying,
+  mail, chat), or it could go around the question.
+
+### Loosening it later
+
+Every start is approved at first (the owner, 2026-12-29). Later the owner may allow
+solos to start by themselves in named folders, up to a time and a number at once.
+That permission is itself approved on the phone and kept on the machine. Teams, other
+folders and the last row of the table go on asking. To decide it on facts, each
+request keeps its answer, and whether the project was then `done` or `cancelled`.
 
 ## Order of work
 
@@ -167,7 +194,6 @@ approval that those sessions cannot write.
 
 ## Not known yet
 
-- How long is too long to be `waiting`. To be tried; perhaps a day.
 - Whether two workers in one folder need a copy each. For git, likely a worktree
   for every worker, which the lead merges.
 - What a team may cost. A limit on sessions and time is simple; one on tokens needs
