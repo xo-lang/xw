@@ -226,7 +226,7 @@ request keeps its answer, and whether the project was then `done` or `cancelled`
   change the project's folder and a folder of its own that is removed afterwards, read the
   system and the compilers named in `read`, and reach port 443. It cannot read the
   user's other files, keys or tokens, talk to other programs, services or the keychain, or
-  reach this machine's own ports. `scripts/projects_test.sh` tries 28 ways out.
+  reach this machine's own ports. `scripts/projects_test.sh` tries 26 ways out.
 - **What runs later outside is closed too:** git's hooks and configuration, and the
   folders that tell editors and agents what to run. The files it writes are still
   to be read before they are run.
