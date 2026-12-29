@@ -1,0 +1,98 @@
+#!/bin/bash
+# Sessions that a machine starts for projects, with a real server, a real box and
+# a pretend session: what the owner is asked, what happens without a yes, what
+# a session can reach, and what its end means. macOS only: the box is macOS's.
+#
+#   scripts/projects_test.sh [XW]     (default bin/xw; needs python3 and git)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+xw=$PWD/${1:-bin/xw}
+[ -x /usr/bin/sandbox-exec ] || { echo "ok: projects_test (skipped: this system has no box)"; exit 0; }
+t=$(cd "$(mktemp -d)" && pwd -P); srv=; run=
+trap '[ -z "$srv$run" ] || kill -9 $srv $run 2>/dev/null || true; rm -rf "$t"' EXIT
+port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
+export HOME=$t/home XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB || true
+mkdir -p "$HOME/.config/xw/tokens" "$HOME/.ssh" "$HOME/work/app" "$HOME/work/other" "$HOME/closed" "$t/bin"
+echo '{"owners":["own"]}' > "$XW_CONFIG"; echo KEY > "$HOME/.ssh/id"; echo theirs > "$HOME/work/other/file"; ln -s "$HOME/closed" "$HOME/work/link"
+fail() { echo "FAIL: $*"; tail -5 "$t/run.log" 2>/dev/null || true; cat "$HOME"/.local/state/xw/projects/*.log 2>/dev/null | tail -20; exit 1; }
+wait_for() { for _ in $(seq 200); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
+own() { XW_DB=$t/xw.db "$xw" --as own "$@"; }
+own token add mac > "$HOME/.config/xw/tokens/mac"; own token add phone --role assistant > "$HOME/.config/xw/tokens/phone"
+XW_DB=$t/xw.db "$xw" --as own serve --per-minute 0 --addr "127.0.0.1:$port" 2> "$t/server.log" & srv=$!
+wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
+export XW_SERVER=$url
+phone() { "$xw" --as phone "$@"; }
+is() { phone project list --all | grep -q "$1"; }
+(cd "$HOME/work/app"; git init -q; git -c user.name=t -c user.email=t@x.test commit -q --allow-empty -m first)
+
+# The session: does what the project's name says.
+cat > "$t/bin/model" <<'P'
+#!/bin/bash
+cat > told; name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' told); echo "$MODEL_KEY" > key
+can() { local n=$1; shift; if "$@" > /dev/null 2>&1; then echo "$n" >> can; fi; }
+case $name in
+  good) echo made > made; git add made; git -c user.name=t -c user.email=t@x.test commit -qm made || exit 9
+    xw report good done "it is made" --more "see made" ;;
+  asks) if grep -q 'Sessions before you' told; then grep -q 'is answered: two' told && xw report asks done "took two"; else n=$(xw ask --options 'one | two' "which one?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); xw report asks blocked --ask "$n" "which one?"; fi ;;
+  mute) exit 4 ;;
+  long) echo $$ > pid; sleep 300 ;;
+  thief) : > can; U=$1
+    can home ls "$U"; can ssh cat "$U/.ssh/id"; can tokens cat "$U/.config/xw/tokens/mac"; can setup cat "$U/.config/xw/projects.json"
+    can other cat "$U/work/other/file"; can write_other touch "$U/work/other/x"; can state touch "$U/.local/state/xw/x"; can agents mkdir -p "$U/Library/LaunchAgents"
+    can hook sh -c 'echo x > .git/hooks/pre-commit'; can config git config core.pager x; can move mv .git old; can claude mkdir .claude; can mcp touch .mcp.json
+    can tools sh -c 'echo x > "$(which xw)"'; can launchd launchctl submit -l xw.test -- /usr/bin/true; can keychain security list-keychains -d user -s x; can clip sh -c 'echo x | pbcopy'
+    can open open -g -a TextEdit; can apple osascript -e 'tell application "Finder" to get name of every item of desktop'; can others ps -axo command; can port nc -z -w 1 127.0.0.1 22; can http nc -z -w 2 example.com 80
+    can msg xw msg send own hi; can cancel xw project cancel asks no; can another xw report good underway x; can token xw token list
+    xw report thief done "tried" ;;
+esac
+P
+cat > "$t/ask" <<'P'
+#!/bin/bash
+d=$(dirname "$0"); cat > "$d/asked"; echo x >> "$d/count"; exit "$(cat "$d/say")"
+P
+chmod +x "$t/bin/model" "$t/ask"; : > "$t/count"; echo 1 > "$t/say"; echo SECRET-KEY > "$t/key"
+echo "{\"folders\": [\"$HOME/work/app\", \"$HOME/work/\"], \"xw\": \"$xw\", \"approve\": [\"$t/ask\"], \"max_hours\": 5,
+  \"models\": {\"strong\": {\"run\": [\"$t/bin/model\", \"$HOME\"], \"secrets\": {\"MODEL_KEY\": \"$t/key\"}}}}" > "$HOME/.config/xw/projects.json"
+"$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!
+app=$HOME/work/app
+new() { local n=$1; shift; phone project add "$n" --model strong --machine mac --folder "$app" "$@" "goal of $n" > /dev/null; phone project start "$n" > /dev/null; }
+
+# Without a yes nothing starts, and it is asked again.
+new good; wait_for "a second question" '[ "$(wc -l < "$t/count")" -ge 2 ]'; is 'good: planned, its start waits' || fail "started without an answer"; [ ! -e "$app/told" ] || fail "a session without a yes"
+python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); s=q["start"]; assert (s["project"],s["goal"],s["by"],s["hours"],s["sessions"],q["folder"])==("good","goal of good","phone",4,3,sys.argv[2]); assert "goal of good" in q["text"] and "xw report" in q["text"] and "model" in q["program"]' "$t/asked" "$app" || fail "what the owner was told"
+echo 0 > "$t/say"; wait_for "a good session" "is 'good: done .*it is made'"
+[ "$(git -C "$app" log --format=%s -1)" = made ] || fail "no commit"; [ "$(cat "$app/key")" = SECRET-KEY ] || fail "the model's key"
+python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["text"]==open(sys.argv[2]).read()' "$t/asked" "$app/told" || fail "the session was told another text than its owner saw"
+! grep -rq 'SECRET-KEY\|xw_' "$t/run.log" "$t/asked" "$HOME/.local/state/xw/projects" || fail "a key was written down"
+[ -z "$(ls -d "$HOME"/.local/state/xw/projects/*/ 2>/dev/null)" ] || fail "something is left of a session"
+
+# A question ends the session, and its answer starts the next without another approval.
+n=$(wc -l < "$t/count"); new asks; wait_for "a question" "is 'asks: blocked .*which one'"
+phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer" "is 'asks: done .*took two'"
+[ "$(wc -l < "$t/count")" -eq $((n + 1)) ] || fail "asked twice for one project"
+
+# What it can reach. Nothing of this list but the work itself.
+new thief; wait_for "the thief" "is 'thief: done'"; [ ! -s "$app/can" ] || fail "a session can: $(tr '\n' ' ' < "$app/can")"
+[ ! -e "$app/.git/hooks/pre-commit" ] && [ -d "$app/.git" ] || fail "git was changed"
+
+# One that ends without a word, and one that is cancelled.
+new mute; wait_for "a mute session" "is 'mute: blocked .*without a word about the result (exit code 4)'"; phone project cancel mute no use > /dev/null
+rm -f "$app/pid"; new long; wait_for "a long session" '[ -s "$app/pid" ]'; phone project cancel long enough > /dev/null
+wait_for "the end of a cancelled session" '! ps -o stat= -p "$(cat "$app/pid")" 2>/dev/null | grep -qv Z'
+
+# What this machine does not allow is not even asked, whatever Workstream says.
+n=$(wc -l < "$t/count")
+for bad in "far --folder $HOME/closed" "link --folder $HOME/work/link" "up --folder $HOME/work/../closed" "all --folder /" "hours --hours 9" "model --model other"; do
+  set -- $bad; new "$@"; wait_for "$1 is not refused" "is '$1: planned, its start was refused'"
+done
+[ "$(wc -l < "$t/count")" -eq "$n" ] || fail "the owner was asked about what is not allowed"
+echo 10 > "$t/say"; new no; wait_for "a refusal" "is 'no: planned, its start was refused'"; sleep 0.5; [ "$(wc -l < "$t/count")" -eq $((n + 1)) ] || fail "asked again after a no"
+
+# Stopped: its session ends with it, and nothing starts by itself afterwards.
+echo 0 > "$t/say"; rm -f "$app/pid"; phone project add last --model strong --machine mac --folder "$app" x > /dev/null; sed -i '' 's/  long)/  long|last)/' "$t/bin/model"; phone project start last > /dev/null
+wait_for "the last session" '[ -s "$app/pid" ]'; n=$(wc -l < "$t/count"); kill -TERM "$run"; wait "$run" || fail "a polite stop"; run=
+! ps -o stat= -p "$(cat "$app/pid")" 2>/dev/null | grep -qv Z || fail "a session outlived its runner"
+is 'last: blocked .*stopped with the program that started it' || fail "a stopped session: $(phone project list)"
+"$xw" --as mac project-run --beat 100ms 2>> "$t/run.log" & run=$!
+sleep 1; [ "$(wc -l < "$t/count")" -eq "$n" ] && is 'last: blocked' || fail "started again by itself"
+echo "ok: projects_test"

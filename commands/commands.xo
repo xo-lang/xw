@@ -13,6 +13,9 @@ pub struct Call {
   /// `who` is the assistant the owner talks to: it reads everything, runs the
   /// list of projects and writes down what the owner answered, and is no lead.
   pub assistant: Bool
+  /// The one project the caller's token is for, or "": a session that was started
+  /// for it.
+  pub project: Str
   /// Typed on the machine that holds the database, not sent to a server.
   pub local: Bool
   pub args: cli.Parsed
@@ -89,19 +92,24 @@ pub fn parse_role(s: Str) -> Role? {
   }
 }
 
+/// What a session that was started for a project may use. It writes to nobody:
+/// what it has to say is a report or a question.
+const OF_A_PROJECT = ["ask", "asks", "inbox", "project", "queue", "report", "task"]
+
 /// Runs the command `args` selected. What it says is safe to show in a terminal.
-pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool = true) -> Str ! Str uses (sync, fx) {
+pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool = true, project: Str = "") -> Str ! Str uses (sync, fx) {
   let words = args.command().fields()
   if words.is_empty() { return Err("no command given (xw --help lists them)") }
   let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
   let e = found ?? return Err("no command '${words[0]}'")
+  if project != "" && !OF_A_PROJECT.contains(words[0]) { return Err("a session of project ${project} may not use '${words[0]}' (it has ${OF_A_PROJECT.join(", ")})") }
   if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
-  (e.run)(Call{who: who, lead: role == Role.Lead || role == Role.Owner, owner: role == Role.Owner, assistant: role == Role.Assistant, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
+  (e.run)(Call{who: who, lead: role == Role.Lead || role == Role.Owner, owner: role == Role.Owner, assistant: role == Role.Assistant, project: project, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
 }
 
 /// Runs the words after `xw` for someone who is not at this machine: the exit
 /// code, and what to say.
-pub fn (c: Commands[(env, fx)]) run_words(who: Str, role: Role, words: List[Str], env: Env) -> (Int, Str) uses (sync, env, fx) {
+pub fn (c: Commands[(env, fx)]) run_words(who: Str, role: Role, words: List[Str], env: Env, project: Str = "") -> (Int, Str) uses (sync, env, fx) {
   let root = cli.command("xw", "the program of Workstream, a work system for AI agents", commands: c.list())
   // A flag's environment variable is the client's to read, not the server's.
   let args = match cli.parse(root, words, env.only([])) {
@@ -109,7 +117,7 @@ pub fn (c: Commands[(env, fx)]) run_words(who: Str, role: Role, words: List[Str]
     // --help is an "error" with exit code 0.
     Err(e) => return (e.exit_code(), e.display().trim_end())
   }
-  match c.run(who, role, args, local: false) {
+  match c.run(who, role, args, local: false, project: project) {
     Ok(text) => (0, text)
     Err(e) => (1, e)
   }

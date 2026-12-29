@@ -10,9 +10,11 @@ pub struct Send[e: Effects] {
   pub run: fn(Str, List[Str]) -> Str ! Str uses e
   /// Whether this machine can speak as the agent of that name.
   pub knows: fn(Str) -> Bool uses e
+  /// The server's address, or "" without one.
+  pub server: Str
 }
 
-const NAMES = ["hxo-panel", "hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "skill-save", "skill-sync", "wake-run"]
+const NAMES = ["hxo-panel", "hook-run", "hook-config", "mcp", "project-run", "register", "unregister", "schedule-run", "skill-save", "skill-sync", "wake-run"]
 const HARNESSES = ["claude", "hxo", "agy"]
 /// While an agent works, a harness calls a hook after every tool: one in this
 /// many seconds goes to Workstream.
@@ -29,6 +31,10 @@ pub fn list() -> List[cli.Command] {
       cli.str_flag("session", "the session's id, when it is not seen by itself"),
     ]),
     cli.command("unregister", "make this session nobody's"),
+    cli.command("project-run", "start the sessions of projects on this machine, each after its owner approved it, until stopped", flags: [
+      cli.str_flag("setup", "which folders and models, and who is asked (default: ~/.config/xw/projects.json)"),
+      cli.duration_flag("beat", "how often to look", default: 15s),
+    ]),
     cli.command("wake-run", "tell idle sessions on this machine what came, until stopped", flags: [cli.duration_flag("beat", "how often to look", default: 15s)]),
     cli.command("skill-save", "save the skill in a folder: SKILL.md, and small files beside it", args: [cli.arg("name", "the skill's name"), cli.arg("dir", "the folder")], flags: [cli.str_flag("note", "what is new")]),
     cli.command("skill-sync", "bring this machine's skills up to date, asking its owner about each new version", flags: [cli.str_flag("setup", "which skills, where to, and who is asked (default: ~/.config/xw/skills.json)"), cli.str_flag("again", "ask about this skill once more, though it was refused")]),
@@ -57,6 +63,11 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
     "schedule-run" => {
       let r = Runner{file: or(args.str("setup"), "${home}/.config/xw/runner.json"), logs: or(args.str("logs"), "${home}/.local/state/xw/jobs"), beat: args.duration("beat"), alone: args.duration("alone")}
       run_jobs(os, r, fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
+      Ok("")
+    }
+    "project-run" => {
+      let r = Starter{os: os, home: home, file: or(args.str("setup"), "${home}/.config/xw/projects.json"), beat: args.duration("beat"), server: send.server}
+      r.run(fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
       Ok("")
     }
     "skill-save" => save_skill(os, args.arg("name"), args.arg("dir"), args.str("note"), fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })

@@ -1,0 +1,53 @@
+// The box a started session works in: macOS's sandbox, closed by default. What
+// runs in it can change its project's folder and a folder of its own, read the
+// system's programs, and reach servers on port 443. It sees nothing else of its
+// user: no other files, keys, programs, or services of this machine. So it can
+// change neither what its owner approves with, nor what runs later outside.
+use std/http
+
+const SANDBOX = "/usr/bin/sandbox-exec"
+
+/// What git and other tools run or obey later, outside the box. `.git` itself is
+/// there so that nobody moves it away and makes a new one.
+const OBEYED = "/(\\.git|\\.git/(hooks|config|config\\.worktree|info)(/.*)?|\\.git/(modules|worktrees)/.*/(hooks|config|config\\.worktree)(/.*)?|\\.claude(/.*)?|\\.hxo(/.*)?|\\.husky(/.*)?|\\.vscode(/.*)?|\\.mcp\\.json|\\.envrc)$"
+
+const SYSTEM = ["/usr", "/bin", "/sbin", "/System", "/Library/Apple", "/Library/Developer", "/Library/Preferences", "/opt/homebrew", "/private/etc", "/private/var/db/timezone", "/private/var/select", "/dev"]
+/// Name lookups, checking certificates, and what every program asks at its start.
+/// Not the keychain, the pasteboard, launchd's jobs, or another program.
+const SERVICES = ["com.apple.trustd", "com.apple.trustd.agent", "com.apple.system.opendirectoryd.libinfo", "com.apple.system.logger", "com.apple.SystemConfiguration.configd"]
+
+fn quoted(p: Str) -> Str ! Str {
+  if !p.starts_with("/") || p == "/" || p.contains_where(fn(c) { c == '"' || c == '\\' || c < ' ' }) { return Err("'${p}' cannot be a folder of a box") }
+  Ok("(subpath \"${p}\")")
+}
+
+/// The rules. `write` are folders it may change, `read` folders it may only read;
+/// both without links in them. `server` is allowed also on this machine, for tests.
+fn box_rules(project: Str, own: Str, read: List[Str], server: Str) -> Str ! Str {
+  let inside = quoted(project)?
+  var may_read = SYSTEM.map(fn(p) { "(subpath \"${p}\")" })
+  for r in read { may_read.push(quoted(r)?) }
+  let u = http.parse_url(server) ?? e => return Err("${e}")
+  let near = if u.scheme == "http" { "(allow network-outbound (remote tcp \"localhost:${u.port ?? 80}\"))\n" } else { "" }
+  Ok("""
+    (version 1)
+    (deny default)
+    (allow process-fork process-exec)
+    (allow signal process-info* (target same-sandbox))
+    (allow sysctl-read file-read-metadata system-socket ipc-posix-shm-read* pseudo-tty)
+    (allow file-read* (literal "/") ${may_read.join(" ")})
+    (allow file-read* file-write* ${inside} ${quoted(own)?})
+    (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+    (allow file-ioctl (literal "/dev/tty") (literal "/dev/dtracehelper"))
+    (allow network-outbound (remote tcp "*:443"))
+    (deny network-outbound (remote ip "localhost:*"))
+    (allow network-outbound (literal "/private/var/run/mDNSResponder"))
+    (allow mach-lookup ${SERVICES.map(fn(s) { "(global-name \"${s}\")" }).join(" ")})
+    (deny file-write* (require-all ${inside} (regex #"${OBEYED}")))
+  """ + near)
+}
+
+test "a box is made of plain folders only" {
+  for bad in ["", "/", "rel", "/a\"b", "/a\\b", "/a\nb"] { expect((bad, box_rules(bad, "/own", [], "https://x.test").is_err())) == (bad, true) }
+  expect(box_rules("/p", "/own", ["/tools"], "https://x.test").or_fault("rules").contains("(remote tcp \"localhost:")) == false
+}

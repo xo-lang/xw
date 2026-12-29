@@ -1,0 +1,147 @@
+// Sessions that a machine starts for a project (`xw project-run`, package
+// client). Workstream only says what is wanted: the machine asks its owner, each
+// time, and keeps the answer to itself.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+/// A machine that says nothing for this long has lost its session.
+const SILENT_MS = 600_000
+
+fn starts_command() -> cli.Command {
+  let id = cli.arg("id", "the start's number")
+  cli.command("starts", "what xw project-run calls: sessions to start for projects", commands: [
+    cli.command("next", "what this machine shall start, as JSON"),
+    cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true)]),
+    cli.command("session", "the token of one more session", args: [id]),
+    cli.command("beat", "it is still there; answers the project's state", args: [id]),
+    cli.command("over", "a session ended", args: [id], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it")]),
+    cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
+    cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
+  ])
+}
+
+fn want(tx: sql.Tx[fs], now: Int, x: Project, by: Str) -> () ! Str uses (net.dial, fs) {
+  let _ = tx.exec("INSERT INTO projects_starts (project, machine, state, by, at_ms) SELECT ?1, ?2, 'wanted', ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM projects_starts WHERE project = ?1 AND state IN ('wanted', 'running'))", [sql.int(x.id), sql.str(x.machine), sql.str(by), sql.int(now)]).map_err(db_err)?
+  Ok(())
+}
+
+struct Row {
+  state: Str
+  token: Int
+  name: Str
+}
+
+fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  p.look()?
+  let now = p.store.now_ms()
+  let as_start = fn(r: sql.Row) -> Start ! Str {
+    Ok(Start{
+      id: r.int("id").map_err(db_err)?, project: r.str("name").map_err(db_err)?, goal: r.str("goal").map_err(db_err)?, folder: r.str("folder").map_err(db_err)?,
+      model: r.str("model").map_err(db_err)?, hours: r.int("hours").map_err(db_err)?, sessions: r.int("sessions").map_err(db_err)?, by: r.str("by").map_err(db_err)?,
+    })
+  }
+  let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, s.by FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
+  if c.sub == "next" {
+    var l: List[Start] = []
+    for r in p.store.query("${wanted} ORDER BY s.id", [sql.str(c.who)])? { l.push(as_start(r)?) }
+    return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  let id = Int.parse(c.args.arg("id")) ?? return Err("'${c.args.arg("id")}' is not a start's number")
+  let r = p.store.query("SELECT s.state, s.token, p.name FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.id = ? AND s.machine = ?", [sql.int(id), sql.str(c.who)])?.first() ?? return Err("no start #${id} of ${c.who}")
+  let row = Row{state: r.str("state").map_err(db_err)?, token: r.int("token").map_err(db_err)?, name: r.str("name").map_err(db_err)?}
+  let must = if c.sub == "begin" || c.sub == "refuse" { "wanted" } else { "running" }
+  if row.state != must { return Err("start #${id} is ${row.state}") }
+  let x = p.get(row.name)?
+  let agent = session_name(x.name)
+  let mark = fn(tx: sql.Tx[fs], state: Str, note: Str) -> () ! Str uses (net.dial, fs) {
+    let _ = tx.exec("UPDATE projects_starts SET state = ?1, note = ?2, beat_ms = ?3 WHERE id = ?4", [sql.str(state), sql.str(commands.clip(commands.one_line(note), MAX_HEADLINE)), sql.int(now), sql.int(id)]).map_err(db_err)?
+    Ok(())
+  }
+  match c.sub {
+    "begin" => {
+      let asked = json.decode[Start](c.args.str("start").bytes()) ?? e => return Err("--start: ${e}")
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let r = tx.query("${wanted} AND s.id = ?2", [sql.str(c.who), sql.int(id)]).map_err(db_err)?.first() ?? return Err("start #${id} is not wanted any more")
+        // Nobody approved what it says now.
+        if json.encode(as_start(r)?) != json.encode(asked) { return Err("project ${x.name} was changed since it was approved") }
+        mark(tx, "running", "")?
+        let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
+        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: "approved, and a session (${x.model}) works on it"})
+      })?
+      p.token(id, x, agent, c.who)
+    }
+    "session" => {
+      if x.state != "underway" { return Err("${x.name} is ${x.state}") }
+      p.end_token(row.token)?
+      // A report of its own: what was said before it is not about this session.
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: "another session works on it"}) })?
+      p.token(id, x, agent, c.who)
+    }
+    "beat" => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "running", "") })?
+      Ok(x.state + "\n")
+    }
+    "over" => {
+      p.end_token(row.token)?
+      // Whoever let the project go on meanwhile wants another session.
+      let last = p.store.query("SELECT by FROM projects_reports WHERE id = ?", [sql.int(x.report)])?.first().map(fn(r) { r.str("by") ?? _ => "" }) ?? ""
+      if x.state == "underway" && (last == agent || last == c.who) {
+        let note = c.args.str("note")
+        p.block(x.name, "its session ended without a word about the result (${if note != "" { note } else { "exit code ${c.args.int("code")}" }})")?
+      }
+      Ok(p.get(x.name)?.state + "\n")
+    }
+    "end" => {
+      p.end_token(row.token)?
+      let why = c.args.rest("why").join(" ")
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "ended", why) })?
+      if x.state == "underway" || x.state == "waiting" { p.block(x.name, if why == "" { "no session works on it any more" } else { why })? }
+      Ok("noted\n")
+    }
+    _ => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "refused", c.args.rest("why").join(" ")) })?
+      Ok("noted\n")
+    }
+  }
+}
+
+fn (p: Projects[fx]) block(name: Str, why: Str) -> () ! Str uses (net.dial, fs, clock, sync) {
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, p.store.now_ms(), locked(tx, name)?, Report{by: "", state: "blocked", headline: commands.clip(commands.one_line(why), MAX_HEADLINE)}) })
+}
+
+/// A token that speaks as the session, for its project only, and no longer than
+/// its hours.
+fn (p: Projects[fx]) token(id: Int, x: Project, agent: Str, by: Str) -> Str ! Str uses (sync, net.dial, fs, clock, fx) {
+  if !p.ctx.has_service("auth:mint") { return Err("sessions need the auth plugin") }
+  let t = p.ctx.call_service("auth:mint", ambient.jobj([("name", ambient.jstr(agent)), ("project", ambient.jstr(x.name)), ("by", ambient.jstr(by)), ("ends_ms", ambient.jint(p.store.now_ms() + x.hours * HOUR_MS))]))?
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("UPDATE projects_starts SET token = ? WHERE id = ?", [sql.int(ambient.get_int(t, "id", 0)), sql.int(id)]).map_err(db_err)?
+    Ok(())
+  })?
+  Ok(ambient.jobj([("agent", ambient.jstr(agent)), ("token", ambient.jstr(ambient.get_str(t, "token")))]).encode() + "\n")
+}
+
+fn (p: Projects[fx]) end_token(id: Int) -> () ! Str uses (sync, fx) {
+  if id > 0 && p.ctx.has_service("auth:end") { let _ = p.ctx.call_service("auth:end", ambient.jobj([("id", ambient.jint(id))]))? }
+  Ok(())
+}
+
+/// Starts whose machine went away: the session is lost, and is not started again
+/// by itself, for it may have done half of something.
+fn (p: Projects[fx]) silent() -> () ! Str uses (sync, net.dial, fs, clock, fx) {
+  let now = p.store.now_ms()
+  for r in p.store.query("SELECT s.id, s.token, s.machine, p.name, p.state FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'running' AND s.beat_ms < ?", [sql.int(now - SILENT_MS)])? {
+    let machine = r.str("machine").map_err(db_err)?
+    let mine = p.store.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+      Ok(!tx.query("UPDATE projects_starts SET state = 'ended', note = 'silent' WHERE id = ? AND state = 'running' RETURNING id", [sql.int(r.int("id").map_err(db_err)?)]).map_err(db_err)?.is_empty())
+    })?
+    if !mine { continue }
+    p.end_token(r.int("token").map_err(db_err)?)?
+    let state = r.str("state").map_err(db_err)?
+    if state == "underway" || state == "waiting" { p.block(r.str("name").map_err(db_err)?, "${machine} went silent, and its session with it")? }
+  }
+  Ok(())
+}

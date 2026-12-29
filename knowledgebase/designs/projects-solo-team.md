@@ -1,7 +1,7 @@
 # Projects, run by a solo or a team
 
-Status: Steps 1 and 2 built 2026-12-29 (plugin `projects`, role `assistant`, MCP tools);
-starting sessions proposed
+Status: Steps 1 to 3 built 2026-12-29 (plugin `projects`, role `assistant`, MCP tools,
+`xw project-run`); teams that start their workers proposed
 
 The owner talks to one assistant, by voice or text. It starts work, and says
 how work is going. The work itself is done by one session, or by a lead with
@@ -162,9 +162,8 @@ project only, and ends with the session.
   `runner.json` says which harness and model that is. The server sends only the
   name, never a command line.
 - **The owner approves every project before it starts**, see [Approvals](#approvals).
-- The rule that only a task with an approved skill is started stays. Two general
-  skills, `solo` and `team-lead`, say how to work and report. They are
-  approved like any other.
+- How to work and report is part of the program that starts a session. A team's lead
+  gets its own text.
 - A start is never repeated by itself. A lead may start a worker again. When a lead
   or a solo dies, its project is `blocked`, and the owner decides.
 
@@ -203,12 +202,47 @@ request keeps its answer, and whether the project was then `done` or `cancelled`
 3. Solo: a session started for a project, approved on the phone.
 4. Team: a project's lead, and workers it starts.
 
-## Before step 3
+## How a solo is started
 
-The approval kept on a machine can be changed by any program of the same user
-([skills.md](skills.md), "What this does not stop"). For skills that a person
-uses, this was accepted. A machine that starts sessions by itself needs an
-approval that those sessions cannot write.
+`xw project-run` on the machine (package `client`; its setup is `projects.json`):
+
+1. `project start NAME` of a project with `--model`, `--machine` and `--folder` only
+   notes that a start is wanted. The project stays as it is.
+2. The machine that is named, and no other, sees it. It checks folder, model, hours and
+   number of sessions against its own setup, and refuses what does not fit without
+   asking anyone.
+3. It asks its owner through the program in `approve`. The owner sees all that the
+   session will be told, word for word.
+4. After a yes it says `starts begin` with what was approved. Workstream refuses if the
+   project was changed meanwhile, and otherwise answers a token.
+5. The session works in a box, gets its text on standard input, and reports with `xw`.
+6. When it ends, its token ends. After an answer from the owner the next one starts under the
+   same approval, up to the number and hours that were approved.
+
+- **The approval is nowhere on the disk.** It is in the memory of `project-run`. So there
+  is nothing to forge, and after a restart of that program the owner is asked again.
+  This is what [skills.md](skills.md), "What this does not stop", left open.
+- **The box** (`client/box.xo`) is macOS's sandbox, closed by default. A session can
+  change the project's folder and a folder of its own that is removed afterwards, read the
+  system and the compilers named in `read`, and reach port 443. It cannot read the
+  user's other files, keys or tokens, talk to other programs, services or the keychain, or
+  reach this machine's own ports. `scripts/projects_test.sh` tries 28 ways out.
+- **What runs later outside is closed too:** git's hooks and configuration, and the
+  folders that tell editors and agents what to run. The files it writes are still
+  to be read before they are run.
+- **Its token** speaks as `NAME-1`, for that project, with seven commands, and to nobody:
+  what it has to say is a report or a question.
+- The instructions are part of the program, not a skill on the server: nobody
+  can change them from there.
+- A machine silent for 10 minutes has lost its session: the project is `blocked`.
+
+What this does not stop: a session can send what is in its folder to any server, and so
+can whatever misleads it. It holds the key of its own model. Allow no folder that has
+secrets in it. A program of the owner's that is not in a box can do all that it could before.
+
+Not built: notifying the phone when a project is `blocked` or `done`; approving a
+project that starts after another one ahead of time (it asks when its turn comes);
+machines other than macOS.
 
 ## Not known yet
 

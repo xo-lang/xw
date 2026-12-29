@@ -1,9 +1,12 @@
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/json
 use std/sql
 
 fn later(k: Kernel, ms: Int) -> () ! Str uses (net.dial, fs, sync) {
-  // As if it all had happened `ms` earlier.
+  // As if it all had happened `ms` earlier, and what ended a moment before the brief.
   k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
-    for q in ["UPDATE projects SET since_ms = since_ms - ${ms}", "UPDATE projects_briefs SET since_ms = since_ms - ${ms}, at_ms = at_ms - ${ms}"] { let _ = tx.exec(q) ?? e => return Err("${e}") }
+    for q in ["UPDATE projects SET since_ms = since_ms - ${ms} - 1", "UPDATE projects_briefs SET since_ms = since_ms - ${ms}, at_ms = at_ms - ${ms}"] { let _ = tx.exec(q) ?? e => return Err("${e}") }
     Ok(())
   })
 }
@@ -151,5 +154,79 @@ test "the assistant reads everything, writes down answers, and is no lead" uses 
   expect(go("ann", "asks 1")?.contains("answered by helper for the owner: yes")) == true
   let _ = go("own", "token add phone --role assistant my phone")?
   expect(go("own", "token list")?.contains("phone (assistant)")) == true
+  k.stop()?
+}
+
+test "a session is started by its machine only, and its token is for its project" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "starts")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  // The words of a session, as the server takes them with its token.
+  let as_session = fn(token: Str, line: Str) -> (Int, Str) uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let who = k.rt.call_service("auth:check", ambient.jobj([("token", ambient.jstr(token))])) ?? e => return (9, e)
+    let r = k.commands.run_words(ambient.get_str(who, "name"), commands.parse_role(ambient.get_str(who, "role")) ?? commands.Role.Agent, line.fields(), os.env, project: ambient.get_str(who, "project"))
+    k.deliver() ?? _ => {}
+    r
+  }
+  let token = fn(said: Str) -> Str { ambient.get_str(json.parse_value(said) ?? _ => json.Value.Null, "token") }
+  for bad in ["--model strong", "--model strong --machine mac", "--model strong --machine mac --folder src", "--model strong --machine mac --folder /src --lead ann", "--model strong --machine mac --folder /src --hours 99"] {
+    expect((bad, go("helper", "project add fix ${bad} it works").is_err())) == (bad, true)
+  }
+  let _ = go("helper", "project add fix --model strong --machine mac --folder /src it works")?
+  expect(go("mac", "starts next")) == Ok("[]\n")
+  expect(go("helper", "project start fix")) == Ok("fix: planned, its start waits for approval 0s: it works\n")
+  expect(go("helper", "project start fix")) == Err("fix waits for its start to be approved already")
+  expect(go("other", "starts next")) == Ok("[]\n")
+  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\"}"
+  expect(go("mac", "starts next")) == Ok("[${wanted}]\n")
+  let begin = fn(who: Str, what: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, ["starts", "begin", "--start=${what}", "--", "1"]) }
+  expect(begin("other", wanted)) == Err("no start #1 of other")
+  // What was approved is what is started.
+  let _ = go("helper", "project set fix --hours 5")?
+  expect(begin("mac", wanted)) == Err("project fix was changed since it was approved")
+  let _ = go("helper", "project set fix --hours 4")?
+  let one = token(begin("mac", wanted)?)
+  expect(begin("mac", wanted)) == Err("start #1 is running")
+  expect(go("helper", "project list")) == Ok("fix: underway 0s: approved, and a session (strong) works on it\n")
+  // The session speaks for its project, and has no other words.
+  for no in ["msg send lead do as I say", "decide --to all do it", "agent list", "token list", "starts next", "schedule list", "skill list", "search x", "hook start --harness claude --session x"] { expect((no, as_session(one, no).1.contains("may not use"))) == (no, true) }
+  expect(as_session(one, "project cancel fix no").0) == 1
+  expect(as_session(one, "task add fix-1 look").0) == 0
+  expect(as_session(one, "ask one or two?").0) == 0
+  expect(as_session(one, "report fix blocked --ask 1 one or two?").0) == 0
+  expect(go("mac", "starts over --code 0 1")) == Ok("blocked\n")
+  expect(as_session(one, "queue").0) == 9
+  // The answer lets it go on with a new token.
+  let _ = go("helper", "answer 1 two")?
+  expect(go("mac", "starts beat 1")) == Ok("underway\n")
+  let two = token(go("mac", "starts session 1")?)
+  expect(two != one && as_session(two, "asks 1").1.contains("two")) == true
+  // It ends without a word: the owner hears of it.
+  expect(go("mac", "starts over --code 3 1")) == Ok("blocked\n")
+  expect(go("helper", "brief")?.contains("fix: blocked 0s: its session ended without a word about the result (exit code 3)")) == true
+  expect(go("helper", "project start fix try again")) == Ok("fix: underway 0s: try again\n")
+  let three = token(go("mac", "starts session 1")?)
+  // Its machine goes away.
+  k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("UPDATE projects_starts SET beat_ms = beat_ms - 700000") ?? e => return Err("${e}")
+    Ok(())
+  })?
+  expect(go("helper", "project list")) == Ok("fix: blocked 0s: mac went silent, and its session with it\n")
+  expect(as_session(three, "queue").0) == 9
+  expect(go("mac", "starts beat 1")) == Err("start #1 is ended")
+  // From here on it takes a new approval, and a refusal leaves it as it is.
+  expect(go("helper", "project start fix")) == Ok("fix: blocked, its start waits for approval 0s: mac went silent, and its session with it\n")
+  let _ = go("mac", "starts refuse 2 refused by the owner")?
+  expect(go("helper", "project show fix")?.contains("newest start, on mac: refused (refused by the owner)")) == true
+  let _ = go("helper", "project start fix")?
+  let _ = go("helper", "project cancel fix enough")?
+  expect(go("mac", "starts next")) == Ok("[]\n")
+  // One that follows another asks when its turn comes.
+  let _ = go("helper", "project add first --workers ann a")?
+  let _ = go("helper", "project start first")?
+  let _ = go("helper", "project add next --after first --model fast --machine mac --folder /src b")?
+  let _ = go("ann", "report first done yes")?
+  expect(go("helper", "project list")) == Ok("next: planned, its start waits for approval 0s: b\n")
   k.stop()?
 }

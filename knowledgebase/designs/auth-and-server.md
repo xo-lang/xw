@@ -11,6 +11,8 @@ Status: Built 2026-12-22 (plugins `auth` and `http`)
   as its default one. Roles are `agent`, `assistant` (reads everything, runs the
   list of projects, writes down the owner's answers), `lead` (acts on everyone's work) and `owner` (also
   manages tokens).
+- **A token can be for one project** (`auth:mint`): a session that a machine started.
+  It has the commands in `OF_A_PROJECT` (package `commands`) and ends with the session.
 - **The database keeps SHA-256 hashes of tokens.** They hold 256 random bits, so
   a slow password hash adds nothing. `xw token add` shows a token once. A
   missing, unknown and revoked token get the same answer.

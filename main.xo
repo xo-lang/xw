@@ -103,6 +103,7 @@ fn (h: Here) beside(args: List[Str]) -> server.RunReply ! Str {
       }
       if r.code == 0 { Ok(r.text) } else { Err(r.text.trim().trim_prefix("xw: ")) }
     },
+    server: h.server,
     knows: fn(who: Str) -> Bool uses (net.dial, net.listen, fs, clock, log, rand, env, stdio, sync) {
       if h.server != "" { return h.os.fs.exists(h.own_token(who)) ?? _ => false }
       let k = h.open() ?? _ => return false

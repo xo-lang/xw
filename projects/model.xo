@@ -25,6 +25,15 @@ pub struct Project {
   pub ask: Int?
   /// It may wait this long before it needs the owner.
   pub wait_hours: Int
+  /// With a model, starting it starts a session on `machine`: the machine knows
+  /// what the name means.
+  pub model: Str
+  pub machine: Str
+  /// How long its sessions may work in all, and how many there may be.
+  pub hours: Int
+  pub sessions: Int
+  /// The state of its newest start: "", `wanted`, `running`, `refused` or `ended`.
+  pub start: Str
   pub by: Str
   /// The newest report's number and headline: 0 before there is one.
   pub report: Int
@@ -50,17 +59,18 @@ pub fn (p: Project) runner() -> Str { if p.lead != "" { p.lead } else { p.worker
 
 fn (p: Project) people() -> Str {
   let w = p.workers.join(", ")
-  if p.lead == "" { return if w == "" { "nobody works on it yet" } else { "solo: ${w}" } }
+  if p.lead == "" { return if w == "" { if p.model == "" { "nobody works on it yet" } else { "solo: a session (${p.model}) on ${p.machine}" } } else { "solo: ${w}" } }
   "team: ${p.lead} leads${if w == "" { "" } else { ", with ${w}" }}"
 }
 
 /// One line: its name, how it stands, and since when.
 fn (p: Project) line(now: Int) -> Str {
-  let how = match p.state {
+  let stands = match p.state {
     "waiting" => "waiting on ${p.on_project}${p.on_agent}"
-    "planned" => if p.after == "" { "planned" } else { "planned, after ${p.after}" }
+    "planned" => if p.start == "refused" { "planned, its start was refused" } else if p.after == "" { "planned" } else { "planned, after ${p.after}" }
     s => s
   }
+  let how = if p.start == "wanted" { "${p.state}, its start waits for approval" } else { stands }
   let said = if p.headline == "" { p.goal } else { p.headline }
   let ask = match p.ask {
     Some(n) => " (question #${n})"
@@ -68,6 +78,22 @@ fn (p: Project) line(now: Int) -> Str {
   }
   "${p.name}: ${how} ${commands.ago((now - p.since_ms).max(0))}: ${said}${ask}"
 }
+
+/// A start as the machine that shall do it sees it, and shows it to its owner.
+pub struct Start {
+  pub id: Int
+  pub project: Str
+  pub goal: Str
+  pub folder: Str
+  pub model: Str
+  pub hours: Int
+  pub sessions: Int
+  /// Who asked for it.
+  pub by: Str
+} derive Json
+
+/// The agent that a started solo is.
+pub fn session_name(project: Str) -> Str { "${project}-1" }
 
 test "a state goes only where the design says" {
   expect(STATES.filter(fn(s) { may_go("planned", s) })) == ["underway", "cancelled"]

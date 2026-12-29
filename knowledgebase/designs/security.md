@@ -10,7 +10,8 @@ Status: Built 2026-12-23 (all plugins, the server, the client and the runner)
 | lead | act on everyone's work, set jobs that machines run | manage tokens, run what a machine does not allow |
 | assistant | read everything, conversations and jobs' output too; add, start and cancel projects; write down what the owner answered, marked as relayed | decide by itself in the record, change others' tasks, goals, agents, holds, policies, the schedule or tokens |
 | agent | its own work, write to anyone, read the workspace's work | read conversations it is not in, change others' work, pose as another |
-| server | give jobs to a runner | run a program there that its `runner.json` does not allow |
+| a started session | report and ask for its project, its own tasks | write to anyone, any other command, anything on its machine outside its box |
+| server | propose starts to a machine, give jobs to a runner | run a program there that its `runner.json` does not allow, or start a session without that machine's owner |
 | no token | `GET /health`, `GET /healthz` | anything else |
 
 **What an agent reads is a possible instruction to it.** Messages, tasks,

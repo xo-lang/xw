@@ -12,7 +12,7 @@ pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env) -> ambi
     name: "mcp",
     contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{
       name: "web:mcp",
-      input: ambient.Shape.Fields(fields: [("who", "str"), ("role", "str"), ("version", "str"), ("body", "str")]),
+      input: ambient.Shape.Fields(fields: [("who", "str"), ("role", "str"), ("project", "str"), ("version", "str"), ("body", "str")]),
       output: ambient.Shape.Fields(fields: [("status", "int"), ("body", "str")]),
     }]}),
     apply: fn(ctx: ambient.Context[(env, fx)]) -> () ! Str uses (sync, env, fx) {
@@ -26,7 +26,7 @@ pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env) -> ambi
           _ => return Ok(reply(400, bad_request("one JSON-RPC message, please")))
         }
         let said = answer(ambient.get_str(v, "body"), fn(w: List[Str]) -> Str ! Str uses (sync, env, fx) {
-          let (code, text) = cmds.run_words(ambient.get_str(v, "who"), role, w, env)
+          let (code, text) = cmds.run_words(ambient.get_str(v, "who"), role, w, env, project: ambient.get_str(v, "project"))
           if code == 0 { Ok(text) } else { Err(text) }
         })
         // A notification wants no answer.

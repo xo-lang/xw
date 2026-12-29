@@ -145,7 +145,12 @@ fn ask_owner(os: Os, prog: List[Str], q: Question) -> Say ! Str uses (proc, stdi
       _ => Say.Nothing(why: "answer yes or no")
     })
   }
-  let r = os.proc.cmd(prog[0], prog[1..]).stdin(json.encode(q)).output() ?? e => return Err("the approver: ${e}")
+  ask_program(os, prog, json.encode(q))
+}
+
+/// Has a program ask the owner. Only its two exit codes are an answer.
+fn ask_program(os: Os, prog: List[Str], question: Bytes) -> Say ! Str uses proc {
+  let r = os.proc.cmd(prog[0], prog[1..]).stdin(question).output() ?? e => return Err("the approver: ${e}")
   match r.code {
     0 => Ok(Say.Yes)
     10 => Ok(Say.No)

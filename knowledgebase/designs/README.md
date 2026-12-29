@@ -17,4 +17,4 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [mcp.md](mcp.md): the tools for Claude and other programs, on the machine and on the server (Built).
 - [skills.md](skills.md): instructions with every version kept, and each machine asking its owner before it uses one (Built).
 - [skills-and-started-sessions.md](skills-and-started-sessions.md): instructions kept in Workstream, and sessions it starts to do a task (Proposed).
-- [projects-solo-team.md](projects-solo-team.md): work done by one session or by a lead with workers, and the assistant that tells the owner about it (projects, reports and the assistant Built; started sessions Proposed).
+- [projects-solo-team.md](projects-solo-team.md): work done by one session or by a lead with workers, and the assistant that tells the owner about it (Built, but for teams that start their workers).
