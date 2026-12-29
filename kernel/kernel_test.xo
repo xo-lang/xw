@@ -10,7 +10,7 @@ fn temp(files: Fs, clock_: Clock[clock], name: Str) -> Str ! uses (clock, fs) {
 /// Runs a command line as `who` ("lead" is a lead), then delivers events.
 fn xw(k: Kernel, env: Env, who: Str, line: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
   let args = cli.parse(cli.command("xw", "", commands: k.commands.list()), line, env) ?? e => return Err("usage: ${e.display()}")
-  let out = k.commands.run(who, Config{leads: ["lead"], owners: ["own"]}.role(who), args)
+  let out = k.commands.run(who, Config{leads: ["lead"], owners: ["own"], assistants: ["helper"]}.role(who), args)
   k.deliver()?
   out
 }

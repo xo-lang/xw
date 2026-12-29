@@ -10,6 +10,9 @@ pub struct Call {
   pub lead: Bool
   /// `who` decides who may do what (an owner is a lead too).
   pub owner: Bool
+  /// `who` is the assistant the owner talks to: it reads everything, runs the
+  /// list of projects and writes down what the owner answered, and is no lead.
+  pub assistant: Bool
   /// Typed on the machine that holds the database, not sent to a server.
   pub local: Bool
   pub args: cli.Parsed
@@ -62,6 +65,7 @@ pub fn (c: Commands[fx]) list() -> List[cli.Command] uses sync {
 /// What a caller may do. Every owner is a lead.
 pub enum Role {
   Agent
+  Assistant
   Lead
   Owner
 }
@@ -69,6 +73,7 @@ pub enum Role {
 pub fn (r: Role) name() -> Str {
   match r {
     Role.Agent => "agent"
+    Role.Assistant => "assistant"
     Role.Lead => "lead"
     Role.Owner => "owner"
   }
@@ -77,6 +82,7 @@ pub fn (r: Role) name() -> Str {
 pub fn parse_role(s: Str) -> Role? {
   match s {
     "agent" => Some(Role.Agent)
+    "assistant" => Some(Role.Assistant)
     "lead" => Some(Role.Lead)
     "owner" => Some(Role.Owner)
     _ => None
@@ -90,7 +96,7 @@ pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool
   let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
   let e = found ?? return Err("no command '${words[0]}'")
   if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
-  (e.run)(Call{who: who, lead: role != Role.Agent, owner: role == Role.Owner, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
+  (e.run)(Call{who: who, lead: role == Role.Lead || role == Role.Owner, owner: role == Role.Owner, assistant: role == Role.Assistant, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
 }
 
 /// Runs the words after `xw` for someone who is not at this machine: the exit

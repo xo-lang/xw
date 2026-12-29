@@ -1,0 +1,76 @@
+use github.com/xo-lang/xw/commands
+
+/// The states of a project, each saying who acts next (designs/projects-solo-team.md).
+pub const STATES = ["planned", "underway", "waiting", "blocked", "done", "cancelled"]
+
+pub struct Project {
+  pub id: Int
+  pub name: Str
+  /// What is true when it is done.
+  pub goal: Str
+  /// Where the work is, on the machine that does it.
+  pub folder: Str
+  pub state: Str
+  /// When it came into this state.
+  pub since_ms: Int
+  /// With a lead it is a team, without one a solo.
+  pub lead: Str
+  pub workers: List[Str]
+  /// The project it starts after, or "".
+  pub after: Str
+  /// What it waits for: another project, or an agent, or "".
+  pub on_project: Str
+  pub on_agent: Str
+  /// The open question it is blocked on.
+  pub ask: Int?
+  /// It may wait this long before it needs the owner.
+  pub wait_hours: Int
+  pub by: Str
+  /// The newest report's number and headline: 0 before there is one.
+  pub report: Int
+  pub headline: Str
+} derive Json
+
+pub fn ended(state: Str) -> Bool { state == "done" || state == "cancelled" }
+
+/// Whether a project may go from one state to the other. The same state again is
+/// news about it.
+pub fn may_go(from: Str, to: Str) -> Bool {
+  match from {
+    "planned" => ["underway", "cancelled"].contains(to)
+    "underway" => ["underway", "waiting", "blocked", "done", "cancelled"].contains(to)
+    "waiting" => ["waiting", "underway", "blocked", "cancelled"].contains(to)
+    "blocked" => ["blocked", "underway", "cancelled"].contains(to)
+    _ => false
+  }
+}
+
+/// Who runs it and reports for it: its lead, or the one session of a solo.
+pub fn (p: Project) runner() -> Str { if p.lead != "" { p.lead } else { p.workers.first() ?? "" } }
+
+fn (p: Project) people() -> Str {
+  let w = p.workers.join(", ")
+  if p.lead == "" { return if w == "" { "nobody works on it yet" } else { "solo: ${w}" } }
+  "team: ${p.lead} leads${if w == "" { "" } else { ", with ${w}" }}"
+}
+
+/// One line: its name, how it stands, and since when.
+fn (p: Project) line(now: Int) -> Str {
+  let how = match p.state {
+    "waiting" => "waiting on ${p.on_project}${p.on_agent}"
+    "planned" => if p.after == "" { "planned" } else { "planned, after ${p.after}" }
+    s => s
+  }
+  let said = if p.headline == "" { p.goal } else { p.headline }
+  let ask = match p.ask {
+    Some(n) => " (question #${n})"
+    None => ""
+  }
+  "${p.name}: ${how} ${commands.ago((now - p.since_ms).max(0))}: ${said}${ask}"
+}
+
+test "a state goes only where the design says" {
+  expect(STATES.filter(fn(s) { may_go("planned", s) })) == ["underway", "cancelled"]
+  expect(STATES.filter(fn(s) { may_go("waiting", s) })) == ["underway", "waiting", "blocked", "cancelled"]
+  expect(STATES.filter(fn(s) { may_go("done", s) || may_go("cancelled", s) || may_go(s, "planned") })) == []
+}

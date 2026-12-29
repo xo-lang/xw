@@ -1,6 +1,7 @@
 # Projects, run by a solo or a team
 
-Status: Proposed 2026-12-29. Nothing here is built.
+Status: Steps 1 and 2 built 2026-12-29 (plugin `projects`, role `assistant`, MCP tools);
+starting sessions proposed
 
 The owner talks to one assistant, by voice or text. It starts work, and says
 how work is going. The work itself is done by one session, or by a lead with
@@ -91,6 +92,23 @@ blocked  -> underway, cancelled
 - Such a project is approved when it is set up, not when it starts, or it would
   stop at night for an approval. A change to what was approved asks again.
 - A start on a date can come later, from `schedule`.
+
+### As built
+
+- `since` is kept through news about the same state, so a report cannot restart the
+  clock of a wait. Waiting for something else is a new wait.
+- Nothing runs on a clock: whoever looks at projects ends the waits that took too
+  long, and so do the hooks of every agent.
+- Only leads and the assistant add, change, start and cancel. Whoever runs a project
+  reports on it. `project start` also lets a blocked one go on after a repair.
+- A name is used once, so that a report always means one project.
+- A task can name its project (`task add --project`). Nothing about a project's state
+  follows from its tasks.
+- Agents hear of their project through `inbox:projects`: that it is theirs, what
+  someone else said about it, and that it is cancelled.
+- Briefs less than an hour apart tell the same, so one that got lost on its way is not
+  missed. Each caller has their own.
+- Nothing notifies the phone yet: the state is there, the way to the phone is not.
 
 ## Reports
 

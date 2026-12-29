@@ -1,0 +1,155 @@
+use std/sql
+
+fn later(k: Kernel, ms: Int) -> () ! Str uses (net.dial, fs, sync) {
+  // As if it all had happened `ms` earlier.
+  k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    for q in ["UPDATE projects SET since_ms = since_ms - ${ms}", "UPDATE projects_briefs SET since_ms = since_ms - ${ms}, at_ms = at_ms - ${ms}"] { let _ = tx.exec(q) ?? e => return Err("${e}") }
+    Ok(())
+  })
+}
+
+const HOUR = 3_600_000
+
+test "a solo is planned, started, blocked on a question, and done" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "solo")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  expect(go("ann", "project add login fix it")) == Err("only a lead or the owner's assistant changes projects")
+  expect(go("helper", "project add login people can sign in again")) == Ok("login: planned 0s: people can sign in again\n")
+  expect(go("helper", "project add login again").is_err()) == true
+  expect(go("helper", "project start login")) == Err("nobody works on login: xw project set login --workers AGENT")
+  expect(go("helper", "project set login --workers ann,bob")) == Err("several workers need a lead: --lead AGENT")
+  let _ = go("helper", "project set login --workers ann --folder /src/login")?
+  expect(go("ann", "report login underway working")) == Err("login is planned: a lead starts it (xw project start login)")
+  expect(go("ann", "inbox")) == Ok("nothing new\n")
+  expect(go("helper", "project start login")) == Ok("login: underway 0s: started\n")
+  // Whoever runs it hears of it, with what to do.
+  let told = go("ann", "inbox")?
+  for w in ["project login is underway: started", "goal: people can sign in again", "folder: /src/login", "xw report login STATE HEADLINE"] { expect(told.contains(w)) == true }
+  expect(go("bob", "report login done yes")) == Err("you do not run login")
+  expect(go("helper", "report login done yes")) == Err("you do not run login")
+  expect(go("ann", "report login cancelled no").is_err()) == true
+  let _ = go("ann", "ask --options keep|drop keep the old form?")?
+  expect(go("ann", "report login blocked --ask 1 should the old form stay?")) == Ok("login: blocked 0s: should the old form stay? (question #1)\n")
+  expect(go("ann", "inbox")?.contains("login")) == false
+  expect(go("helper", "brief")?.starts_with("needs the owner:\n  login: blocked 0s: should the old form stay? (question #1)\n")) == true
+  expect(go("ann", "report login done yes")) == Err("login is blocked, which does not become done: say first that it is underway again")
+  expect(go("helper", "project start login")) == Err("login waits for an answer to question #1 (xw answer 1 ...)")
+  // The answer lets it go on.
+  expect(go("helper", "answer 1 2")) == Ok("question #1 answered: drop\n")
+  expect(go("ann", "asks 1")?.contains("answered by helper for the owner: drop")) == true
+  expect(go("ann", "project list")) == Ok("login: underway 0s: question #1 is answered: drop\n")
+  expect(go("ann", "report login blocked --ask 1 again?")) == Err("question #1 is answered (xw asks 1)")
+  expect(go("ann", "report login done --more see_the_branch the form works")) == Ok("login: done 0s: the form works\n")
+  expect(go("ann", "report login underway more")) == Err("login is done: more work is a new project")
+  let shown = go("bob", "project show login")?
+  for w in ["solo: ann", "ann: done: the form works\n    see_the_branch", "helper: underway: started"] { expect(shown.contains(w)) == true }
+  expect(go("bob", "project list")) == Ok("no projects\n")
+  k.stop()?
+}
+
+test "projects follow each other, and no wait lasts for ever" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "follow")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  for p in ["a", "b", "c", "d"] {
+    let _ = go("lead", "project add ${p} --workers w${p} goal ${p}")?
+    let _ = go("lead", "project start ${p}")?
+  }
+  expect(go("lead", "project add e --after a after a")) == Err("say who works on it: it starts by itself after a (--workers AGENT)")
+  // What failed left nothing behind.
+  expect(go("lead", "project show e")) == Err("no project 'e'")
+  expect(go("lead", "project add e --after a --workers we after a")) == Ok("e: planned, after a 0s: after a\n")
+  let _ = go("lead", "project add f --after e --workers wf after e")?
+  expect(go("lead", "project set e --after f")) == Err("f itself comes after e")
+  expect(go("lead", "project set e --after e").is_err()) == true
+  expect(go("wb", "report b waiting for a").is_err()) == true
+  k.stop()?
+}
+
+test "waiting ends by itself, one way or the other" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "wait")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  for p in ["a", "b", "c", "d", "e"] {
+    let _ = go("lead", "project add ${p} --workers w${p} goal ${p}")?
+    if p != "e" { let _ = go("lead", "project start ${p}")? }
+  }
+  let _ = go("lead", "project set e --after a")?
+  let _ = go("lead", "project add f --after c --workers wf after c")?
+  expect(go("wb", "report b waiting --on-project a needs its login")) == Ok("b: waiting on a 0s: needs its login\n")
+  // Two that wait for each other: the second needs the owner.
+  expect(go("wa", "report a waiting --on-project b needs b")) == Ok("a: blocked 0s: it and b wait for each other\n")
+  expect(go("lead", "project start a go on without b")) == Ok("a: underway 0s: go on without b\n")
+  let _ = go("wa", "report a done it works")?
+  expect(go("lead", "project list")) == Ok("b: underway 0s: a is done, which this waited for\nc: underway 0s: started\nd: underway 0s: started\ne: underway 0s: started, because a is done\nf: planned, after c 0s: after c\n")
+  let _ = go("wb", "report b waiting --on-project c needs c")?
+  let _ = go("lead", "project cancel c no longer needed")?
+  expect(go("wc", "inbox")?.contains("project c is cancelled, stop working on it: no longer needed")) == true
+  // The brief says what needs the owner first, also a plan that would never start.
+  let told = go("helper", "brief")?
+  expect(told) == "needs the owner:\n  b: blocked 0s: it waited for c, which is cancelled\n  f: planned to start after c, which is cancelled: start it, or cancel it?\nended:\n  c: cancelled 0s: no longer needed\n  a: done 0s: it works\ngoing on:\n  d: underway 0s: started\n  e: underway 0s: started, because a is done\n(1 planned: xw project list)\n"
+  // The same again within the hour; after that only what is new.
+  expect(go("helper", "brief")) == Ok(told)
+  later(k, 2 * HOUR)?
+  expect(go("helper", "brief")?.contains("ended:")) == false
+  expect(go("lead", "brief")?.contains("ended:")) == true
+  // Too long a wait.
+  let _ = go("wd", "report d waiting --on-agent bob needs his review")?
+  let _ = go("lead", "project set d --wait-hours 3")?
+  later(k, 2 * HOUR)?
+  expect(go("wd", "report d waiting --on-agent bob still waiting")) == Ok("d: waiting on bob 2h00m: still waiting\n")
+  later(k, 2 * HOUR)?
+  expect(go("wd", "inbox")?.contains("project d is blocked: it has waited 4h00m for bob")) == true
+  k.stop()?
+}
+
+test "a lead speaks for the team, and tasks belong to a project" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "teamp")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let _ = go("helper", "project add site --workers ann a new site")?
+  let _ = go("helper", "project start site")?
+  // A solo that grows.
+  let _ = go("helper", "project set site --lead cy --workers ann,bob,cy")?
+  expect(go("ann", "project show site")?.contains("team: cy leads, with ann, bob")) == true
+  expect(go("ann", "report site done yes")) == Err("cy reports for site: end your task, or write to them")
+  expect(go("ann", "inbox")?.contains("(cy leads it)")) == true
+  expect(go("ann", "task add ann --project site draw the page")) == Ok("#1 queued at 1 for ann\n")
+  expect(go("ann", "queue")) == Ok("ann:\n  1. #1 [queued] draw the page (project site)\n")
+  expect(go("ann", "task add ann --project nope draw")) == Err("no project 'nope'")
+  expect(go("ann", "project show site")?.contains("task #1 [queued] ann: draw the page")) == true
+  expect(go("helper", "project set site --lead - --workers -").is_err()) == true
+  let _ = go("cy", "report site done it is up")?
+  expect(go("ann", "task add ann --project site more")) == Err("project site is done")
+  expect(go("ann", "search new site")?.contains("site [done]")) == true
+  k.stop()?
+}
+
+test "the assistant reads everything, writes down answers, and is no lead" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "assistant")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let _ = go("ann", "msg send bob between us")?
+  let _ = go("lead", "goal add g")?
+  let _ = go("lead", "agent set ann")?
+  let _ = go("lead", "task add ann t")?
+  let _ = go("ann", "alert raise k something broke")?
+  expect(go("helper", "msg thread 1")?.contains("between us")) == true
+  expect(go("cy", "msg thread 1").is_err()) == true
+  for no in ["goal add x", "agent mode ann paused", "agent retire ann", "task add ann x", "task drop 1", "decide x", "alert resolve 1 x", "token add x --role owner", "token list", "hold add /x y", "schedule pause x"] {
+    expect((no, go("helper", no).is_err())) == (no, true)
+  }
+  // Also a lead's question: the owner may answer that one too.
+  let _ = go("ann", "ask --for lead may I merge?")?
+  let _ = go("helper", "answer 1 yes")?
+  expect(go("ann", "asks 1")?.contains("answered by helper for the owner: yes")) == true
+  let _ = go("own", "token add phone --role assistant my phone")?
+  expect(go("own", "token list")?.contains("phone (assistant)")) == true
+  k.stop()?
+}

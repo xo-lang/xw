@@ -28,6 +28,26 @@ ALTER TABLE auth_tokens ADD COLUMN expires_ms INTEGER;
 ALTER TABLE auth_tokens ADD COLUMN used_ms INTEGER;
 """
 
+/// The role `assistant`: SQLite changes a CHECK only with a new table.
+const ASSISTANT = """
+-- +goose Up
+CREATE TABLE auth_tokens_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('agent', 'assistant', 'lead', 'owner')),
+  note TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  revoked_ms INTEGER,
+  expires_ms INTEGER,
+  used_ms INTEGER
+);
+INSERT INTO auth_tokens_new (id, hash, name, role, note, created_by, created_ms, revoked_ms, expires_ms, used_ms) SELECT id, hash, name, role, note, created_by, created_ms, revoked_ms, expires_ms, used_ms FROM auth_tokens;
+DROP TABLE auth_tokens;
+ALTER TABLE auth_tokens_new RENAME TO auth_tokens;
+"""
+
 const DAY_MS = 86_400_000
 /// How long a new token lasts, in days, unless asked otherwise.
 const DAYS = 90
@@ -52,7 +72,7 @@ pub fn plugin[fx: Effects](st: store.Store, rnd: Rand[rand], cmds: commands.Comm
       ambient.ServiceContract{name: "cmd:token"},
     ]}),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, rand, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
-      st.migrate("auth", [("00001_auth.sql", SCHEMA), ("00002_expiry.sql", EXPIRY)])?
+      st.migrate("auth", [("00001_auth.sql", SCHEMA), ("00002_expiry.sql", EXPIRY), ("00003_assistant.sql", ASSISTANT)])?
       let _ = ctx.provide_fn("auth:check", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, rand, fx) {
         let (name, role) = check(st, ambient.get_str(v, "token"))?
         Ok(ambient.jobj([("name", ambient.jstr(name)), ("role", ambient.jstr(role))]))
@@ -67,7 +87,7 @@ fn token_command() -> cli.Command {
   let days = cli.int_flag("days", "how many days it lasts, 0 for ever", default: DAYS)
   cli.command("token", "who may use the server (owners)", commands: [
     cli.command("add", "make a token and show it once", args: [cli.arg("name", "the agent it speaks for"), cli.rest("note", "where it is used")], flags: [
-      cli.choice_flag("role", "what it may do", ["agent", "lead", "owner"], default: "agent"),
+      cli.choice_flag("role", "what it may do", ["agent", "assistant", "lead", "owner"], default: "agent"),
       days,
     ]),
     cli.command("list", "every token, without the token itself"),

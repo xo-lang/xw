@@ -8,7 +8,8 @@ Status: Built 2026-12-23 (all plugins, the server, the client and the runner)
 |---|---|---|
 | owner | everything, tokens too | |
 | lead | act on everyone's work, set jobs that machines run | manage tokens, run what a machine does not allow |
-| agent | its own work, write to anyone, read the team's work | read conversations it is not in, change others' work, pose as another |
+| assistant | read everything, conversations and jobs' output too; add, start and cancel projects; write down what the owner answered, marked as relayed | decide by itself in the record, change others' tasks, goals, agents, holds, policies, the schedule or tokens |
+| agent | its own work, write to anyone, read the workspace's work | read conversations it is not in, change others' work, pose as another |
 | server | give jobs to a runner | run a program there that its `runner.json` does not allow |
 | no token | `GET /health`, `GET /healthz` | anything else |
 
@@ -58,6 +59,9 @@ Each has a test that failed before (`kernel/security_test.xo`,
 
 - Every agent can read all tasks, decisions, alerts, jobs and the command lines of
   the schedule. Put no secret in them. Leads can read every conversation.
+- **An assistant can claim that the owner answered something.** It reads web pages and
+  mail, which may try to steer it. The record names it, and what matters more than an
+  answer takes the owner's phone.
 - An agent may report on another's session or job, name a claim `--for` someone,
   and fill the database with messages at the rate the limit allows. That
   disturbs, but gives no rights; revoke its token.

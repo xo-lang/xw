@@ -205,9 +205,10 @@ fn ask[fx: Effects](st: store.Store, ctx: ambient.Context[(net.dial, fs, clock, 
 
 fn answer[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], ctx: ambient.Context[(net.dial, fs, clock, log, fx)], c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
   let a = get(st, number(c.args.arg("id"))?)?
-  if !c.lead { return Err("question #${a.id} is the ${a.decider}'s to answer") }
-  let relayed = a.decider == "owner" && !c.owner
-  if relayed && !c.args.bool("from-owner") { return Err("question #${a.id} is the owner's; pass --from-owner when you write down what the owner said") }
+  if !c.lead && !c.assistant { return Err("question #${a.id} is the ${a.decider}'s to answer") }
+  // An assistant decides nothing: whatever it answers, the owner said.
+  let relayed = c.assistant || (a.decider == "owner" && !c.owner)
+  if relayed && !c.assistant && !c.args.bool("from-owner") { return Err("question #${a.id} is the owner's; pass --from-owner when you write down what the owner said") }
   let said = pick(a.options, c.args.rest("text").join(" "))
   if said == "" { return Err("say what the answer is") }
   if said.len() > MAX_TEXT / 2 { return Err("the answer is ${said.len()} bytes; the most is ${MAX_TEXT / 2}") }

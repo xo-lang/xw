@@ -10,5 +10,8 @@ test "the MCP tools are xw words, and an error stays in its answer" {
   expect(call("ask", "{\"text\":\"ship?\",\"options\":\"--for=lead\"}").contains("ask|--options=--for=lead|--|ship?")) == true
   expect(ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == "nothing"
   expect(ask("not json")) == "nothing"
+  expect(call("project_add", "{\"name\":\"site\",\"goal\":\"--lead=x\",\"workers\":\"ann\",\"wait_hours\":2}").contains("project|add|--workers=ann|--wait-hours=2|--|site|--lead=x")) == true
+  expect(call("report", "{\"project\":\"site\",\"state\":\"blocked\",\"headline\":\"which one?\",\"ask\":\"#4\"}").contains("report|--ask=4|--|site|blocked|which one?")) == true
+  expect(call("report", "{\"project\":\"site\",\"state\":\"cancelled\",\"headline\":\"x\"}").contains("'state' is one of underway")) == true
   expect(ask("{\"id\":\"a\",\"method\":\"tools/list\"}").contains("\"name\":\"thread\"")) == true
 }

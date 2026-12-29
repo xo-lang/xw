@@ -167,7 +167,7 @@ fn (m: Messages) command(c: commands.Call) -> Str ! Str uses (net.dial, fs, cloc
     return if m.ack(c.who, id)? { Ok("message #${id} read\n") } else { Err("no unread message #${id} of yours") }
   }
   let ms = m.thread(id)?
-  if !c.lead && !ms.any(fn(x) { x.sender == c.who || x.recipient == c.who }) { return Err("no message #${id} of yours") }
+  if !c.lead && !c.assistant && !ms.any(fn(x) { x.sender == c.who || x.recipient == c.who }) { return Err("no message #${id} of yours") }
   Ok(show(ms))
 }
 

@@ -17,6 +17,7 @@ use github.com/xo-lang/xw/mcp
 use github.com/xo-lang/xw/messages
 use github.com/xo-lang/xw/panel
 use github.com/xo-lang/xw/policy
+use github.com/xo-lang/xw/projects
 use github.com/xo-lang/xw/schedule
 use github.com/xo-lang/xw/search
 use github.com/xo-lang/xw/server
@@ -33,6 +34,8 @@ pub struct Config {
   /// server, tokens say so instead.
   pub leads: List[Str] = []
   pub owners: List[Str] = []
+  /// The names the owner talks to (the role `assistant`).
+  pub assistants: List[Str] = []
   /// Send commands to this server instead of using a database here.
   pub server: Str = ""
   /// The file that holds the server token ("": `~/.config/xw/token`).
@@ -44,7 +47,7 @@ pub struct Config {
 } derive Json
 
 /// Every plugin that is compiled in.
-pub const PLUGINS = ["agents", "alerts", "asks", "auth", "claims", "decisions", "holds", "http", "import", "jobs", "mcp", "messages", "panel", "policy", "schedule", "search", "sessions", "skills", "status", "tasks"]
+pub const PLUGINS = ["agents", "alerts", "asks", "auth", "claims", "decisions", "holds", "http", "import", "jobs", "mcp", "messages", "panel", "policy", "projects", "schedule", "search", "sessions", "skills", "status", "tasks"]
 
 pub struct Kernel {
   pub rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)]
@@ -56,7 +59,8 @@ pub struct Kernel {
 /// The role of `who` on this machine's own database.
 pub fn (c: Config) role(who: Str) -> commands.Role {
   if c.owners.contains(who) { return commands.Role.Owner }
-  if c.leads.contains(who) { commands.Role.Lead } else { commands.Role.Agent }
+  if c.leads.contains(who) { return commands.Role.Lead }
+  if c.assistants.contains(who) { commands.Role.Assistant } else { commands.Role.Agent }
 }
 
 pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand], db: Str, disabled: List[Str] = []) -> Kernel ! Str uses (net.dial, net.listen, fs, clock, log, rand, env, sync) {
@@ -67,7 +71,7 @@ pub fn start(net: Net, fs_: Fs, clock_: Clock[clock], env_: Env, rnd: Rand[rand]
   let rt: ambient.Ambient[(net.dial, net.listen, fs, clock, log, rand, env)] = ambient.new_ambient_with()
   let bus = events.new_bus(rt, st)?
   let cmds = commands.new_commands(rt)
-  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, clock_, env_, bus, cmds), mcp.plugin(cmds, env_), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), jobs.plugin(st, cmds), holds.plugin(st, cmds), claims.plugin(st, cmds), skills.plugin(st, cmds), policy.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
+  for spec in [agents.plugin(st, bus, cmds), asks.plugin(st, bus, cmds), decisions.plugin(st, bus, cmds), importer.plugin(net, fs_, cmds), auth.plugin(st, rnd, cmds), server.plugin(net, clock_, env_, bus, cmds), mcp.plugin(cmds, env_), messages.plugin(st, bus, cmds), tasks.plugin(st, bus, cmds), sessions.plugin(rt, st, cmds), schedule.plugin(st, cmds), jobs.plugin(st, cmds), holds.plugin(st, cmds), claims.plugin(st, cmds), skills.plugin(st, cmds), projects.plugin(st, bus, cmds), policy.plugin(st, cmds), alerts.plugin(rt, st, cmds), status.plugin(rt, cmds), panel.plugin(rt, cmds), search.plugin(rt, cmds)] {
     if disabled.contains(spec.name) { continue }
     let _ = rt.mount(spec)?
   }

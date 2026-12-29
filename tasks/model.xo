@@ -23,6 +23,8 @@ pub struct Task {
   pub created_by: Str
   pub created_ms: Int
   pub updated_ms: Int
+  /// The project it belongs to (the `projects` plugin's name), or "".
+  pub project: Str = ""
 } derive Json
 
 pub fn closed(state: Str) -> Bool { state == "done" || state == "dropped" }
@@ -69,12 +71,13 @@ fn row_text(t: Task, team: List[Charter] = []) -> Str {
     Some(g) => " (goal #${g})"
     None => ""
   }
+  let project = if t.project != "" { " (project ${t.project})" } else { "" }
   let ask = match t.ask {
     Some(a) => " (question #${a})"
     None => ""
   }
   let off = if off_charter(t, team) { "  OFF-CHARTER" } else { "" }
-  "  ${t.pos}. #${t.id} [${t.state}]${kind} ${t.title}${goal}${why}${ask}${sha}${off}"
+  "  ${t.pos}. #${t.id} [${t.state}]${kind} ${t.title}${goal}${project}${why}${ask}${sha}${off}"
 }
 
 /// The queue as text, a heading for each agent.

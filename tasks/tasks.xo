@@ -43,6 +43,11 @@ ALTER TABLE tasks ADD COLUMN ask INTEGER;
 ALTER TABLE tasks ADD COLUMN ok_by TEXT NOT NULL DEFAULT '';
 """
 
+const PROJECT = """
+-- +goose Up
+ALTER TABLE tasks ADD COLUMN project TEXT NOT NULL DEFAULT '';
+"""
+
 const DAY_MS = 86_400_000
 /// The most bytes of a title, and of a reason.
 const MAX_TITLE = 4000
@@ -81,13 +86,14 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "agents:list"},
         ambient.ServiceContract{name: "sessions:list"},
         ambient.ServiceContract{name: "agents:start", input: ambient.Shape.Fields(fields: [("name", "str"), ("id", "int")])},
+        ambient.ServiceContract{name: "projects:get", input: str(["name"])},
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
       ],
       emits: ["tasks.assigned", "tasks.state"],
       listens: ["decisions.made", "agents.mode"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("tasks", [("00001_tasks.sql", SCHEMA), ("00002_links.sql", LINKS)])?
+      st.migrate("tasks", [("00001_tasks.sql", SCHEMA), ("00002_links.sql", LINKS), ("00003_project.sql", PROJECT)])?
       let t = Tasks{store: st, bus: bus, ctx: ctx}
       let _ = ctx.provide_fn("tasks:add", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let kind = ambient.get_str(v, "kind")
@@ -143,7 +149,7 @@ fn task_command() -> cli.Command {
     cli.command(name, help, args: if note == "" { [id] } else { [id, cli.rest("note", note)] })
   }
   cli.command("task", "add tasks and move them along", commands: [
-    cli.command("add", "add a task to an agent's queue", args: [cli.arg("agent", "whose queue"), cli.rest("title", "what to do", min: 1)], flags: [pos, cli.bool_flag("bug", "a bug fix"), goal, ok]),
+    cli.command("add", "add a task to an agent's queue", args: [cli.arg("agent", "whose queue"), cli.rest("title", "what to do", min: 1)], flags: [pos, cli.bool_flag("bug", "a bug fix"), goal, ok, cli.str_flag("project", "the project it belongs to")]),
     cli.command("show", "one task with its history", args: [id]),
     cli.command("assign", "give a task to another agent (leads)", args: [id, cli.arg("agent", "the new owner")], flags: [pos, ok]),
     cli.command("move", "change a task's place in its queue", args: [id, cli.arg("pos", "1 first")]),
@@ -173,7 +179,7 @@ fn (t: Tasks[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> Str !
       if similar_title(o.title, title) { warn = "${warn}warning: like #${o.id} [${o.state}] ${o.title}\n" }
     }
     if c.args.bool("ok") && !c.lead { return Err("only a lead allows a task") }
-    let id = t.add(c.who, agent, title, pos: c.args.int("pos"), kind: if c.args.bool("bug") { "bug" } else { "work" }, goal: c.args.int_opt("goal"), ok_by: if c.args.bool("ok") { c.who } else { "" })?
+    let id = t.add(c.who, agent, title, pos: c.args.int("pos"), kind: if c.args.bool("bug") { "bug" } else { "work" }, goal: c.args.int_opt("goal"), ok_by: if c.args.bool("ok") { c.who } else { "" }, project: c.args.str("project"))?
     return Ok(warn + brief(t.get(id)?))
   }
   let id = Int.parse(c.args.arg("id").trim_prefix("#")) ?? return Err("'${c.args.arg("id")}' is not a task number")
@@ -212,7 +218,7 @@ fn (t: Tasks[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> Str !
   Ok(brief(t.get(id)?))
 }
 
-const COLS = "id, agent, pos, title, state, kind, reason, goal, ask, ok_by, sha, created_by, created_ms, updated_ms"
+const COLS = "id, agent, pos, title, state, kind, reason, goal, ask, ok_by, sha, created_by, created_ms, updated_ms, project"
 
 fn read(r: sql.Row) -> Task ! sql.SqlErr {
   Ok(Task{
@@ -230,6 +236,7 @@ fn read(r: sql.Row) -> Task ! sql.SqlErr {
     created_by: r.str("created_by")?,
     created_ms: r.int("created_ms")?,
     updated_ms: r.int("updated_ms")?,
+    project: r.str("project")?,
   })
 }
 
@@ -266,18 +273,23 @@ fn (t: Tasks[fx]) show(x: Task) -> Str ! Str uses (net.dial, fs, clock) {
 
 /// Adds a task and returns its number. `pos` 0 puts it last. Its state is
 /// `assigned` when someone else adds it, and `queued` when its agent does.
-pub fn (t: Tasks[fx]) add(by: Str, agent: Str, title: Str, pos: Int = 0, kind: Str = "work", goal: Int? = None, ok_by: Str = "") -> Int ! Str uses (sync, net.dial, fs, clock, log, fx) {
+pub fn (t: Tasks[fx]) add(by: Str, agent: Str, title: Str, pos: Int = 0, kind: Str = "work", goal: Int? = None, ok_by: Str = "", project: Str = "") -> Int ! Str uses (sync, net.dial, fs, clock, log, fx) {
   if by == "" { return Err("tasks: who adds it?") }
   if !commands.is_agent_name(agent) { return Err("'${agent}' is not an agent name (a-z, 0-9, - and _)") }
   let title = title_of(title)?
   if kind != "work" && kind != "bug" { return Err("a task's kind is work or bug") }
   t.active(agent)?
+  if project != "" && t.ctx.has_service("projects:get") {
+    let p = t.ctx.call_service("projects:get", ambient.jobj([("name", ambient.jstr(project))]))?
+    let s = ambient.get_str(p, "state")
+    if s == "done" || s == "cancelled" { return Err("project ${project} is ${s}") }
+  }
   let state = if by == agent { "queued" } else { "assigned" }
   let now = t.store.now_ms()
   t.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
     let row = tx.query_one(
-      "INSERT INTO tasks (agent, pos, title, state, kind, created_by, created_ms, updated_ms, goal, ok_by) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8) RETURNING ${COLS}",
-      [sql.str(agent), sql.str(title), sql.str(state), sql.str(kind), sql.str(by), sql.int(now), int_or_null(goal), sql.str(ok_by)],
+      "INSERT INTO tasks (agent, pos, title, state, kind, created_by, created_ms, updated_ms, goal, ok_by, project) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9) RETURNING ${COLS}",
+      [sql.str(agent), sql.str(title), sql.str(state), sql.str(kind), sql.str(by), sql.int(now), int_or_null(goal), sql.str(ok_by), sql.str(project)],
     ) ?? e => return Err("tasks: ${e}")
     let x = read(row) ?? e => return Err("tasks: ${e}")
     place(tx, agent, x.id, pos)?
