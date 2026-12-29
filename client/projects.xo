@@ -14,6 +14,9 @@ struct Model {
   env: Map[Str, Str] = {}
   /// Variables whose values are in files: what the program signs in to its model with.
   secrets: Map[Str, Str] = {}
+  /// `crosswalk`: Claude Code in a tab of Crosswalk, which its owner can see and
+  /// write to, also from the Claude app (tab.xo). It is in no box.
+  terminal: Str = ""
 } derive Json
 
 /// What may be started here (`projects.json`).
@@ -32,6 +35,8 @@ struct StartSetup {
   max: Int = 2
   max_hours: Int = 8
   max_sessions: Int = 5
+  /// Where Crosswalk says how to reach it.
+  crosswalk: Str = "~/Library/Application Support/Crosswalk/endpoint.json"
 } derive Json
 
 struct StartQuestion {
@@ -39,6 +44,8 @@ struct StartQuestion {
   /// The folder as it is, without links.
   folder: Str
   program: Str
+  /// Whether it is kept to its folder.
+  boxed: Bool
   /// All that the first session is told.
   text: Str
 } derive Json
@@ -92,7 +99,7 @@ fn folder_allowed(allowed: List[Str], folder: Str) -> Bool {
   allowed.any(fn(a) { a.starts_with("/") && a.trim_end_chars("/") != "" && (folder == a.trim_end_chars("/") || (a.ends_with("/") && folder.starts_with(a))) })
 }
 
-fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, env, clock, proc, stdio, sync, log, e) {
+fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, env, clock, proc, stdio, sync, log, e, net.dial, rand) {
   if r.beat < 100ms || r.beat > 1m { return Err("--beat is 100ms to 1m") }
   if r.server == "" { return Err("started sessions need a server: one database file is no place for a program in a box") }
   if !(r.os.fs.exists(SANDBOX) ?? _ => false) { return Err("this system has no ${SANDBOX}, and without a box nothing is started") }
@@ -105,20 +112,24 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   let held: Mutex[List[Int]] = Mutex.new([])
   // One question at a time, so that none is hidden behind another.
   let asking = Atomic.new(false)
+  // Done, with a tab that is still open: they take no place.
+  let parked: Mutex[List[Int]] = Mutex.new([])
+  var tries: Map[Str, Time] = {}
   log.info("starting sessions of projects", {"setup": r.file})
   scope s {
     while !task.stop_requested() {
       match r.next(call) {
         Err(e) => log.error("no answer about projects", {"error": e})
         Ok((setup, l)) => {
+          r.close_tabs(setup, tries, call)
           let busy = held.with(fn(l) { l[..] })
           if let Some(x) = l.find(fn(x) { !busy.contains(x.id) }) {
-            if busy.len() < setup.max && !asking.get() {
+            if busy.len() - parked.with(fn(l) { l.len() }) < setup.max && !asking.get() {
               asking.set(true)
               // xo:allow XO0804 only this loop adds, and each start takes out its own
               held.with(fn(var l) { l.push(x.id) })
               s.spawn(fn() {
-                let end = r.one(setup, x, asking, call)
+                let end = r.one(setup, x, asking, parked, call)
                 match end {
                   Ok(t) => log.info("project", {"project": x.project, "end": t})
                   Err(e) => log.error("project", {"project": x.project, "error": e})
@@ -146,6 +157,7 @@ fn (r: Starter) next[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> (St
 fn (r: Starter) unfit(setup: StartSetup, x: projects.Start) -> (Model, Str) ! Str uses proc {
   if !commands.is_agent_name(x.project) || x.goal.len() > 4000 { return Err("that is no project") }
   let m = setup.models.get(x.model) ?? return Err("this machine knows no model '${commands.clip(x.model, 60)}' (it has ${setup.models.keys().join(", ")})")
+  if m.terminal != "" && m.terminal != "crosswalk" { return Err("this machine knows no terminal '${m.terminal}' (crosswalk)") }
   if m.run.is_empty() || !m.run[0].starts_with("/") { return Err("the model '${x.model}' needs a program with its whole path") }
   if x.hours < 1 || x.hours > setup.max_hours { return Err("${x.hours} hours is more than this machine allows (${setup.max_hours})") }
   if x.sessions < 1 || x.sessions > setup.max_sessions { return Err("${x.sessions} sessions are more than this machine allows (${setup.max_sessions})") }
@@ -162,7 +174,7 @@ fn (r: Starter) real(dir: Str) -> Str ! Str uses proc {
 }
 
 /// One start, from the question to its last session: how it ended.
-fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: Atomic[Bool], call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, env, clock, proc, stdio, sync, log, e) {
+fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: Atomic[Bool], parked: Mutex[List[Int]], call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, env, clock, proc, stdio, sync, log, e, net.dial, rand) {
   let id = "${x.id}"
   let approved = r.approved(setup, x)
   let (m, folder, say) = match approved {
@@ -193,10 +205,10 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
   var why = ""
   for n in 1..x.sessions + 1 {
     let from = r.os.clock.now()
-    let (code, note) = r.session(setup, x, m, folder, turn, told(x, before), left, call) ?? e => (-1, e)
+    let (code, note) = (if m.terminal == "" { r.session(setup, x, m, folder, turn, told(x, before), left, call) } else { r.tab(setup, x, m, folder, turn, r.told_tab(x, before), left, parked, call) }) ?? e => (-1, e)
     left = left - (r.os.clock.now() - from)
     log.info("a session ended", {"project": x.project, "session": n, "code": code, "note": note})
-    var state = r.again(call, ["starts", "over", "--code=${code}", "--note=${commands.clip(note, 150)}", "--", id])?
+    var state = r.again(call, ["starts", "over", "--code=${code}", "--note=${commands.clip(note, 150)}"] + (if m.terminal == "" || note == "" { [] } else { ["--say"] }) + ["--", id])?
     // Until someone lets the project go on. What was approved lasts as long as
     // this program does.
     while state != "underway" {
@@ -218,7 +230,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
 /// Whether the owner says yes to exactly this, and what it would be.
 fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Str, Say) ! Str uses (proc, stdio) {
   let (m, folder) = r.unfit(setup, x)?
-  let q = StartQuestion{start: x, folder: folder, program: m.run.join(" "), text: told(x, "")}
+  let q = StartQuestion{start: x, folder: folder, program: if m.terminal == "" { m.run.join(" ") } else { "${m.run.join(" ")} --remote-control ${projects.session_name(x.project)}\n\nin a Crosswalk tab, NOT in the box: it can do what you can, and asks you as Claude Code does" }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { r.told_tab(x, "") }}
   if setup.approve.is_empty() {
     if !r.os.stdio.stdin_is_tty() { return Ok((m, folder, Say.Nothing(why: "no approver is set, and nobody is at a terminal"))) }
     r.os.stdio.println(commands.printable("\n${x.by} wants to start project ${x.project} in ${folder}\n${q.program}, up to ${x.sessions} sessions and ${x.hours} hours\n\n${q.text}"))
@@ -241,7 +253,7 @@ fn (r: Starter) again[e: Effects](call: fn(List[Str]) -> Str ! Str uses e, words
       Err(e) => {
         tries += 1
         // After this Workstream has given the session up itself (its SILENT_MS).
-        if task.stop_requested() || tries > 40 { return Err(e) }
+        if task.stop_requested() || tries > 40 || e.starts_with("start #") { return Err(e) }
         log.error("no answer about a project", {"error": e})
         pause(r.os.clock, r.beat)
       }

@@ -67,6 +67,15 @@ CREATE TABLE projects_briefs (
 );
 """
 
+const TABS = """
+-- +goose Up
+-- Sessions in tabs that stay open after the project ended (package client, tab.xo).
+ALTER TABLE projects ADD COLUMN tabs TEXT NOT NULL DEFAULT '' CHECK (tabs IN ('', 'open', 'closing', 'closed'));
+ALTER TABLE projects ADD COLUMN tabs_note TEXT NOT NULL DEFAULT '';
+-- When a brief last offered to close them.
+ALTER TABLE projects ADD COLUMN tabs_told_ms INTEGER NOT NULL DEFAULT 0;
+"""
+
 const MAX_GOAL = 2000
 /// A headline is read aloud.
 const MAX_HEADLINE = 200
@@ -116,7 +125,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA)])?
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS)])?
       let p = Projects{store: st, ctx: ctx}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("inbox:projects", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -178,6 +187,7 @@ fn project_command() -> cli.Command {
     cli.command("set", "change a project (leads, the assistant); \"-\" empties --lead, --workers and --after", args: [name], flags: [cli.str_flag("goal", "another goal")] + flags),
     cli.command("start", "start a planned project, or let a blocked one go on (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")]),
     cli.command("cancel", "end it without reaching its goal (leads, the assistant)", args: [name, cli.rest("why", "why", min: 1)]),
+    cli.command("close", "close the tabs that the sessions of an ended project left open (leads, the assistant)", args: [name]),
   ])
 }
 
@@ -190,7 +200,7 @@ fn report_command() -> cli.Command {
   ])
 }
 
-const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, p.by, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
+const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
 /// What needs the owner first.
 const ORDER = "ORDER BY CASE p.state WHEN 'blocked' THEN 0 WHEN 'underway' THEN 1 WHEN 'waiting' THEN 2 WHEN 'planned' THEN 3 ELSE 4 END, p.id"
 
@@ -217,6 +227,8 @@ fn read_all(rows: List[sql.Row]) -> List[Project] ! Str {
       sessions: r.int("sessions").map_err(db_err)?,
       start: r.str("start").map_err(db_err)?,
       by: r.str("by").map_err(db_err)?,
+      tabs: r.str("tabs").map_err(db_err)?,
+      tabs_note: r.str("tabs_note").map_err(db_err)?,
       report: r.int("report").map_err(db_err)?,
       headline: r.str("headline").map_err(db_err)?,
     })
@@ -251,7 +263,7 @@ fn number_or_null(n: Int) -> sql.SqlValue { if n > 0 { sql.int(n) } else { sql.n
 /// The one way into a state: a report. What waits for this project, or starts
 /// after it, follows.
 fn enter(tx: sql.Tx[fs], now: Int, x: Project, r: Report) -> () ! Str uses (net.dial, fs) {
-  if !may_go(x.state, r.state) {
+  if !may_go(x.state, r.state) && !(r.state == "underway" && x.can_reopen()) {
     return Err(if ended(x.state) { "${x.name} is ${x.state}: more work is a new project" } else { "${x.name} is ${x.state}, which does not become ${r.state}${if x.state == "planned" { ": it must start first" } else { ": say first that it is underway again" }}" })
   }
   let _ = tx.exec("INSERT INTO projects_reports (project, at_ms, by, state, headline, more) VALUES (?, ?, ?, ?, ?, ?)", [sql.int(x.id), sql.int(now), sql.str(r.by), sql.str(r.state), sql.str(r.headline), sql.str(r.more)]).map_err(db_err)?
@@ -342,7 +354,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
     "start" => {
       let note = c.args.rest("note").join(" ")
       let x = p.get(name)?
-      if x.state != "planned" && x.state != "blocked" { return Err("${name} is ${x.state}") }
+      if x.state != "planned" && x.state != "blocked" && !x.can_reopen() { return Err("${name} is ${x.state}${if ended(x.state) { ": more work is a new project" } else { "" }}") }
       if let Some(n) = x.ask {
         if x.state == "blocked" { return Err("${name} waits for an answer to question #${n} (xw answer ${n} ...)") }
       }
@@ -355,6 +367,13 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
       let said = if note.trim() != "" { sentence(note, "note", MAX_HEADLINE)? } else if x.state == "planned" { "started" } else { "it can go on" }
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, name)?, Report{by: c.who, state: "underway", headline: said}) })?
     }
+    "close" => p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let x = locked(tx, name)?
+      if !ended(x.state) { return Err("${name} is ${x.state}: its session is still needed (xw project cancel ends it)") }
+      if x.tabs != "open" { return Err(if x.tabs == "" { "${name} has no tabs" } else { "the tabs of ${name} are ${x.tabs} already" }) }
+      let _ = tx.exec("UPDATE projects SET tabs = 'closing' WHERE id = ?", [sql.int(x.id)]).map_err(db_err)?
+      Ok(())
+    })?
     _ => {
       let why = sentence(c.args.rest("why").join(" "), "reason", MAX_HEADLINE)?
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, name)?, Report{by: c.who, state: "cancelled", headline: why}) })?
@@ -503,6 +522,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) show(x: Project, now: Int, as_j
     let note = r.str("note").map_err(db_err)?
     out = "${out}  newest start, on ${r.str("machine").map_err(db_err)?}: ${r.str("state").map_err(db_err)?}${if note == "" { "" } else { " (${note})" }}, up to ${x.sessions} sessions and ${x.hours}h\n"
   }
+  if x.tabs != "" { out = "${out}  tabs on ${x.machine}: ${x.tabs}${if x.tabs_note == "" { "" } else { " (${x.tabs_note})" }}\n" }
   for r in l {
     out = "${out}  ${commands.ago((now - r.at_ms).max(0))} ago ${if r.by == "" { "Workstream" } else { r.by }}: ${r.state}: ${r.headline}${if r.more == "" { "" } else { "\n    ${commands.indent(r.more)}" }}\n"
   }
@@ -533,11 +553,19 @@ fn (p: Projects[fx]) brief(who: Str) -> Str ! Str uses (net.dial, fs, clock, syn
   })?
   let l = p.open()?
   let over = read_all(p.store.query("${SELECT} WHERE p.state IN ('done', 'cancelled') AND p.since_ms >= ? ORDER BY p.since_ms DESC, r.id DESC", [sql.int(since)])?)?
+  // Not in every brief: it would be a nag.
+  let offers = read_all(p.store.query("${SELECT} WHERE p.state IN ('done', 'cancelled') AND p.tabs = 'open' AND (?1 - p.tabs_told_ms > ${DAY_MS} OR ?1 - p.tabs_told_ms <= ${SAME_BRIEF_MS}) ORDER BY p.id", [sql.int(now)])?)?
+  if !offers.is_empty() {
+    p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE projects SET tabs_told_ms = ?1 WHERE state IN ('done', 'cancelled') AND tabs = 'open' AND ?1 - tabs_told_ms > ${DAY_MS}", [sql.int(now)]).map_err(db_err)?
+      Ok(())
+    })?
+  }
   let part = fn(title: Str, lines: List[Str]) -> Str { if lines.is_empty() { "" } else { "${title}:\n" + lines.map(fn(x) { "  ${x}\n" }).join("") } }
   let of = fn(states: List[Str]) -> List[Str] { l.filter(fn(x) { states.contains(x.state) }).map(fn(x) { x.line(now) }) }
   let blocked = of(["blocked"]) + p.orphans()?.map(orphan_text)
   let planned = of(["planned"]).len()
-  let out = part("needs the owner", blocked) + part("ended", over.map(fn(x) { x.line(now) })) + part("going on", of(["underway", "waiting"]))
+  let out = part("needs the owner", blocked) + part("ended", over.map(fn(x) { x.line(now) })) + part("going on", of(["underway", "waiting"])) + part("ended, with tabs still open (ask the owner whether to close them: xw project close NAME)", offers.map(fn(x) { "${x.name} on ${x.machine}${if x.tabs_note == "" { "" } else { ": ${x.tabs_note}" }}" }))
   Ok((if out == "" { "nothing is going on\n" } else { out }) + (if planned > 0 { "(${planned} planned: xw project list)\n" } else { "" }))
 }
 

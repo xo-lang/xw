@@ -230,3 +230,56 @@ test "a session is started by its machine only, and its token is for its project
   expect(go("helper", "project list")) == Ok("next: planned, its start waits for approval 0s: b\n")
   k.stop()?
 }
+
+test "tabs stay after the end until someone has them closed" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "tabs")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let offer = "ended, with tabs still open"
+  let _ = go("helper", "project add fix --model strong --machine mac --folder /src it works")?
+  let _ = go("helper", "project start fix")?
+  let _ = xw(k, os.env, "mac", ["starts", "begin", "--start={\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\"}", "--", "1"])?
+  expect(go("other", "starts tabs fix open")) == Err("fix is not on other")
+  let _ = go("mac", "starts tabs fix open")?
+  expect(go("mac", "starts look 1")?.contains("\"state\":\"underway\",\"by\":\"mac\"")) == true
+  expect(go("helper", "project close fix").is_err()) == true
+  let _ = go("mac", "starts stuck 1 it asks something")?
+  expect(go("helper", "project list")) == Ok("fix: blocked 0s: it asks something\n")
+  expect(go("helper", "brief")?.contains(offer)) == false
+  let _ = go("fix-1", "report fix underway on it")?
+  let _ = go("fix-1", "report fix done it works")?
+  let _ = go("mac", "starts tabs fix open -- 2 files are not committed")?
+  // Offered, and not again and again.
+  let past = fn(ms: Int) -> () ! Str uses (net.dial, fs, clock, sync) {
+    k.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE projects SET tabs_told_ms = tabs_told_ms - ?", [sql.int(ms)]) ?? e => return Err("${e}")
+      Ok(())
+    })
+  }
+  expect(go("helper", "brief")?.contains("${offer} (ask the owner whether to close them: xw project close NAME):\n  fix on mac: 2 files are not committed\n")) == true
+  expect(go("helper", "brief")?.contains(offer)) == true
+  past(7_200_000)?
+  expect(go("helper", "brief")?.contains(offer)) == false
+  past(90_000_000)?
+  expect(go("helper", "brief")?.contains(offer)) == true
+  // More is wanted: the same session goes on.
+  expect(go("helper", "project start fix make it blue")) == Ok("fix: underway 0s: make it blue\n")
+  let _ = go("fix-1", "report fix done it is blue")?
+  expect(go("ann", "project close fix").is_err()) == true
+  expect(go("mac", "starts closing")) == Ok("[]\n")
+  let _ = go("helper", "project close fix")?
+  expect(go("helper", "project close fix")) == Err("the tabs of fix are closing already")
+  expect(go("helper", "project start fix").is_err()) == true
+  expect(go("other", "starts closing")) == Ok("[]\n")
+  expect(go("mac", "starts closing")) == Ok("[\"fix\"]\n")
+  // It could not: it is offered again, and says why.
+  let _ = go("mac", "starts tabs fix open -- not closed: its session is still working")?
+  expect(go("helper", "brief")?.contains("fix on mac: not closed: its session is still working")) == true
+  let _ = go("helper", "project close fix")?
+  let _ = go("mac", "starts tabs fix closed")?
+  expect(go("helper", "brief")?.contains(offer)) == false
+  expect(go("helper", "project show fix")?.contains("tabs on mac: closed\n")) == true
+  expect(go("helper", "project start fix")) == Err("fix is done: more work is a new project")
+  k.stop()?
+}

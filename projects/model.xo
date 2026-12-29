@@ -35,12 +35,20 @@ pub struct Project {
   /// The state of its newest start: "", `wanted`, `running`, `refused` or `ended`.
   pub start: Str
   pub by: Str
+  /// The tabs its sessions have on their machine: "" for none, `open`, `closing`
+  /// or `closed`, and what there is to know before they are closed.
+  pub tabs: Str
+  pub tabs_note: Str
   /// The newest report's number and headline: 0 before there is one.
   pub report: Int
   pub headline: Str
 } derive Json
 
 pub fn ended(state: Str) -> Bool { state == "done" || state == "cancelled" }
+
+/// Whether it can go on after it was done: its session is still there, and what
+/// its owner approved still holds.
+pub fn (p: Project) can_reopen() -> Bool { p.state == "done" && p.tabs == "open" && p.start == "running" }
 
 /// Whether a project may go from one state to the other. The same state again is
 /// news about it.
@@ -90,6 +98,15 @@ pub struct Start {
   pub sessions: Int
   /// Who asked for it.
   pub by: Str
+} derive Json
+
+/// How a project stands for the machine that runs its session.
+pub struct Stand {
+  pub state: Str
+  /// Who reported last, and what.
+  pub by: Str
+  pub report: Int
+  pub headline: Str
 } derive Json
 
 /// The agent that a started solo is.

@@ -54,7 +54,7 @@ pub fn is_mine(args: List[Str]) -> Bool {
   i < args.len() && NAMES.contains(args[i])
 }
 
-pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> Str ! Str uses (net.dial, fs, env, clock, proc, stdio, sync, log, e) {
+pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> Str ! Str uses (net.dial, fs, env, clock, proc, stdio, sync, log, e, rand) {
   let or = fn(v: Str, d: Str) -> Str { if v != "" { v } else { d } }
   let who = args.str("as")
   let named = fn(id: Str) -> Str uses fs { if who != "" { who } else { bound(os.fs, home, id).map(fn(b) { b.agent }) ?? "" } }
@@ -75,7 +75,7 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
     "mcp" => {
       // Asked each time: the session may be registered while this runs.
       while let Some(line) = os.stdio.read_line() ?? _ => None {
-        let a = mcp.answer(line, fn(w: List[Str]) -> Str ! Str uses (env, fs, e) {
+        let a = mcp.answer(line, fn(w: List[Str]) -> Str ! Str uses env, fs, e {
           let name = name_here(os, home)
           let me = if who != "" { who } else { name }
           if me == "" { return Err("this session is no agent: run `xw register NAME` in it, or use the xw command") }

@@ -17,7 +17,11 @@ fn starts_command() -> cli.Command {
     cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true)]),
     cli.command("session", "the token of one more session", args: [id]),
     cli.command("beat", "it is still there; answers the project's state", args: [id]),
-    cli.command("over", "a session ended", args: [id], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it")]),
+    cli.command("over", "a session ended", args: [id], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it"), cli.bool_flag("say", "the note says it all")]),
+    cli.command("look", "it is still there; answers how the project stands, as JSON", args: [id]),
+    cli.command("stuck", "its session cannot go on without the owner", args: [id, cli.rest("why", "why", min: 1)]),
+    cli.command("closing", "the projects whose tabs this machine shall close, as JSON"),
+    cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
   ])
@@ -48,6 +52,23 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     var l: List[Start] = []
     for r in p.store.query("${wanted} ORDER BY s.id", [sql.str(c.who)])? { l.push(as_start(r)?) }
     return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  if c.sub == "closing" {
+    var l: List[Str] = []
+    for r in p.store.query("SELECT name FROM projects WHERE tabs = 'closing' AND machine = ? ORDER BY id", [sql.str(c.who)])? { l.push(r.str("name").map_err(db_err)?) }
+    return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  if c.sub == "tabs" {
+    let (name, state) = (c.args.arg("project"), c.args.arg("state"))
+    if state != "open" && state != "closed" { return Err("tabs are open or closed, not '${state}'") }
+    let note = commands.clip(commands.one_line(c.args.rest("note").join(" ")), MAX_HEADLINE)
+    return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+      let x = locked(tx, name)?
+      if x.machine != c.who { return Err("${name} is not on ${c.who}") }
+      // What could not be closed is offered again.
+      let _ = tx.exec("UPDATE projects SET tabs = ?1, tabs_note = ?2, tabs_told_ms = CASE WHEN tabs = 'closing' THEN 0 ELSE tabs_told_ms END WHERE id = ?3", [sql.str(state), sql.str(note), sql.int(x.id)]).map_err(db_err)?
+      Ok("noted\n")
+    })
   }
   let id = Int.parse(c.args.arg("id")) ?? return Err("'${c.args.arg("id")}' is not a start's number")
   let r = p.store.query("SELECT s.state, s.token, p.name FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.id = ? AND s.machine = ?", [sql.int(id), sql.str(c.who)])?.first() ?? return Err("no start #${id} of ${c.who}")
@@ -84,13 +105,23 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "running", "") })?
       Ok(x.state + "\n")
     }
+    "look" => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "running", "") })?
+      let by = p.store.query("SELECT by FROM projects_reports WHERE id = ?", [sql.int(x.report)])?.first().map(fn(r) { r.str("by") ?? _ => "" }) ?? ""
+      Ok(json.encode(Stand{state: x.state, by: by, report: x.report, headline: x.headline}).to_str_lossy() + "\n")
+    }
+    "stuck" => {
+      if x.state != "underway" { return Err("${x.name} is ${x.state}") }
+      p.block(x.name, c.args.rest("why").join(" "))?
+      Ok("noted\n")
+    }
     "over" => {
       p.end_token(row.token)?
       // Whoever let the project go on meanwhile wants another session.
       let last = p.store.query("SELECT by FROM projects_reports WHERE id = ?", [sql.int(x.report)])?.first().map(fn(r) { r.str("by") ?? _ => "" }) ?? ""
       if x.state == "underway" && (last == agent || last == c.who) {
         let note = c.args.str("note")
-        p.block(x.name, "its session ended without a word about the result (${if note != "" { note } else { "exit code ${c.args.int("code")}" }})")?
+        p.block(x.name, if c.args.bool("say") { note } else { "its session ended without a word about the result (${if note != "" { note } else { "exit code ${c.args.int("code")}" }})" })?
       }
       Ok(p.get(x.name)?.state + "\n")
     }

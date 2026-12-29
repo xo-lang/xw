@@ -1,0 +1,141 @@
+#!/bin/bash
+# Projects whose sessions are tabs of Crosswalk, with a real server, a pretend
+# Crosswalk and a pretend Claude Code: what is opened, what makes a project
+# blocked, that an answer reaches the session, and what closing takes away.
+#
+#   scripts/crosswalk_test.sh [XW]     (default bin/xw; needs python3 and git)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+xw=$PWD/${1:-bin/xw}
+[ -x /usr/bin/sandbox-exec ] || { echo "ok: crosswalk_test (skipped: project-run needs macOS)"; exit 0; }
+t=$(cd "$(mktemp -d)" && pwd -P); P=()
+trap 'kill "${P[@]}" 2>/dev/null || true; sleep 0.3; kill -9 "${P[@]}" 2>/dev/null || true; rm -rf "${t:?}"' EXIT
+port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
+export HOME="$t/it's home" XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB CLAUDE_CONFIG_DIR || true
+mkdir -p "$HOME/.config/xw/tokens" "$HOME/work/app" "$t/bin"; app=$HOME/work/app
+echo '{"owners":["own"]}' > "$XW_CONFIG"
+fail() { echo "FAIL: $*"; tail -5 "$t/run.log" 2>/dev/null || true; phone project list --all || true; cat "$t/cw/log" 2>/dev/null | tail -15; exit 1; }
+wait_for() { for _ in $(seq 200); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
+own() { XW_DB=$t/xw.db "$xw" --as own "$@"; }
+own token add mac > "$HOME/.config/xw/tokens/mac"; own token add phone --role assistant > "$HOME/.config/xw/tokens/phone"
+XW_DB=$t/xw.db "$xw" --as own serve --per-minute 0 --addr "127.0.0.1:$port" 2> "$t/server.log" & P+=($!)
+export XW_SERVER=$url
+phone() { "$xw" --as phone "$@"; }
+is() { phone project list --all | grep -q "$1"; }
+(cd "$app"; git init -q; git -c user.name=t -c user.email=t@x.test commit -q --allow-empty -m first)
+
+# Crosswalk: groups and sessions as its API has them. A session's screen is what it
+# printed last, and a prompt.
+mkdir "$t/cw"; cat > "$t/cw/serve.py" <<'P'
+import http.server, json, os, signal, subprocess, sys, threading, uuid
+d = sys.argv[1]; G = {}; S = {}; L = threading.Lock()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def go(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length') or 0)); p = self.path.split('/')[3:]; code, out = 200, None
+        if self.headers.get('X-Crosswalk-Token') != 'key': return self.say(401, {'error': 'no'})
+        b = json.loads(body) if body else {}; m = self.command
+        with L:
+            open(d + '/log', 'a').write(f'{m} {self.path} {body.decode()[:300]}\n')
+            live = lambda s: {k: v for k, v in s.items() if k != 'p'} | {'status': 'dead' if s['p'].poll() is not None else open(d + '/status').read().strip()}
+            if p == ['agent-control']: out = {'enabled': not os.path.exists(d + '/off')}
+            elif p == ['groups']:
+                if m == 'POST': b['id'] = str(uuid.uuid4()); G[b['id']] = b; out = b
+                else: out = list(G.values())
+            elif p[0] == 'groups': G.pop(p[1]); code = 204
+            elif p == ['sessions']:
+                if m == 'POST':
+                    b['id'] = str(uuid.uuid4()); b['p'] = subprocess.Popen(['/bin/sh', '-c', b['command']], cwd=b['work_dir'], stdin=subprocess.PIPE, stdout=open(f"{d}/{b['title']}.screen", 'ab'), stderr=subprocess.STDOUT, start_new_session=True); S[b['id']] = b; out = live(b)
+                else: out = [live(s) for s in S.values()]
+            elif p[1] not in S: code, out = 404, {'error': 'not found'}
+            elif m == 'DELETE':
+                s = S.pop(p[1]); code = 204
+                if s['p'].poll() is None: os.killpg(s['p'].pid, signal.SIGKILL); s['p'].wait()
+            elif p[2] == 'interrupt': open(d + '/interrupted', 'a').write(S[p[1]]['title'] + '\n'); code = 204
+            elif p[2] == 'input': i = S[p[1]]['p'].stdin; i.write((b['text'] + '\n').encode()); i.flush(); code = 204
+            else: out = {'text': open(f"{d}/{S[p[1]]['title']}.screen").read()[-2000:]}
+        self.say(code, out)
+    def say(self, code, out):
+        o = b'' if out is None else json.dumps(out).encode(); self.send_response(code); self.send_header('Content-Length', str(len(o))); self.end_headers(); self.wfile.write(o)
+    do_GET = do_POST = do_DELETE = go
+s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[2])), H)
+json.dump({'url': f'http://127.0.0.1:{sys.argv[2]}', 'token': 'key'}, open(d + '/endpoint.json', 'w'))
+s.serve_forever()
+P
+echo idle > "$t/cw/status"
+
+# Claude Code: signed in or not, and a session that does what its project is called.
+cat > "$t/bin/claude" <<P
+#!/bin/bash
+t='$t'
+P
+cat >> "$t/bin/claude" <<'P'
+if [ "$1 $2" = "auth status" ]; then cat "$t/login"; grep -q true "$t/login"; exit; fi
+printf '%s\n' "$@" > "$t/args"; for a in "$@"; do told=$a; done
+name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); pwd > "$t/$name.pwd"
+while [ $# -gt 0 ]; do case $1 in --session-id) mkdir -p "$HOME/.claude/projects/x"; echo > "$HOME/.claude/projects/x/$2.jsonl" ;; --resume) echo "$2" > "$t/$name.resumed" ;; esac; shift; done
+[ "$name" != trust ] || { echo 'Trust this folder?'; echo '❯ No, exit'; echo 'enter to confirm · esc to cancel'; read -r _; }
+"$me" report "$name" underway "reading"; echo '❯'
+case $name in
+  good) echo made > made; "$me" report good done "it is made" ;;
+  asks) n=$("$me" ask --options 'one | two' "which one?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$me" report asks blocked --ask "$n" "which one?" ;;
+esac
+echo '❯'
+while read -r line; do
+  echo "$line" >> "$t/$name.heard"; "$me" report "$name" underway "heard it"; "$me" report "$name" done "heard: ${line:0:90}"; echo '❯'
+done
+P
+chmod +x "$t/bin/claude"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
+printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
+cat > "$HOME/.config/xw/projects.json" <<J
+{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
+ "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"}}}
+J
+wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
+"$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!; P+=($run)
+new() { phone project add "$1" --model claude --machine mac --folder "$app" "${@:2}" "goal of $1" > /dev/null; phone project start "$1" > /dev/null; }
+cw() { curl -fs -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/$1"; }
+has() { cw "$1" | grep -q "\"$2\""; }
+
+# Nothing to open it in, and nobody signed in: the owner hears what to do.
+new early; wait_for "no Crosswalk" "is 'early: blocked .*Crosswalk is not running'"
+python3 "$t/cw/serve.py" "$t/cw" $((port + 1)) & P+=($!); wait_for "the pretend Crosswalk" '[ -s "$t/cw/endpoint.json" ] && cw groups > /dev/null'
+phone project cancel early no > /dev/null
+echo '{"loggedIn": true, "authMethod": "oauth_token"}' > "$t/login"; new good; wait_for "signed out" "is 'good: blocked .*signed out.*claude auth login'"
+! has groups good || fail "a group without a login"
+# The approval still holds.
+: > "$t/cw/off"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"; phone project start good > /dev/null; wait_for "agent control off" "is 'good: blocked .*turn on its MCP server'"; rm "$t/cw/off"
+n=$(wc -l < "$t/count"); phone project start good > /dev/null
+wait_for "a good session" "is 'good: done .*it is made'"; [ "$(wc -l < "$t/count")" -eq "$n" ] || fail "asked twice"
+python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["boxed"] is False and "NOT in the box" in q["program"] and "--remote-control good-1" in q["program"] and "goal of good" in q["text"], q' "$t/asked" || fail "what the owner was told"
+[ "$(cat "$t/good.pwd")" = "$app" ] || fail "its folder"; grep -qx -- --remote-control "$t/args" && grep -qx good-1 "$t/args" || fail "its name"
+has groups good && has sessions good-1 || fail "no group or tab"
+! grep -q 'xw_' "$t/cw/log" "$t/run.log" || fail "a token was given to Crosswalk"
+
+# It takes no place while its tab is open, and the tab is offered to be closed.
+wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
+phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: News about your project from Workstream: make it blue'"
+new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
+phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
+
+# Closing: not while it works, not what someone else opened, and no file.
+echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "phone project show good | grep -q 'open (not closed: its session is still working)'"; has sessions good-1 || fail "closed while it worked"
+echo idle > "$t/cw/status"; phone project close good > /dev/null; wait_for "closed" "phone project show good | grep -q 'tabs on mac: closed'"
+! has sessions good-1 && ! has groups good && [ -e "$app/made" ] && [ ! -e "$HOME/.local/state/xw/tabs/good" ] || fail "what is left of good"
+g=$(cw groups | python3 -c 'import json,sys; print(next(g["id"] for g in json.load(sys.stdin) if g["name"]=="asks"))')
+curl -fs -H 'X-Crosswalk-Token: key' -d "{\"title\":\"mine\",\"command\":\"exec sleep 60\",\"work_dir\":\"/\",\"group_id\":\"$g\"}" "http://127.0.0.1:$((port + 1))/api/v1/sessions" > /dev/null
+phone project close asks > /dev/null; wait_for "closed beside mine" "phone project show asks | grep -q 'closed (the group stays: 1 more in it)'"; has sessions mine && has groups asks && ! has sessions asks-1 || fail "closed what is not its own"
+
+# Cancelled: it is interrupted, and its tab stays until someone agrees.
+new long; wait_for "a long session" "is 'long: underway .*reading'"; phone project cancel long enough > /dev/null
+wait_for "interrupted" 'grep -qx long-1 "$t/cw/interrupted"'; wait_for "still offered" "phone brief | grep -q 'long on mac'"; has sessions long-1 || fail "closed without asking"
+! "$HOME/.local/state/xw/tabs/long/xw" queue > /dev/null 2>&1 || fail "a cancelled session still has its token"
+
+# Its tab is closed by hand; a new one resumes the conversation.
+new hand; wait_for "a tab" "is 'hand: underway .*reading'"; i=$(cw sessions | python3 -c 'import json,sys; print(next(s["id"] for s in json.load(sys.stdin) if s["title"]=="hand-1"))')
+curl -fs -X DELETE -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/sessions/$i"; wait_for "a closed tab" "is 'hand: blocked .*its tab was closed'"
+phone project start hand > /dev/null; wait_for "the conversation goes on" '[ -s "$t/hand.resumed" ]'; [ "$(cw groups | grep -o '"name": "hand"' | wc -l)" -eq 1 ] || fail "a second group"
+
+# Stopped: the tab stays, and the project says why.
+kill -TERM "$run"; wait "$run" || fail "a polite stop"; is 'hand: blocked .*was stopped; the tab is still open' || fail "a stopped program"; has sessions hand-1 || fail "the tab went with it"
+echo "ok: crosswalk_test"
