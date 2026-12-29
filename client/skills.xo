@@ -1,0 +1,185 @@
+// Skills on a machine: `xw skill-save` sends a folder, and `xw skill-sync`
+// brings what is approved here. The server only proposes: a version is used
+// after this machine's own approver said yes to its hash.
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/skills
+use std/json
+use std/path
+
+/// What this machine does with skills (`skills.json`).
+struct SkillSetup {
+  /// Names, or "*".
+  want: List[Str]
+  /// Where an agent's harness looks for them.
+  into: Str
+  /// The program that asks the owner, with its arguments. It gets a Question on
+  /// its standard input and ends with 0 for yes and 10 for no; anything else is
+  /// no answer, and is asked again: 1 is how most programs fail. Empty asks at the terminal.
+  approve: List[Str] = []
+} derive Json
+
+struct Question {
+  skill: skills.Skill
+  /// The files of the version in use here, to show what is new.
+  was: List[skills.File]? = None
+} derive Json
+
+/// What was decided here.
+struct Decided {
+  /// The version in use, by name.
+  used: Map[Str, Str] = {}
+  /// The versions that were refused: nobody is asked twice.
+  refused: Map[Str, List[Str]] = {}
+} derive Json
+
+enum Say {
+  Yes
+  No
+  Nothing(why: Str)
+}
+
+fn read_skill(files: Fs, dir: Str) -> List[skills.File] ! Str uses fs {
+  var out: List[skills.File] = []
+  for f in files.read_dir(dir) ?? e => return Err("${e}") {
+    if f.name == ".DS_Store" { continue }
+    let p = "${dir}/${f.name}"
+    if f.is_dir { return Err("${p}: a skill has no folders in it") }
+    // Checked before it is read: a wrong folder may hold anything.
+    if f.size > skills.MAX_BYTES || out.len() >= skills.MAX_FILES { return Err("${p}: a skill has at most ${skills.MAX_FILES} files and ${skills.MAX_BYTES} bytes") }
+    let text = (files.read(p) ?? e => return Err("${e}")).to_str() ?? return Err("${p} is not text")
+    out.push(skills.File{path: f.name, text: text, exec: ((files.mode(p) ?? e => return Err("${e}")) & 0o100) != 0})
+  }
+  skills.check(out)?
+  Ok(out)
+}
+
+fn save_skill[e: Effects](os: Os, name: Str, dir: Str, note: Str, call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, e) {
+  let files = read_skill(os.fs, dir.trim_suffix("/"))?
+  let said = call(["skill", "put", "--data=${json.encode(files).to_str_lossy()}", "--note=${note}", "--", name])?
+  Ok(files.map(fn(f) { "  ${f.path}${if f.exec { " (a program)" } else { "" }}, ${f.text.len()} bytes\n" }).join("") + said)
+}
+
+/// One look at the server: asks about what is new, one skill at a time, and puts
+/// what was approved in its place. A line for each skill where something is up,
+/// and an error if one could not be done. `again` names one to ask about once
+/// more, though it was refused.
+fn sync_skills[e: Effects](os: Os, home: Str, file: Str, again: Str, call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, clock, proc, stdio, e) {
+  let text = os.fs.read(file) ?? e => return Err("${e} (it says what this machine wants, like {\"want\": [\"*\"], \"into\": \"~/.claude/skills\"})")
+  let setup = json.decode[SkillSetup](text) ?? e => return Err("${file}: ${e}")
+  if setup.into == "" { return Err("${file}: say with into where skills go") }
+  let into = if setup.into.starts_with("~/") { home + setup.into[1..] } else { setup.into }
+  let state = "${home}/.local/state/xw/skills.json"
+  os.fs.create_dir_all(path.dir(state)) ?? e => return Err("${e}")
+  os.fs.create_dir_all(into) ?? e => return Err("${e}")
+  let lock = (os.fs.try_lock("${state}.lock") ?? e => return Err("${e}")) ?? return Ok("another skill-sync is at it\n")
+  defer { lock.unlock() }
+  var d = match os.fs.read(state) {
+    Ok(t) => json.decode[Decided](t) ?? e => return Err("${state}: ${e}")
+    Err(FsErr.NotFound(_)) => Decided{}
+    Err(e) => return Err("${e}")
+  }
+  if again != "" && d.refused.remove(again).is_none() { return Err("nothing of '${again}' was refused here") }
+  let there = json.decode[List[skills.Listed]](call(["skill", "list", "--json"])?.bytes()) ?? e => return Err("the list of skills: ${e}")
+  var out = ""
+  var bad = false
+  for x in there {
+    // Whatever the server says: the name becomes a folder's.
+    if !commands.is_agent_name(x.name) || !skills.is_hash(x.hash) { return Err("the server sent something that is no skill") }
+    if !setup.want.contains("*") && !setup.want.contains(x.name) { continue }
+    if (d.refused.get(x.name) ?? []).contains(x.hash) { continue }
+    match sync_one(os, setup, "${into}/${x.name}", x, d.used.get(x.name), call) {
+      Ok(None) => {}
+      Ok(Some(Say.Yes)) => {
+        d.used[x.name] = x.hash
+        write_state(os.fs, state, d)?
+        out = out + "${x.name} ${skills.short(x.hash)} is in use\n"
+      }
+      Ok(Some(Say.No)) => {
+        d.refused[x.name] = (d.refused.get(x.name) ?? []) + [x.hash]
+        write_state(os.fs, state, d)?
+        out = out + "${x.name} ${skills.short(x.hash)} was refused\n"
+      }
+      // The next one would only meet the same silence.
+      Ok(Some(Say.Nothing(why))) => return Ok(out + "${x.name} ${skills.short(x.hash)} waits: ${why}\n")
+      Err(e) => {
+        out = out + "${x.name}: ${e}\n"
+        bad = true
+      }
+    }
+  }
+  if bad { Err(out) } else { Ok(out) }
+}
+
+/// None when there is nothing to do.
+fn sync_one[e: Effects](os: Os, setup: SkillSetup, dir: Str, x: skills.Listed, used: Str?, call: fn(List[Str]) -> Str ! Str uses e) -> Say? ! Str uses (fs, clock, proc, stdio, e) {
+  let here: List[skills.File]? = if os.fs.exists(dir) ?? e => return Err("${e}") { Some(read_skill(os.fs, dir)?) } else { None }
+  if let Some(h) = here {
+    let hash = skills.hash_of(h)
+    if used == Some(hash) && hash == x.hash { return Ok(None) }
+    // Someone's work is not written over: it is a version, or could be one.
+    if used != Some(hash) && hash != x.hash { return Err("${dir} was changed here: save it with xw skill-save, or move it away") }
+  }
+  let s = fetch(x.name, x.hash, call)?
+  // Approved before and gone since: that needs no second yes.
+  let say = if used == Some(x.hash) { Say.Yes } else { ask_owner(os, setup.approve, Question{skill: s, was: if used.is_some() { here } else { None }})? }
+  if let Say.Yes = say { put_skill(os, dir, s.files)? }
+  Ok(Some(say))
+}
+
+/// One version, and it is that one: the hash is reckoned here.
+fn fetch[e: Effects](name: Str, hash: Str, call: fn(List[Str]) -> Str ! Str uses e) -> skills.Skill ! Str uses e {
+  let s = json.decode[skills.Skill](call(["skill", "show", "--hash=${hash}", "--json", "--", name])?.bytes()) ?? e => return Err("${e}")
+  skills.check(s.files)?
+  if s.name != name || s.hash != hash || skills.hash_of(s.files) != hash { return Err("the server sent another text than its version says") }
+  Ok(s)
+}
+
+fn ask_owner(os: Os, prog: List[Str], q: Question) -> Say ! Str uses (proc, stdio) {
+  if prog.is_empty() {
+    if !os.stdio.stdin_is_tty() { return Ok(Say.Nothing(why: "no approver is set, and nobody is at a terminal")) }
+    os.stdio.println("\n${q.skill.name} ${skills.short(q.skill.hash)}, saved by ${commands.printable(commands.one_line(q.skill.by))}${if q.was.is_some() { " (you use an older version)" } else { "" }}\n" + q.skill.files.map(fn(f) { "\n--- ${f.path}${if f.exec { " (a program)" } else { "" }}\n${f.text}\n" }).join(""))
+    os.stdio.print("May agents on this machine use it? (yes/no) ")
+    return Ok(match (os.stdio.read_line() ?? _ => None).map(fn(l) { l.trim().to_lower() }) {
+      Some("yes") => Say.Yes
+      Some("no") => Say.No
+      _ => Say.Nothing(why: "answer yes or no")
+    })
+  }
+  let r = os.proc.cmd(prog[0], prog[1..]).stdin(json.encode(q)).output() ?? e => return Err("the approver: ${e}")
+  match r.code {
+    0 => Ok(Say.Yes)
+    10 => Ok(Say.No)
+    n => Ok(Say.Nothing(why: commands.clip(commands.one_line("${r.stderr.to_str_lossy()} (the approver ended with ${n})".trim()), 300)))
+  }
+}
+
+/// The whole folder at once: nobody reads half of it.
+fn put_skill(os: Os, dir: Str, files: List[skills.File]) -> () ! Str uses (fs, clock) {
+  let said = fn(e: FsErr) -> Str { "${e}" }
+  let mark = "${path.dir(dir)}/.${path.base(dir)}-${os.clock.now().unix_nanos()}"
+  os.fs.create_dir_all("${mark}-new").map_err(said)?
+  defer { os.fs.remove_all("${mark}-new").ignore_err("it was moved") }
+  for f in files {
+    let p = "${mark}-new/${f.path}"
+    os.fs.write(p, f.text.bytes()).map_err(said)?
+    os.fs.set_mode(p, if f.exec { 0o755 } else { 0o644 }).map_err(said)?
+  }
+  let old = os.fs.exists(dir).map_err(said)?
+  if old { os.fs.rename(dir, "${mark}-old").map_err(said)? }
+  match os.fs.rename("${mark}-new", dir) {
+    Ok(_) => {}
+    Err(e) => {
+      if old { os.fs.rename("${mark}-old", dir).map_err(said)? }
+      return Err("${e}")
+    }
+  }
+  if old { os.fs.remove_all("${mark}-old").map_err(said)? }
+  Ok(())
+}
+
+fn write_state(files: Fs, file: Str, d: Decided) -> () ! Str uses fs {
+  let tmp = "${file}.new"
+  files.write(tmp, json.encode(d)) ?? e => return Err("${e}")
+  files.rename(tmp, file) ?? e => return Err("${e}")
+  Ok(())
+}

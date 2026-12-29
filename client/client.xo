@@ -12,7 +12,7 @@ pub struct Send[e: Effects] {
   pub knows: fn(Str) -> Bool uses e
 }
 
-const NAMES = ["hxo-panel", "hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "wake-run"]
+const NAMES = ["hxo-panel", "hook-run", "hook-config", "mcp", "register", "unregister", "schedule-run", "skill-save", "skill-sync", "wake-run"]
 const HARNESSES = ["claude", "hxo", "agy"]
 /// While an agent works, a harness calls a hook after every tool: one in this
 /// many seconds goes to Workstream.
@@ -30,6 +30,8 @@ pub fn list() -> List[cli.Command] {
     ]),
     cli.command("unregister", "make this session nobody's"),
     cli.command("wake-run", "tell idle sessions on this machine what came, until stopped", flags: [cli.duration_flag("beat", "how often to look", default: 15s)]),
+    cli.command("skill-save", "save the skill in a folder: SKILL.md, and small files beside it", args: [cli.arg("name", "the skill's name"), cli.arg("dir", "the folder")], flags: [cli.str_flag("note", "what is new")]),
+    cli.command("skill-sync", "bring this machine's skills up to date, asking its owner about each new version", flags: [cli.str_flag("setup", "which skills, where to, and who is asked (default: ~/.config/xw/skills.json)"), cli.str_flag("again", "ask about this skill once more, though it was refused")]),
     cli.command("schedule-run", "let this machine run jobs of the schedule, until stopped", flags: [
       cli.str_flag("setup", "what may run here (default: ~/.config/xw/runner.json)"),
       cli.str_flag("logs", "where their output goes (default: ~/.local/state/xw/jobs)"),
@@ -57,6 +59,8 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
       run_jobs(os, r, fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
       Ok("")
     }
+    "skill-save" => save_skill(os, args.arg("name"), args.arg("dir"), args.str("note"), fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })
+    "skill-sync" => sync_skills(os, home, or(args.str("setup"), "${home}/.config/xw/skills.json"), args.str("again"), fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })
     "mcp" => {
       // Asked each time: the session may be registered while this runs.
       while let Some(line) = os.stdio.read_line() ?? _ => None {

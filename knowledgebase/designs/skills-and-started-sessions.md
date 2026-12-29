@@ -1,6 +1,6 @@
 # Skills, projects and started sessions
 
-Status: Proposed 2026-12-29
+Status: Proposed 2026-12-29; step 1 is built, see [skills.md](skills.md)
 
 The owner speaks to an assistant (Claude, by voice or text) that is connected to
 Workstream. It creates a project, a task, a schedule or a skill there, and

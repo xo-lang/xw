@@ -1,0 +1,95 @@
+// What a skill is: a few files of text, known by the hash of all of them. The
+// server and a machine check it alike, so neither has to trust the other.
+use github.com/xo-lang/xw/commands
+use std/crypto
+
+/// One file of a skill.
+pub struct File {
+  pub path: Str
+  pub text: Str
+  /// It is a program.
+  pub exec: Bool = false
+} derive Json
+
+/// One version of a skill, and who saved it.
+pub struct Skill {
+  pub name: Str
+  pub hash: Str
+  pub by: Str
+  pub at_ms: Int
+  pub note: Str = ""
+  pub files: List[File]
+} derive Json
+
+/// A skill as `skill list --json` tells it.
+pub struct Listed {
+  pub name: Str
+  pub hash: Str
+  pub by: Str
+  pub at_ms: Int
+  pub note: Str = ""
+  pub about: Str = ""
+} derive Json
+
+pub const MAX_FILES = 10
+/// All files together. An owner has to read them on a phone.
+pub const MAX_BYTES = 60_000
+
+/// The hash that names a version. Every length is in it, so that no text can
+/// pass for the end of one file and the start of another.
+pub fn hash_of(files: List[File]) -> Str {
+  var b = "xw-skill-v1\n"
+  for f in files.sort_by(fn(f) { f.path }) { b = b + "${f.path}\n${if f.exec { 1 } else { 0 }}\n${f.text.len()}\n${f.text}" }
+  crypto.sha256(b.bytes()).to_hex()
+}
+
+/// What is wrong with a skill's files, if anything.
+pub fn check(files: List[File]) -> () ! Str {
+  if files.len() > MAX_FILES { return Err("a skill has at most ${MAX_FILES} files") }
+  var names: List[Str] = []
+  var size = 0
+  for f in files {
+    if !is_file_name(f.path) { return Err("'${commands.clip(commands.printable(f.path), 80)}' cannot name a file of a skill (letters, digits, '.', '-' and '_'; no folders)") }
+    // Many disks take these for the same file.
+    if names.contains(f.path.to_lower()) { return Err("${f.path}: two files of this name") }
+    names.push(f.path.to_lower())
+    if let Some(c) = hidden(f.text) { return Err("${f.path} has a character that does not show (U+${c.to_str_base(16).to_upper()}): whoever approves it must see all of it") }
+    size += f.text.len()
+  }
+  if size > MAX_BYTES { return Err("a skill has at most ${MAX_BYTES} bytes, and this one ${size}") }
+  let main = files.find(fn(f) { f.path == "SKILL.md" }) ?? return Err("a skill needs a SKILL.md")
+  if main.text.trim() == "" { return Err("SKILL.md is empty") }
+  Ok(())
+}
+
+fn is_file_name(s: Str) -> Bool {
+  s != "" && s.len() <= 64 && !s.starts_with(".") && !s.starts_with("-") && s.runes().all(fn(c) { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' })
+}
+
+/// The first character of `s` that shows nothing, or changes how the text
+/// around it shows: a model reads what a person cannot see.
+fn hidden(s: Str) -> Int? {
+  for r in s.runes() {
+    let c = Int(r)
+    let bad = (c < 32 && c != 9 && c != 10) || (c >= 0x7f && c <= 0x9f) || c == 0xad || c == 0x34f || c == 0x61c || c == 0x115f || c == 0x1160 || c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0x3164 || c == 0xfeff || c == 0xffa0 || (c >= 0xfff0 && c <= 0xfffb) || (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff)
+    if bad { return Some(c) }
+  }
+  None
+}
+
+/// The description in SKILL.md's header, or "".
+pub fn about(files: List[File]) -> Str {
+  let main = files.find(fn(f) { f.path == "SKILL.md" }) ?? return ""
+  var lines = main.text.lines()
+  if lines.first() != Some("---") { return "" }
+  for l in lines[1..] {
+    if l == "---" { return "" }
+    if l.starts_with("description:") { return commands.clip(l.trim_prefix("description:").trim(), 300) }
+  }
+  ""
+}
+
+/// The part of a hash that people read.
+pub fn short(hash: Str) -> Str { commands.clip(hash, 12).trim_suffix("...") }
+
+pub fn is_hash(s: Str) -> Bool { s.len() == 64 && s.runes().all(fn(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }) }

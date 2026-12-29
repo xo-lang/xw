@@ -15,4 +15,5 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [security.md](security.md): who is trusted with what, what the review found, and what is accepted (Built).
 - [policy.md](policy.md): settings that programs read, checked and with every change kept (Built).
 - [mcp.md](mcp.md): the tools for Claude and other programs, on the machine and on the server (Built).
+- [skills.md](skills.md): instructions with every version kept, and each machine asking its owner before it uses one (Built).
 - [skills-and-started-sessions.md](skills-and-started-sessions.md): instructions kept in Workstream, and sessions it starts to do a task (Proposed).

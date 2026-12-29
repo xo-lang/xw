@@ -1,0 +1,29 @@
+fn md(text: Str) -> File { File{path: "SKILL.md", text: text} }
+
+test "a version is the hash of every name, mark and byte" {
+  let a = [md("one"), File{path: "run", text: "two"}]
+  let h = hash_of(a)
+  // Fixed: approvers elsewhere reckon the same.
+  expect(h) == "c09df66d67ae1979dfd9332de3f27e33e27a1f1a2c115df8671c376946856097"
+  expect(hash_of(a.reverse())) == h
+  for other in [[md("one")], [md("on"), File{path: "run", text: "etwo"}], [md("one"), File{path: "run", text: "two", exec: true}], [md("one"), File{path: "runs", text: "two"}], [md("one\nrun\n0\n3\ntwo")]] { expect(hash_of(other) == h) == false }
+}
+
+test "a skill is a few files that can be read" {
+  expect(check([md("---\nname: a\n---\ntext é 你 \u{1f600}\tx"), File{path: "check.sh", text: "", exec: true}])) == Ok(())
+  for f in [[], [File{path: "a", text: "x"}], [md(" \n")], [md("x"), md("y")], [md("x"), File{path: "skill.MD", text: "y"}], [md("x".repeat(MAX_BYTES + 1))], [md("x")] + (0..MAX_FILES).to_list().map(fn(i) { File{path: "f${i}", text: ""} })] { expect(check(f).is_err()) == true }
+  for p in ["", ".x", "../x", "a/b", "a b", "-x", "é", "a\n", "x".repeat(65)] { expect((p, check([md("x"), File{path: p, text: ""}]).is_err())) == (p, true) }
+}
+
+test "nothing in a skill hides from whoever approves it" {
+  // A terminal's commands, turned text, nothing at all, and letters that only a model sees.
+  for c in ["\u{0}", "\r", "\u{1b}", "\u{7f}", "\u{9b}", "\u{ad}", "\u{200b}", "\u{200d}", "\u{202e}", "\u{2028}", "\u{2066}", "\u{feff}", "\u{e0041}", "\u{e0100}"] {
+    expect((c.runes().map(fn(r) { Int(r) }), check([md("a${c}b")]).is_err())) == (c.runes().map(fn(r) { Int(r) }), true)
+    expect(check([md("a"), File{path: "x", text: c}]).is_err()) == true
+  }
+}
+
+test "what a skill says of itself" {
+  expect(about([md("---\nname: a\ndescription: Does it.\n---\ndescription: no")])) == "Does it."
+  for t in ["description: no", "---\nname: a\n---\ndescription: no", ""] { expect(about([md(t)])) == "" }
+}

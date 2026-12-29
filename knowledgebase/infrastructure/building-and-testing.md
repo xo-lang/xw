@@ -22,6 +22,7 @@ scripts/server_test.sh      # a real server, killed under load; about 5 s
 scripts/runner_test.sh     # hooks as harnesses call them, and the job runner; about 15 s
 scripts/wake_test.sh        # names for running sessions, and waking idle ones; about 5 s
 scripts/security_test.sh    # a server that lies, and a name without a token; about 2 s
+scripts/skills_test.sh      # what a machine takes from the server, and what not; about 5 s
 scripts/leakcheck.sh        # before every commit and push
 ```
 

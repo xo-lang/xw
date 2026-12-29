@@ -1,0 +1,38 @@
+use github.com/xo-lang/xw/skills
+use std/json
+
+test "a skill keeps its versions, and its name goes to the newest" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "skills")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let run = fn(who: Str, w: List[Str]) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, w) }
+  let data = fn(l: List[skills.File]) -> Str { "--data=${json.encode(l).to_str_lossy()}" }
+  let one = [skills.File{path: "SKILL.md", text: "---\ndescription: Pays \"it\" \\ é.\n---\nPay.\n"}, skills.File{path: "check", text: "#!/bin/sh\n", exec: true}]
+  let two = [skills.File{path: "SKILL.md", text: "Pay twice.\n"}]
+  let (h1, h2) = (skills.hash_of(one), skills.hash_of(two))
+  expect(run("ann", ["skill", "list"])) == Ok("no skills\n")
+  expect(run("ann", ["skill", "put", data(one), "--note=first\n#9 forged", "--", "pay"])) == Ok("saved pay ${skills.short(h1)}: a machine uses it once it is approved there\n")
+  expect(run("bob", ["skill", "put", data(one.reverse()), "--", "pay"])) == Ok("pay ${skills.short(h1)} is saved already\n")
+  expect(run("bob", ["skill", "list"])) == Ok("pay ${skills.short(h1)} (ann, 0s ago): Pays \"it\" \\ é.\n")
+  expect(run("bob", ["skill", "put", data(two), "--", "pay"]).is_ok()) == true
+  // What a machine gets is byte for byte what was saved.
+  let get = fn(v: Str) -> skills.Skill ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { json.decode[skills.Skill](run("ann", ["skill", "show", "--json", "--hash=${v}", "--", "pay"])?.bytes()).map_err(fn(e) { "${e}" }) }
+  expect((get("")?.hash, get("")?.by, get("")?.files)) == (h2, "bob", two)
+  expect((get(h1)?.hash, get(h1)?.by, skills.hash_of(get(h1)?.files))) == (h1, "ann", h1)
+  expect(get(h1[..8])?.hash) == h1
+  for bad in ["zzzzzz", h1[..5]] { expect(get(bad).is_err()) == true }
+  expect(run("ann", ["skill", "show", "pay"])?.contains("--- SKILL.md\nPay twice.\n")) == true
+  // An older version can be the newest again.
+  expect(run("ann", ["skill", "put", data(one), "--", "pay"]).is_ok()) == true
+  expect(get("")?.hash) == h1
+  expect(run("ann", ["skill", "history", "pay"])) == Ok("${skills.short(h1)} ann, 0s ago\n${skills.short(h2)} bob, 0s ago\n${skills.short(h1)} ann, 0s ago: first #9 forged\n")
+  expect(run("ann", ["skill", "remove", "pay"])) == Err("only a lead removes a skill")
+  expect(run("lead", ["skill", "remove", "pay"])) == Ok("removed pay\n")
+  expect(run("ann", ["skill", "list", "--json"])) == Ok("[]\n")
+  expect(run("ann", ["skill", "show", "pay"])) == Err("no skill 'pay'")
+  expect(run("lead", ["skill", "remove", "pay"])) == Err("no skill 'pay'")
+  expect(get(h1)?.hash) == h1
+  for name in ["../x", "A", ""] { expect(run("ann", ["skill", "put", data(two), "--", name]).is_err()) == true }
+  expect(run("ann", ["skill", "put", data([skills.File{path: "SKILL.md", text: "a\u{202e}b"}]), "--", "x"]).is_err()) == true
+  k.stop()?
+}

@@ -1,0 +1,149 @@
+// Skills: named instructions for agents, with every version kept. Anyone may
+// save one: it is a proposal, and each machine runs only what was approved
+// there (`xw skill-sync`, package client).
+use github.com/xo-lang/ambient
+use github.com/xo-lang/ambient/store
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const SCHEMA = """
+-- +goose Up
+CREATE TABLE skills_versions (
+  name TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  about TEXT NOT NULL,
+  files TEXT NOT NULL,
+  PRIMARY KEY (name, hash)
+);
+-- What was saved when. The newest entry of a name is the skill as it is now;
+-- hash '' means that it was removed.
+CREATE TABLE skills_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  by TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  note TEXT NOT NULL
+);
+CREATE INDEX skills_log_name ON skills_log (name, id);
+"""
+
+const MAX_NOTE = 300
+
+fn db_err(e: sql.SqlErr) -> Str { "skills: ${e}" }
+
+/// The `skills` plugin.
+pub fn plugin[fx: Effects](st: store.Store, cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+  ambient.PluginSpec{
+    name: "skills",
+    contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{name: "cmd:skill"}]}),
+    apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses sync, net.dial, fs, clock, log, fx {
+      st.migrate("skills", [("00001_skills.sql", SCHEMA)])?
+      cmds.add(ctx, "skill", skill_command(), fn(c: commands.Call) -> Str ! Str uses sync, net.dial, fs, clock, log, fx { command(st, c) })
+    },
+  }
+}
+
+fn skill_command() -> cli.Command {
+  let name = cli.arg("name", "the skill's name")
+  cli.command("skill", "instructions for agents, every version kept (xw skill-save adds one, xw skill-sync brings them to a machine)", commands: [
+    cli.command("list", "every skill as it is now", flags: [cli.bool_flag("json", "as JSON")]),
+    cli.command("show", "a skill's files", args: [name], flags: [
+      cli.str_flag("hash", "this version, not the newest: its hash, or the start of it"),
+      cli.bool_flag("json", "as JSON"),
+    ]),
+    cli.command("history", "who saved what when, newest first", args: [name]),
+    cli.command("put", "save a version (xw skill-save does this from a folder)", args: [name], flags: [
+      cli.str_flag("data", "its files as JSON", required: true),
+      cli.str_flag("note", "what is new"),
+    ]),
+    cli.command("remove", "take a skill off the list; its versions stay (leads)", args: [name]),
+  ])
+}
+
+/// The newest entry of every name in the log.
+const NOW = "FROM skills_log l JOIN skills_versions v ON v.name = l.name AND v.hash = l.hash WHERE l.id = (SELECT max(id) FROM skills_log WHERE name = l.name)"
+
+fn command(st: store.Store, c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let a = c.args
+  let now = st.now_ms()
+  if c.sub == "list" {
+    var l: List[Listed] = []
+    for r in st.query("SELECT l.name, l.hash, l.by, l.at_ms, l.note, v.about ${NOW} ORDER BY l.name", [])? {
+      l.push(Listed{name: r.str("name").map_err(db_err)?, hash: r.str("hash").map_err(db_err)?, by: r.str("by").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?, note: r.str("note").map_err(db_err)?, about: r.str("about").map_err(db_err)?})
+    }
+    if a.bool("json") { return Ok(json.encode(l).to_str_lossy() + "\n") }
+    return Ok(if l.is_empty() { "no skills\n" } else { l.map(fn(x) { "${x.name} ${short(x.hash)} (${x.by}, ${commands.ago(now - x.at_ms)} ago)${if x.about == "" { "" } else { ": ${x.about}" }}\n" }).join("") })
+  }
+  let name = a.arg("name")
+  if !commands.is_agent_name(name) { return Err("'${name}' cannot name a skill (a-z, 0-9, - and _)") }
+  match c.sub {
+    "show" => {
+      let s = find(st, name, a.str("hash"))?
+      if a.bool("json") { return Ok(json.encode(s).to_str_lossy() + "\n") }
+      Ok("${s.name} ${short(s.hash)} (${s.by}, ${commands.ago(now - s.at_ms)} ago)${if s.note == "" { "" } else { ": ${s.note}" }}\n" + s.files.map(fn(f) { "\n--- ${f.path}${if f.exec { " (a program)" } else { "" }}\n${f.text.trim_end()}\n" }).join(""))
+    }
+    "history" => {
+      let l = st.query("SELECT hash, by, at_ms, note FROM skills_log WHERE name = ? ORDER BY id DESC", [sql.str(name)])?
+      if l.is_empty() { return Err("no skill '${name}'") }
+      var out = ""
+      for r in l {
+        let hash = r.str("hash").map_err(db_err)?
+        let note = r.str("note").map_err(db_err)?
+        out = out + "${if hash == "" { "removed" } else { short(hash) }} ${r.str("by").map_err(db_err)?}, ${commands.ago(now - r.int("at_ms").map_err(db_err)?)} ago${if note == "" { "" } else { ": ${note}" }}\n"
+      }
+      Ok(out)
+    }
+    "put" => {
+      let files = json.decode[List[File]](a.str("data").bytes()) ?? e => return Err("--data: ${e}")
+      check(files)?
+      let sorted = files.sort_by(fn(f) { f.path })
+      let note = commands.clip(commands.one_line(a.str("note").trim()), MAX_NOTE)
+      let hash = hash_of(sorted)
+      let is_new = st.tx(fn(tx: sql.Tx[fs]) -> Bool ! Str {
+        if newest(tx, name)? == Some(hash) { return Ok(false) }
+        let _ = tx.exec("INSERT INTO skills_versions (name, hash, about, files) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", [sql.str(name), sql.str(hash), sql.str(about(sorted)), sql.str(json.encode(sorted).to_str_lossy())]).map_err(db_err)?
+        log(tx, name, hash, c.who, now, note)?
+        Ok(true)
+      })?
+      Ok(if is_new { "saved ${name} ${short(hash)}: a machine uses it once it is approved there\n" } else { "${name} ${short(hash)} is saved already\n" })
+    }
+    _ => {
+      if !c.lead { return Err("only a lead removes a skill") }
+      st.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        match newest(tx, name)? {
+          None | Some("") => Err("no skill '${name}'")
+          Some(_) => log(tx, name, "", c.who, now, "")
+        }
+      })?
+      Ok("removed ${name}\n")
+    }
+  }
+}
+
+fn newest(tx: sql.Tx[fs], name: Str) -> Str? ! Str uses fs, net.dial {
+  match tx.query("SELECT hash FROM skills_log WHERE name = ? ORDER BY id DESC LIMIT 1", [sql.str(name)]).map_err(db_err)?.first() {
+    Some(r) => Ok(Some(r.str("hash").map_err(db_err)?))
+    None => Ok(None)
+  }
+}
+
+fn log(tx: sql.Tx[fs], name: Str, hash: Str, by: Str, at_ms: Int, note: Str) -> () ! Str uses fs, net.dial {
+  let _ = tx.exec("INSERT INTO skills_log (name, hash, by, at_ms, note) VALUES (?, ?, ?, ?, ?)", [sql.str(name), sql.str(hash), sql.str(by), sql.int(at_ms), sql.str(note)]).map_err(db_err)?
+  Ok(())
+}
+
+/// A version by its hash or the start of it, with who saved it last; "" is the
+/// skill as it is now.
+fn find(st: store.Store, name: Str, version: Str) -> Skill ! Str uses (net.dial, fs, clock, sync) {
+  let l = if version == "" { st.query("SELECT l.hash, l.by, l.at_ms, l.note, v.files ${NOW} AND l.name = ?", [sql.str(name)])? } else {
+    if version.len() < 6 { return Err("give at least 6 characters of the version") }
+    st.query("SELECT l.hash, l.by, l.at_ms, l.note, v.files FROM skills_versions v JOIN skills_log l ON l.id = (SELECT max(id) FROM skills_log WHERE name = v.name AND hash = v.hash) WHERE v.name = ?1 AND substr(v.hash, 1, length(?2)) = ?2 LIMIT 2", [sql.str(name), sql.str(version)])?
+  }
+  if l.len() > 1 { return Err("several versions start with ${version}") }
+  let r = l.first() ?? return Err(if version == "" { "no skill '${name}'" } else { "no version ${version} of '${name}'" })
+  let files = json.decode[List[File]](r.str("files").map_err(db_err)?.bytes()) ?? e => return Err("skills: ${e}")
+  Ok(Skill{name: name, hash: r.str("hash").map_err(db_err)?, by: r.str("by").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?, note: r.str("note").map_err(db_err)?, files: files})
+}
