@@ -34,37 +34,85 @@ session starts, works, and reports. The project is done.
 A lead starts, writes the tasks and starts its workers. It checks what they
 did and reports for the project.
 
-"What is going on?" The assistant reads the brief: what is done, what is stuck,
-and what waits for the owner.
+"What is going on?" The assistant reads the brief: what is blocked on the owner
+first, then what is done, underway and waiting.
 
 ## Projects
 
-The plugin `projects` holds a project's name, goal, state (`open`, `done`,
-`dropped`), its folder on a machine, its members and its reports. Tasks and
+The plugin `projects` holds a project's name, goal, [state](#states), its folder on a machine, its members and its reports. Tasks and
 questions get an optional project.
 
 - **Solo or team is not a setting.** A project with a lead is a team. So a solo
   that grows becomes a team when a lead is added, and nothing is moved.
 - A task without a project works as it does today.
 
+## States
+
+Each word ends the sentence "the project is ...", and says who acts next. A state
+that changes nothing about what someone does next is not worth having.
+
+| State | Means | Who acts next | Tells the owner |
+|---|---|---|---|
+| `planned` | not started | nobody yet | no |
+| `underway` | being worked on | the solo or the team | no |
+| `waiting` | paused for another agent or project, which it names | that one | no |
+| `blocked` | cannot go on until the owner answers or repairs something | the owner | **yes** |
+| `done` | the goal is reached | nobody | **yes** |
+| `cancelled` | ended without reaching it; the last report says why | nobody | no |
+
+```
+planned  -> underway, cancelled
+underway -> waiting, blocked, done, cancelled
+waiting  -> underway, blocked, cancelled
+blocked  -> underway, cancelled
+```
+
+- **`blocked` always means blocked on the owner.** Whether it is a question or
+  something broken is in the report. To people it is shown under "Needs you".
+- **`waiting` never does.** It becomes `blocked` when it cannot end by itself: what
+  it waits for was cancelled or is gone, two wait for each other, or it took too long.
+- **In a team the lead comes first.** The project stays `underway` while anyone can go
+  on, and is `blocked` only when the lead cannot solve it either.
+- A task's state `blocked` is wider: a task can be blocked on anything. A blocked
+  task does not block its project by itself.
+- `done` and `cancelled` are final. More work is a new project that names the old one.
+  Both leave the usual lists after a while and can still be found, so there is no
+  `archived`. A project that fails is `blocked` until the owner decides, so there is
+  no `failed`.
+
+### Starting a planned project
+
+- By default it starts only when the owner says so.
+- "After the login fix" is a detail of `planned`, not a state of its own. It starts by
+  itself when that project is `done`. If that one is cancelled, it stays
+  `planned` and the owner is asked.
+- Such a project is approved when it is set up, not when it starts, or it would
+  stop at night for an approval. A change to what was approved asks again.
+- A start on a date can come later, from `schedule`.
+
 ## Reports
 
-Everyone who runs a project, solo or lead, reports in the same way:
+A report is a headline that can be read aloud, and at most 1,000 bytes more. It
+sets the state, so that the two cannot disagree. Everyone who runs a project,
+solo or lead, reports in the same way:
 
-| Kind | When |
+| State | The report says |
 |---|---|
-| `done` | the goal is reached: what came of it, and where it is |
-| `stuck` | it cannot go on, and why |
-| `decide` | it needs an answer; the report belongs to a question (`asks`) |
-| `news` | worth knowing, nothing to do. Rare |
+| `underway` | what was reached. Rare: a real milestone, or when the owner asked for news |
+| `waiting` | for whom, and for what |
+| `blocked` | what the owner has to do. A question (`asks`) belongs to it when there are choices |
+| `done` | what came of it, and where it is |
+| `cancelled` | why |
 
-A report is a headline that can be read aloud and at most 1,000 bytes more. A
-worker reports to its lead by ending its task, not to the owner.
+- A worker reports to its lead by ending its task, not to the owner.
+- When a question is answered, its project is `underway` again and its session is told.
+- A session that ends without a report makes its project `blocked`, so no
+  work stops unnoticed.
 
 **The assistant reads reports, never sessions.** So it can answer when a session
-has ended or its machine is off. `xw brief` (MCP: `brief`) gives what waits for the
-owner first, then the newest report of each open project. A session that ends
-without a report makes a `stuck` one by itself.
+has ended or its machine is off. `xw brief` (MCP: `brief`) gives what is `blocked`
+first, then what ended since the last brief, then the rest that has started.
+Planned projects are told when asked for.
 
 ## Who may do what
 
@@ -99,12 +147,12 @@ project only, and ends with the session.
 - The rule that only a task with an approved skill is started stays. Two general
   skills, `solo` and `team-lead`, say how to work and report. They are
   approved like any other.
-- A start is never repeated by itself. A lead may start a worker again; a dead lead
-  or solo is `stuck`, and the owner decides.
+- A start is never repeated by itself. A lead may start a worker again. When a lead
+  or a solo dies, its project is `blocked`, and the owner decides.
 
 ## Order of work
 
-1. `projects` with reports and `brief`, and the word "workspace". Useful at once with sessions
+1. `projects` with states, reports and `brief`, and the word "workspace". Useful at once with sessions
    that people open themselves.
 2. The role `assistant`, and the MCP tools for projects.
 3. Solo: a session started for a project, approved on the phone.
@@ -119,6 +167,7 @@ approval that those sessions cannot write.
 
 ## Not known yet
 
+- How long is too long to be `waiting`. To be tried; perhaps a day.
 - Whether two workers in one folder need a copy each. For git, likely a worktree
   for every worker, which the lead merges.
 - What a team may cost. A limit on sessions and time is simple; one on tokens needs
@@ -134,3 +183,5 @@ approval that those sessions cannot write.
   from one that ended, and has to read much to say little.
 - **Solo and team as two kinds of thing:** clearer in a table, and then a solo that
   grows has to be made again.
+- **A state `stuck` beside one for questions:** both end with the owner acting, so
+  the word did not say whether to act. The report tells which it is.
