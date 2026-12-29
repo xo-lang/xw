@@ -57,7 +57,7 @@ fn (h: Here) remote(who: Str, args: List[Str]) -> server.RunReply ! Str uses (ne
 fn (h: Here) open() -> kernel.Kernel ! Str {
   let db = h.os.env.get("XW_DB") ?? (if h.cfg.db != "" { h.cfg.db } else { "${h.home}/.local/share/xw/xw.db" })
   h.os.fs.create_dir_all(path.dir(db)) ?? e => return Err("${db}: ${e}")
-  kernel.start(h.os.net, h.os.fs, h.os.clock, h.os.env, h.os.rand, db, disabled: h.cfg.disabled)
+  kernel.start(h.os.net, h.os.fs, h.os.clock, h.os.env, h.os.rand, db, disabled: h.cfg.disabled, icon: h.cfg.icon)
 }
 
 fn root(cmds: List[cli.Command]) -> cli.Command {

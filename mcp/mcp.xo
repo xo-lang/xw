@@ -7,7 +7,7 @@ use std/json
 
 /// The plugin. `web:mcp` takes who asks, with what role, and one message; it
 /// answers an HTTP status and a body. The `http` plugin has checked the token.
-pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env) -> ambient.PluginSpec[(env, fx)] {
+pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env, icon: Str = "") -> ambient.PluginSpec[(env, fx)] {
   ambient.PluginSpec{
     name: "mcp",
     contract: Some(ambient.PluginContract{provides: [ambient.ServiceContract{
@@ -28,7 +28,7 @@ pub fn plugin[fx: Effects](cmds: commands.Commands[(env, fx)], env: Env) -> ambi
         let said = answer(ambient.get_str(v, "body"), fn(w: List[Str]) -> Str ! Str uses (sync, env, fx) {
           let (code, text) = cmds.run_words(ambient.get_str(v, "who"), role, w, env, project: ambient.get_str(v, "project"))
           if code == 0 { Ok(text) } else { Err(text) }
-        })
+        }, icon: icon)
         // A notification wants no answer.
         Ok(match said {
           Some(a) => reply(200, a)

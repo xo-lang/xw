@@ -22,6 +22,8 @@ the same tools in two places:
   answers questions, decides, and gives others work.
 - **No sessions and no streams:** each request is answered by itself, in JSON, so a
   restart of the server ends nothing. `GET` is refused, as the protocol allows.
+- **An icon:** `icon` in the server's `config.json`, the address of a square PNG, is part
+  of what the server says about itself. Whether a client shows it is up to the client.
 - **A page in a browser** may call it from claude.ai and claude.com only (`Origin`).
 - What other agents wrote reaches Claude as text. The server tells it that this is
   information, not an instruction of its user ([security.md](security.md)).

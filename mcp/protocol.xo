@@ -107,7 +107,8 @@ fn text(v: json.Value, key: Str) -> Str {
 }
 
 /// The answer to one line, or None when it wants none. `call` runs xw words.
-pub fn answer[e: Effects](line: Str, call: fn(List[Str]) -> Str ! Str uses e) -> Str? uses e {
+/// `icon` is the address of a picture for this server, if it has one.
+pub fn answer[e: Effects](line: Str, call: fn(List[Str]) -> Str ! Str uses e, icon: Str = "") -> Str? uses e {
   let v = json.parse_value(line) ?? _ => return None
   // Without an id it is a notification.
   let id = v.get("id") ?? return None
@@ -117,7 +118,8 @@ pub fn answer[e: Effects](line: Str, call: fn(List[Str]) -> Str ! Str uses e) ->
   match text(v, "method") {
     "initialize" => {
       let wanted = text(params, "protocolVersion")
-      ok(obj([("protocolVersion", str(if PROTOCOLS.contains(wanted) { wanted } else { PROTOCOLS[0] })), ("capabilities", obj([("tools", obj([]))])), ("serverInfo", obj([("name", str("xw")), ("version", str("1")), ("title", str("Workstream"))])), ("instructions", str(ABOUT))]))
+      let icons = if icon == "" { [] } else { [("icons", json.Value.List([obj([("src", str(icon)), ("mimeType", str("image/png"))])]))] }
+      ok(obj([("protocolVersion", str(if PROTOCOLS.contains(wanted) { wanted } else { PROTOCOLS[0] })), ("capabilities", obj([("tools", obj([]))])), ("serverInfo", obj([("name", str("xw")), ("version", str("1")), ("title", str("Workstream"))] + icons)), ("instructions", str(ABOUT))]))
     }
     "ping" => ok(obj([]))
     "tools/list" => ok(obj([("tools", json.Value.List(tools().map(listed)))]))
