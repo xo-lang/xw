@@ -47,6 +47,7 @@ questions get an optional project.
   that grows becomes a team when a lead is added, and nothing is moved.
 - A session that is handed over makes a team of two: [crosswalk.md](crosswalk.md#handing-the-work-over).
 - A task without a project works as it does today.
+- One that repeats at set times each day: [repeating-projects.md](repeating-projects.md).
 
 ## States
 
