@@ -101,14 +101,7 @@ fn (p: Projects[fx]) tell(c: commands.Call, name: Str) -> Str ! Str uses (sync, 
       Ok(())
     })?
   }
-  p.saw(c)
   Ok("message #${ambient.get_int(sent, "id", 0)} sent to ${to}\n")
-}
-
-/// A session that says something has read what it was given before.
-fn (p: Projects[fx]) saw(c: commands.Call) uses (sync, fx) {
-  if c.project == "" || !p.ctx.has_service("messages:seen") { return }
-  let _ = p.ctx.call_service("messages:seen", ambient.jobj([("agent", ambient.jstr(c.who))])).ignore_err("they stay delivered")
 }
 
 /// Leads that do not answer: whoever waits for them goes on without.

@@ -6,6 +6,13 @@ test "a hook says which step it is, and nothing the user wrote" {
   for none in ["", "[]", "{\"hook_event_name\":\"Stop\"}", "{\"hook_event_name\":\"PreCompact\",\"session_id\":\"s\"}", "{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"s\",\"agent_id\":\"sub\"}"] {
     expect(claude_step(none).is_none()) == true
   }
+  let batch = claude_step("{\"hook_event_name\":\"PostToolBatch\",\"session_id\":\"s1\"}") ?? return Err("no step")
+  expect(batch.args()) == ["hook", "batch", "--harness=claude", "--session=s1"]
+  // agy: its model has answered at a later call of the same turn, and at a normal end.
+  for (step, moved) in [("\"PreInvocation\",\"invocationNum\":0", false), ("\"PreInvocation\",\"invocationNum\":2", true), ("\"Stop\",\"terminationReason\":\"NO_TOOL_CALL\"", true), ("\"Stop\",\"terminationReason\":\"ERROR\",\"error\":\"quota\"", false), ("\"SessionStart\"", false)] {
+    let x = agy_step("{\"hookEventName\":${step},\"conversationId\":\"c1\"}") ?? return Err("no step")
+    expect((step, x.args().contains("--moved"))) == (step, moved)
+  }
   expect(hxo_step("before_turn", "h1").map(fn(x) { x.event })) == Some("prompt")
   expect(hxo_step("before_tool", "h1").is_none()) == true
   let a = agy_step("{\"hookEventName\":\"Stop\",\"conversationId\":\"c1\",\"executionNum\":1}") ?? return Err("no step")

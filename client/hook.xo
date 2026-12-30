@@ -5,17 +5,20 @@ use std/json
 
 /// A step of a session.
 pub struct Step {
-  /// start, prompt, tool, stop or end.
+  /// start, prompt, tool, batch, stop or end.
   pub event: Str
   pub harness: Str
   pub session: Str
   /// This stop follows one that a hook prevented.
   pub again: Bool
+  /// Its model has answered since the last step. Said for agy: for Claude Code the step says it.
+  pub moved: Bool = false
 }
 
 pub fn (s: Step) args() -> List[Str] {
   var out = ["hook", s.event, "--harness=${s.harness}", "--session=${s.session}"]
   if s.again { out.push("--again") }
+  if s.moved { out.push("--moved") }
   out
 }
 
@@ -33,6 +36,8 @@ pub fn claude_step(input: Str) -> Step? {
     "SessionStart" => "start"
     "UserPromptSubmit" => "prompt"
     "PostToolUse" => "tool"
+    // After all tools of one answer, right before the model goes on.
+    "PostToolBatch" => "batch"
     "Stop" => "stop"
     "SessionEnd" => "end"
     _ => return None
@@ -70,7 +75,12 @@ pub fn agy_step(input: Str) -> Step? {
     Some(json.Value.Int(n)) => n > 0
     _ => false
   }
-  Some(Step{event: event, harness: "agy", session: id, again: again})
+  // Interrupted, there is no Stop, and the next prompt starts at 0 again. An error ends otherwise.
+  let moved = match v.get("invocationNum") {
+    Some(json.Value.Int(n)) => event == "prompt" && n > 0
+    _ => event == "stop" && text(v, "terminationReason") == "NO_TOOL_CALL"
+  }
+  Some(Step{event: event, harness: "agy", session: id, again: again, moved: moved})
 }
 
 /// The configuration that makes a harness run `xw hook-run HARNESS`.
@@ -79,7 +89,7 @@ pub fn hook_config(harness: Str, xw: Str) -> Str ! Str {
   match harness {
     "claude" => {
       let one = "[{\"hooks\": [{\"type\": \"command\", \"command\": ${q}, \"timeout\": 10}]}]"
-      let rows = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"].map(fn(e) { "    \"${e}\": ${one}" })
+      let rows = ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop", "SessionEnd"].map(fn(e) { "    \"${e}\": ${one}" })
       Ok("Add this to .claude/settings.json (or your user settings), and set XW_AS to the agent's name\n(or run `xw register NAME` in the session):\n\n{\n  \"hooks\": {\n${rows.join(",\n")}\n  }\n}\n")
     }
     "hxo" => {

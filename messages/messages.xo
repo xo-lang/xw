@@ -49,6 +49,12 @@ const NOW = """
 ALTER TABLE messages ADD COLUMN now INTEGER NOT NULL DEFAULT 0;
 """
 
+const SEEN = """
+-- +goose Up
+-- When the session that got it went on, and so had read it.
+ALTER TABLE messages ADD COLUMN seen_ms INTEGER;
+"""
+
 /// The longest body, in bytes.
 pub const MAX_BODY = 8000
 
@@ -63,6 +69,10 @@ pub struct Message {
   /// When its recipient's harness took it, and when it was marked read.
   pub delivered_ms: Int?
   pub read_ms: Int?
+  /// When its session went on after it was given this: it has read it, and may still have to act on it.
+  pub seen_ms: Int? = None
+  /// Its recipient wrote back.
+  pub answered: Bool = false
   /// `task:N`, `decision:N` or `project:NAME` when it only tells of one, else "".
   pub about: Str
   /// It speaks for the owner. Known by the sender's role, never by its text.
@@ -70,6 +80,8 @@ pub struct Message {
   /// The step that its recipient is in is stopped, so that it reads this at once.
   pub now: Bool = false
 } derive Json
+
+fn (x: Message) state() -> Str { if x.read_ms.is_some() || x.seen_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" } }
 
 pub struct Messages {
   store: store.Store
@@ -92,7 +104,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
-        ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str"), ("keys", "list")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "panel:messages", input: ambient.Shape.Fields(fields: [("who", "str"), ("id", "str")])},
@@ -102,7 +114,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       listens: ["tasks.assigned", "tasks.state", "decisions.made", "decisions.confirmed", "asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER), ("00004_key.sql", KEYS), ("00005_now.sql", NOW)])?
+      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER), ("00004_key.sql", KEYS), ("00005_now.sql", NOW), ("00006_seen.sql", SEEN)])?
       let m = Messages{store: st}
       bus.subscribe(ctx, "tasks.assigned", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ev.payload
@@ -153,11 +165,12 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         })?
         Ok(ambient.jobj([("id", ambient.jint(id))]))
       })
-      // A session of a team did something after it was given these, and nobody waits for an answer
-      // to them: they are read. What its owner wrote stays, until it is answered.
+      // Its session went on after these were put before it, so it has read them. What asks for nothing is
+      // then settled; what waits for an answer or an ack stays in its inbox.
       let _ = ctx.provide_fn("messages:seen", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let ids = (json.from_value[List[Str]](v.get("keys") ?? json.Value.List([])) ?? _ => []).filter_map(fn(k) { if k.starts_with("m") { Int.parse(k[1..]) } else { None } })
         m.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
-          let _ = tx.exec("UPDATE messages SET read_ms = ? WHERE recipient = ? AND read_ms IS NULL AND delivered_ms IS NOT NULL AND (about LIKE 'team:%' OR (about LIKE 'project:%' AND of_owner AND sender = 'workstream'))", [sql.int(m.store.now_ms()), sql.str(ambient.get_str(v, "agent"))]) ?? e => return Err("messages: ${e}")
+          let _ = tx.exec("UPDATE messages SET seen_ms = coalesce(seen_ms, ?1), read_ms = CASE WHEN about LIKE 'team:%' OR (of_owner AND sender = 'workstream') THEN coalesce(read_ms, ?1) ELSE read_ms END WHERE recipient = ?2 AND id IN (SELECT value FROM json_each(?3))", [sql.int(m.store.now_ms()), sql.str(ambient.get_str(v, "agent")), sql.json(ids)]) ?? e => return Err("messages: ${e}")
           Ok(())
         })?
         Ok(ambient.jobj([]))
@@ -259,7 +272,7 @@ fn (m: Messages) page(who: Str, id: Str) -> commands.Page ! Str uses (net.dial, 
     var acts: List[commands.Act] = []
     if unread { acts.push(commands.Act{label: "Mark read", run: ["msg", "ack", "--", "${x.id}"]}) }
     if x.recipient == who { acts.push(commands.Act{label: "Reply", run: ["msg", "send", "--reply=${x.id}", "--", x.sender, "{text}"], fields: [commands.Field{name: "text", label: "Your reply", kind: "text"}]}) }
-    let state = if x.read_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" }
+    let state = x.state()
     commands.Card{title: "${x.sender} to ${x.recipient}", text: x.body, note: "#${x.id}, ${commands.ago(now - x.at_ms)} ago", tag: state, tone: if unread { "warn" } else { "" }, view: if id == "" { "messages/${x.id}" } else { "" }, acts: acts}
   }
   if id != "" {
@@ -281,14 +294,14 @@ fn text(ms: List[Message], now: Int) -> Str {
   if ms.is_empty() { return "no unread messages\n" }
   var out = ""
   for x in ms {
-    let state = if x.read_ms.is_some() { "read" } else if x.delivered_ms.is_some() { "delivered" } else { "new" }
+    let state = x.state()
     let thread = if x.thread == x.id { "" } else { ", thread #${x.thread}" }
     out = "${out}#${x.id} ${x.sender} -> ${x.recipient}, ${commands.ago(now - x.at_ms)} ago, ${state}${thread}: ${commands.indent(x.body)}\n"
   }
   out
 }
 
-const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms, about, of_owner, now"
+const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms, about, of_owner, now, seen_ms, EXISTS (SELECT 1 FROM messages r WHERE r.thread = messages.thread AND r.sender = messages.recipient AND r.id > messages.id) AS answered"
 
 fn read(r: sql.Row) -> Message ! sql.SqlErr {
   Ok(Message{
@@ -300,6 +313,8 @@ fn read(r: sql.Row) -> Message ! sql.SqlErr {
     body: r.str("body")?,
     delivered_ms: r.int_opt("delivered_ms")?,
     read_ms: r.int_opt("read_ms")?,
+    seen_ms: r.int_opt("seen_ms")?,
+    answered: r.int("answered")? != 0,
     about: r.str("about")?,
     of_owner: r.int("of_owner")? != 0,
     now: r.int("now")? != 0,

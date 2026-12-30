@@ -116,7 +116,7 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
         let name = named(step.session)
         // A session without a name is a person's own.
         if name == "" { return Ok("") }
-        if step.event == "tool" && !tool_due(os, home, step.session) { return Ok("") }
+        if (step.event == "tool" || step.event == "batch") && !tool_due(os, home, step.session) { return Ok("") }
         (send.run)(name, step.args())
       }
       "agy" => {

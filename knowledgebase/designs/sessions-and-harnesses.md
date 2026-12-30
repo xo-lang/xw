@@ -10,7 +10,7 @@ a session, and what Workstream answers goes into the agent's context.
 | --- | --- | --- | --- | --- | --- |
 | start | idle | `SessionStart` | | `SessionStart` | everything open, also what it heard before: its context may be new |
 | prompt | working | `UserPromptSubmit` | `before_turn` | `PreInvocation` (each model call) | what is new |
-| tool | working | `PostToolUse` | | | what is new; asked at most every 15 s |
+| batch | working | `PostToolBatch` | | | what is new; asked at most every 15 s |
 | stop | idle | `Stop` | `on_finish` | `Stop` | Claude Code and agy: what is new and its next task, which prevents the stop once |
 | end | gone | `SessionEnd` | | | nothing |
 
@@ -18,6 +18,15 @@ a session, and what Workstream answers goes into the agent's context.
   (unread ones), `agents` (a mode that says to stop), `tasks` (the next task, at
   a stop), `alerts` (leads only). An item has a key, and a session sees a key
   once.
+- **Read is a pop with a confirmation.** Put before a session, a message is *delivered*. It is *read* once the
+  model has gone on after it (`messages:seen`): Claude Code's `PostToolBatch` or `Stop`, or agy's `PreInvocation`
+  with `invocationNum` above 0, or `Stop` with `NO_TOOL_CALL`. Interrupted or failed (a quota), neither program
+  says any of these, so the message stays delivered: nobody thinks it was read. Not `PostToolUse`: with several
+  tools at once, the second one comes before the model saw what the first one brought. Older setups with it
+  still work, and confirm at the stop.
+- Read is not done: what waits for an answer or an ack stays in the inbox, and is told again after the context was
+  cut. Only what a team writes to each other is settled by reading. The owner sees *answered* once the session
+  wrote back.
 - A message about a task or a decision is marked read when the agent takes the
   task or confirms the decision (`messages.about`).
 - One answer is at most 9,000 bytes; the rest comes at the next step.

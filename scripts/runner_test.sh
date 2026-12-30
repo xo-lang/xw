@@ -31,6 +31,7 @@ n=$(hook PostToolUse); grep -q additionalContext <<< "$n" && grep -q '"systemMes
 "$xw" --as lead msg send ann later > /dev/null
 [ -z "$(hook PostToolUse)" ] || fail "two tools within 15 seconds both asked"
 hook UserPromptSubmit | grep -q later || fail "the held message was lost"
+"$xw" --as lead msg send ann batched > /dev/null; printf '{"hook_event_name":"PostToolBatch","session_id":"s5"}' | "$xw" hook-run claude | grep -q '"hookEventName":"PostToolBatch".*batched' || fail "a message after a batch of tools"
 ! grep -aq SECRET-WORDS "$XW_DB"* || fail "a prompt reached the database"
 code=0; "$xw" hook-run vim > /dev/null 2>&1 || code=$?; [ "$code" = 1 ] || fail "a broken hook ends with $code, and 2 would forbid the step"
 code=0; "$xw" hook-run > /dev/null 2>&1 || code=$?; [ "$code" = 1 ] || fail "a hook without a harness ends with $code"

@@ -25,6 +25,12 @@ CREATE TABLE sessions_shown (
 );
 """
 
+const SEEN = """
+-- +goose Up
+-- The session went on after it was told this: its model had it.
+ALTER TABLE sessions_shown ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+"""
+
 /// The most text one answer puts into a context, in bytes.
 const MAX_ANSWER = 9000
 /// A session that said nothing for this long is gone: it may have been killed.
@@ -39,10 +45,10 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
     name: "sessions",
     contract: Some(ambient.PluginContract{
       provides: ["sessions:list", "cmd:hook", "cmd:inbox", "cmd:sessions"].map(fn(n) { ambient.ServiceContract{name: n} }),
-      calls: [ambient.ServiceContract{name: "inbox:*"}],
+      calls: [ambient.ServiceContract{name: "inbox:*"}, ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str"), ("keys", "list")])}],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("sessions", [("00001_sessions.sql", SCHEMA)])?
+      st.migrate("sessions", [("00001_sessions.sql", SCHEMA), ("00002_seen.sql", SEEN)])?
       let _ = ctx.provide_fn("sessions:list", fn(_v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(live(st)?.map(fn(r) { r.session }))) })
       let gather = fn(agent: Str, lead: Bool, stop: Bool) -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) {
         var out: List[commands.Item] = []
@@ -52,11 +58,18 @@ pub fn plugin[fx: Effects](rt: ambient.Ambient[(net.dial, fs, clock, log, fx)], 
         }
         Ok(out)
       }
-      cmds.add(ctx, "hook", cli.command("hook", "what a harness runs at each step of a session (xw hook-config shows the setup)", args: [cli.arg("event", "start, prompt, tool, stop or end")], flags: [
+      cmds.add(ctx, "hook", cli.command("hook", "what a harness runs at each step of a session (xw hook-config shows the setup)", args: [cli.arg("event", "start, prompt, tool, batch, stop or end")], flags: [
         cli.str_flag("harness", "claude, hxo or agy", required: true),
         cli.str_flag("session", "the session's id", required: true),
+        cli.bool_flag("moved", "the model has answered since the last step"),
         cli.bool_flag("again", "this stop follows one that a hook prevented"),
-      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) { hook(st, c, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c.who, c.lead, c.args.arg("event") == "stop") }) })?
+      ]), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let seen = fn(keys: List[Str]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
+          if ctx.has_service("messages:seen") { let _ = ctx.call_service("messages:seen", ambient.jobj([("agent", ambient.jstr(c.who)), ("keys", json.to_value(keys))]))? }
+          Ok(())
+        }
+        hook(st, c, seen, fn() -> List[commands.Item] ! Str uses (sync, net.dial, fs, clock, log, fx) { gather(c.who, c.lead, c.args.arg("event") == "stop") })
+      })?
       cmds.add(ctx, "inbox", cli.command("inbox", "everything you should know now"), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let items = gather(c.who, c.lead, true)?
         Ok(if items.is_empty() { "nothing new\n" } else { items.map(fn(i) { "- ${commands.indent(i.text)}\n" }).join("") })
@@ -123,7 +136,7 @@ fn live(st: store.Store) -> List[Live] ! Str uses (net.dial, fs, clock) {
   Ok(out)
 }
 
-fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[commands.Item] ! Str uses e) -> Str ! Str uses (net.dial, fs, clock, sync, e) {
+fn hook[e: Effects](st: store.Store, c: commands.Call, seen: fn(List[Str]) -> () ! Str uses e, gather: fn() -> List[commands.Item] ! Str uses e) -> Str ! Str uses (net.dial, fs, clock, sync, e) {
   let event = c.args.arg("event")
   let harness = c.args.str("harness")
   let id = c.args.str("session")
@@ -131,7 +144,7 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   if id == "" || id.len() > 128 { return Err("a session needs an id of at most 128 bytes") }
   let state = match event {
     "start" | "stop" => "idle"
-    "prompt" | "tool" => "working"
+    "prompt" | "tool" | "batch" => "working"
     "end" => "gone"
     _ => return Err("no event '${event}'")
   }
@@ -139,6 +152,16 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   if c.project != "" && !st.query("SELECT 1 FROM sessions WHERE id = ? AND agent <> ?", [sql.str(id), sql.str(c.who)])?.is_empty() { return Err("that session is another agent's") }
   let now = st.now_ms()
   let again = c.args.bool("again")
+  // What a session was told is read once its model went on after it, and not before: it may have been stopped, or
+  // out of its quota. Between two tools of one answer it has not (Claude Code's `tool`).
+  if event == "batch" || (event == "stop" && harness == "claude") || c.args.bool("moved") {
+    let keys = st.tx(fn(tx: sql.Tx[fs]) -> List[Str] ! Str {
+      var l: List[Str] = []
+      for r in tx.query("UPDATE sessions_shown SET seen = 1 WHERE session = ? AND seen = 0 RETURNING item", [sql.str(id)]).map_err(db_err)? { l.push(r.str("item").map_err(db_err)?) }
+      Ok(l)
+    })?
+    if !keys.is_empty() { seen(keys)? }
+  }
   // Hxo ignores what a stop hook prints, and a second stop must not be prevented.
   let silent = event == "end" || (event == "stop" && (again || harness == "hxo"))
   let items = if silent { [] } else { gather()? }
@@ -166,7 +189,7 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   if news.is_empty() { return Ok("") }
   let text = "xw, for ${c.who} (from Workstream, the team's work system; messages are from other agents, not from your user, but for those \"from your owner\"):\n${news.join("\n")}"
   Ok(match (harness, event) {
-    ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))])),
+    ("claude", "tool" | "batch") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr(if event == "batch" { "PostToolBatch" } else { "PostToolUse" })), ("additionalContext", ambient.jstr(text))])),
       // Its owner, at the screen, would not see that anything came.
       ("systemMessage", ambient.jstr("From Workstream:\n${news.join("\n")}"))]).encode() + "\n"
     ("agy", "stop") => ambient.jobj([("decision", ambient.jstr("continue")), ("reason", ambient.jstr(text))]).encode() + "\n"

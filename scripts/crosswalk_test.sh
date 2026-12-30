@@ -160,7 +160,7 @@ class Conv:
             open(f'{t}/{c.name}.heard', 'a').write(news + '\n')
             for m in re.findall(r'xw msg reply (\d+)', news): c.run('msg', 'reply', m, 'got it')
             c.run('report', c.name, 'underway', 'heard it'); c.run('report', c.name, 'done', 'heard: ' + re.sub(r'\s+', ' ', news.split('):\n', 1)[-1])[:120])
-        out = c.hook('Stop', executionNum=n)
+        out = c.hook('Stop', executionNum=n, terminationReason='NO_TOOL_CALL')
         if out.get('decision') == 'continue' and n < 5: open(f'{t}/{c.name}.heard', 'a').write(out['reason'] + '\n'); c.turn(n + 1)
     def work(c, new):
         if new: c.hook('SessionStart')
@@ -278,10 +278,10 @@ phone project start good "make it blue" > /dev/null; wait_for "the same session 
 phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (answer it now'"
 ! grep /input "$t/cw/log" | grep -qv "I stopped what\|/remote-control on" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
 # Whoever wrote sees that it was read, and the answer; it writes to nobody else.
-wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (read)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
-wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"read\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
+wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (answered)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
+wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"answered\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
 grep -q '"used":\[{"model":"Opus 5.6","helper":false,"replies":1,"written":1200,"read":2000003}\]' "$t/shown" || fail "its model and tokens, for the phone"
-me=$HOME/.local/state/xw/tabs/good/xw; ! "$me" msg reply 99 hi 2> /dev/null && ! "$me" msg send phone hi 2> /dev/null || fail "it writes to anyone"; ! "$xw" --as mac project show good | grep -q 'and round (read)' || fail "anyone reads the conversation"
+me=$HOME/.local/state/xw/tabs/good/xw; ! "$me" msg reply 99 hi 2> /dev/null && ! "$me" msg send phone hi 2> /dev/null || fail "it writes to anyone"; ! "$xw" --as mac project show good | grep -q 'the owner: and round' || fail "anyone reads the conversation"
 wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
 # The owner's phone gets how all stand, and what was said.
 stands() { python3 -I -c 'import json,sys; p={x["name"]: x for x in json.load(open(sys.argv[1]))["projects"]}; g=p["good"]; assert p["early"]["state"]=="cancelled" and g["state"]=="done" and g["goal"]=="goal of good" and g["reports"][0]["headline"].startswith("heard:") and any(r["headline"]=="make it blue" for r in g["reports"]) and g["reports"][0]["at_ms"]>=g["reports"][-1]["at_ms"]' "$t/shown" 2> /dev/null; }
@@ -327,7 +327,7 @@ MODEL=odd new odd; wait_for "agy without a tab" "is 'odd: planned, its start was
 says() { python3 -I -c 'import json,sys; print(json.dumps({"answers": [dict(zip(["id", "project", "text"], sys.argv[2:5]), report=int(sys.argv[5]) if len(sys.argv) > 5 else next(p["report"] for p in json.load(open(sys.argv[1]))["projects"] if p["name"] == sys.argv[3]))]}))' "$t/shown" "$@" > "$t/a.new" && mv "$t/a.new" "$t/answers"; }
 sees() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); p={x["name"]: x for x in d["projects"]}; assert eval(sys.argv[2])' "$t/shown" "$1" 2> /dev/null; }
 wait_for "who hears a message" "sees 'p[\"good\"][\"hears\"] and not p[\"early\"][\"hears\"]'"
-says 00112233445566ff good $'from my phone\nline two' 0; wait_for "a message of the owner" "phone project show good | grep -q 'the owner: from my phone'"; wait_for "its answer, on the phone" "sees '[w[\"text\"] for w in p[\"good\"][\"talk\"]][:2] == [\"got it\", \"from my phone\\nline two\"] and p[\"good\"][\"talk\"][1][\"by\"] == \"\" and p[\"good\"][\"talk\"][1][\"state\"] == \"read\"'"
+says 00112233445566ff good $'from my phone\nline two' 0; wait_for "a message of the owner" "phone project show good | grep -q 'the owner: from my phone'"; wait_for "its answer, on the phone" "sees '[w[\"text\"] for w in p[\"good\"][\"talk\"]][:2] == [\"got it\", \"from my phone\\nline two\"] and p[\"good\"][\"talk\"][1][\"by\"] == \"\" and p[\"good\"][\"talk\"][1][\"state\"] == \"answered\"'"
 grep -q 'from your owner: from my phone' "$t/good.heard" || fail "who wrote"
 "$xw" --as mac starts tell --key 00112233445566ff good "from my phone" > /dev/null; [ "$(phone project show good | grep -c 'the owner: from my phone')" -eq 1 ] || fail "a message brought twice"
 says 00112233445566fe early hi 0; wait_for "nobody hears it" "sees 'any(x[\"id\"] == \"00112233445566fe\" and x[\"why\"] for x in d[\"took\"])'"; rm "$t/answers"

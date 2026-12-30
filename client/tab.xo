@@ -237,7 +237,7 @@ struct Settings {
 fn tab_settings(dir: Str, me: Str) -> Bytes {
   let h = [Hooks{hooks: [Hook{command: "${sh_word("${dir}/xw")} --as=${me} hook-run claude 2>/dev/null || true"}]}]
   var m: Map[Str, List[Hooks]] = {}
-  for e in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"] { m[e] = h }
+  for e in ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop", "SessionEnd"] { m[e] = h }
   json.encode(Settings{hooks: m})
 }
 

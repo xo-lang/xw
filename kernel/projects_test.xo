@@ -427,7 +427,11 @@ test "a project is handed over: one leads and the other works" uses (clock, fs, 
   expect(go("fix-2-1", "inbox")?.contains("from fix-1: make the door red")) == true
   let _ = of("fix-2", "hook start --harness claude --session s9")
   expect(red().contains("no sign yet")) == true
+  // A tool among several, or a new prompt, is no sign that its model went on.
+  for step in ["tool", "prompt"] { let _ = of("fix-2", "hook ${step} --harness claude --session s9") }
   let _ = of("fix-2", "report fix-2 underway looking again")
+  expect(red().contains("no sign yet")) == true
+  let _ = of("fix-2", "hook batch --harness claude --session s9")
   expect(red().ends_with("(read)")) == true
   expect(of("fix-2", "project tell fix which red?").0) == 0
   expect(go("fix-1", "inbox")?.contains("from fix-2-1: which red?")) == true
@@ -490,6 +494,41 @@ test "a machine and a folder need no whole names" uses (clock, fs, net, log, env
   let _ = xw(k, os.env, "mini", ["starts", "offers", "--", "-", "claude"])?
   expect(add("h", ["--model=claude"])) == "no: say which --machine: mac-studio or mini"
   expect(add("h", ["--model=gemini-neon"])) == "in /Users/me/claude-space/h on mac-studio, with gemini-neon"
+  k.stop()?
+}
+
+test "what a session was told is read once its model goes on, and answered when it answers" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "popped")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let _ = go("helper", "project add fix --model strong --machine mac --folder /src it works")?
+  let _ = go("helper", "project start fix")?
+  let _ = xw(k, os.env, "mac", ["starts", "begin", "--runs=tab", "--start={\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\"}", "--", "1"])?
+  let _ = go("mac", "starts tabs fix open")?
+  let state = fn() -> Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let l = json.decode[List[projects.Overview]]((go("mac", "starts all") ?? e => e).bytes()) ?? _ => []
+    l.first().and_then(fn(x) { x.talk.find(fn(w) { w.by == "" }) }).map(fn(w) { w.state }) ?? "none"
+  }
+  let _ = go("helper", "msg send fix which colour?")?
+  expect(state()) == "new"
+  // agy: put before the model at a prompt, which is stopped, and asked again.
+  expect(go("fix-1", "hook prompt --harness agy --session c1")?.contains("which colour?")) == true
+  expect(go("fix-1", "hook prompt --harness agy --session c1")) == Ok("")
+  expect(state()) == "delivered"
+  let _ = go("fix-1", "hook prompt --moved --harness agy --session c1")?
+  expect(state()) == "read"
+  // It still has to answer: a new context hears it again.
+  expect(go("fix-1", "inbox")?.contains("which colour?")) == true
+  expect(go("fix-1", "hook start --harness agy --session c1")?.contains("which colour?")) == true
+  expect(go("helper", "project show fix")?.contains("(read, not answered yet)")) == true
+  let _ = go("fix-1", "msg reply 1 red")?
+  expect(state()) == "answered"
+  expect(go("fix-1", "inbox")?.contains("which colour?")) == false
+  // Marked read without a word is not answered.
+  let _ = go("helper", "msg send fix never mind")?
+  let _ = go("fix-1", "msg ack 3")?
+  expect(state()) == "read"
   k.stop()?
 }
 
