@@ -395,6 +395,10 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
   let sure = if r.beat < 1s { 1s } else { SURE }
   // It is underway only because this program saw it at work.
   var noticed = false
+  // The message it was stopped for last, how often, and when again.
+  var stop = 0
+  var stops = 0
+  var stop_at = now()
   while true {
     pause(r.os.clock, r.beat)
     if task.stop_requested() { return Ok((0, "the program that starts sessions was stopped; the tab is still open")) }
@@ -410,6 +414,11 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
           seen = l.report
         }
         state = l.state
+        if l.stop != stop {
+          stop = l.stop
+          stops = 0
+          stop_at = now()
+        }
       }
       Err(e) => if e.starts_with("start #") { return Ok((0, "")) }
     }
@@ -418,6 +427,14 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
       let left = r.loose(folder)
       call(["starts", "tabs", "--", x.project, "open"] + (if left == "" { [] } else { [left] })).ignore_err("the brief offers to close them without it")
       return Ok((0, ""))
+    }
+    if stop > 0 && stops < 3 && now() >= stop_at {
+      stops = stops + 1
+      stop_at = now() + 15s
+      match r.break_in(setup, x.project, t) {
+        Ok(()) => log.info("stopped for a message", {"project": x.project, "message": stop})
+        Err(e) => log.warn("not stopped for a message", {"project": x.project, "error": e})
+      }
     }
     match r.standing(setup, x.project, t) {
       Err(e) => {

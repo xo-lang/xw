@@ -153,6 +153,29 @@ fn (r: Starter) standing(setup: StartSetup, project: Str, t: Tab) -> Str? ! Str 
   Ok(Some(r.os.fs.read("${r.tab_dir(project)}/state").map(fn(s) { s.to_str_lossy() }) ?? _ => "idle"))
 }
 
+/// What a session that was stopped reads first. Its hooks bring the message itself, so nobody's
+/// words are typed.
+const STOPPED = "I stopped what you were doing, because I wrote to you through Workstream. My message is shown to you with this one (if not, run: xw inbox). Do what it says."
+
+/// Stops the step that a session is in and has it read its owner's message at once. It is said as
+/// its user: told by another program, Claude Code only offers to go on after it was stopped.
+fn (r: Starter) break_in(setup: StartSetup, project: Str, t: Tab) -> () ! Str uses (fs, net.dial, clock) {
+  let text = STOPPED.replace("run: xw", "run: ${r.tab_dir(project)}/xw")
+  if t.harness != "agy" {
+    let _ = r.cw(setup, "POST", "/sessions/${t.id}/interrupt")?
+    // It writes down first that it was stopped.
+    r.os.clock.sleep(1500ms)
+    let _ = r.cw(setup, "POST", "/sessions/${t.id}/input", body: json.encode(CwInput{text: text, enter: true}))?
+    return Ok(())
+  }
+  let id = r.read_tab(project).session
+  let b = bound(r.os.fs, r.home, id) ?? return Err("where its agy listens is not known")
+  agy_call(r.os, b, "CancelCascadeInvocation", "{\"cascadeId\":${json.encode_str(id)}}")?
+  if t.joined != "" { r.os.fs.write("${r.tab_dir(project)}/state", b"idle").ignore_err("its next step says more") }
+  r.os.clock.sleep(1s)
+  agy_post(r.os, b, id, text)
+}
+
 /// Stops what a session does now, and leaves it open.
 fn (r: Starter) interrupt(setup: StartSetup, t: Tab) uses (fs, net.dial, clock) {
   if t.joined == "" {

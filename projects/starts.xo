@@ -39,7 +39,7 @@ fn starts_command() -> cli.Command {
     cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
     cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
     cli.command("answer", "what the owner answered on their phone to a blocked project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the answer", min: 1)], flags: [cli.int_flag("report", "the report they answered", required: true)]),
-    cli.command("tell", "what the owner wrote on their phone to a project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true)]),
+    cli.command("tell", "what the owner wrote on their phone to a project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true), cli.bool_flag("now", "stop the step its session is in for it")]),
     cli.command("again", "its session works though the project is done: it is underway again", args: [id]),
     cli.command("rest", "that session stopped without a report: the project is done, as it was", args: [id]),
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
@@ -103,7 +103,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     return p.answered(c.who, c.args.arg("project"), c.args.int("report"), c.args.rest("text").join(" ")).map_err(fn(e) { "answer: ${e}" })
   }
   if c.sub == "tell" {
-    return p.told(c.who, c.args.arg("project"), c.args.str("key"), c.args.rest("text").join(" ")).map_err(fn(e) { "answer: ${e}" })
+    return p.told(c.who, c.args.arg("project"), c.args.str("key"), c.args.rest("text").join(" "), c.args.bool("now")).map_err(fn(e) { "answer: ${e}" })
   }
   if c.sub == "noticed" {
     let since = Int.parse(c.args.arg("since")) ?? return Err("'${c.args.arg("since")}' is not a since_ms")
@@ -189,7 +189,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     }
     "look" => {
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "running", "") })?
-      Ok(json.encode(Stand{state: x.state, by: x.said_by, report: x.report, headline: x.headline}).to_str_lossy() + "\n")
+      Ok(json.encode(Stand{state: x.state, by: x.said_by, report: x.report, headline: x.headline, stop: p.urgent(agent)?}).to_str_lossy() + "\n")
     }
     "stuck" => {
       if x.state != "underway" { return Err("${x.name} is ${x.state}") }
@@ -245,14 +245,27 @@ fn (p: Projects[fx]) question(x: Project) -> Question? ! Str uses (sync, fx) {
   Ok(Some(json.from_value[Question](q).map_err(fn(e) { "asks:get: ${e}" })?))
 }
 
+struct Unread {
+  id: Int
+  delivered_ms: Int?
+  now: Bool = false
+} derive Json
+
+/// The newest message for which `agent` shall be stopped and that it has not got, or 0.
+fn (p: Projects[fx]) urgent(agent: Str) -> Int ! Str uses (sync, fx) {
+  if !p.ctx.has_service("messages:inbox") { return Ok(0) }
+  let l = json.from_value[List[Unread]](p.ctx.call_service("messages:inbox", ambient.jobj([("agent", ambient.jstr(agent))]))?).map_err(fn(e) { "messages:inbox: ${e}" })?
+  Ok(l.filter(fn(m) { m.now && m.delivered_ms.is_none() }).last().map(fn(m) { m.id }) ?? 0)
+}
+
 /// The owner's message to whoever runs it, who hears it as from the assistant.
-fn (p: Projects[fx]) told(machine: Str, name: Str, key: Str, words: Str) -> Str ! Str uses (sync, net.dial, fs, clock, fx) {
+fn (p: Projects[fx]) told(machine: Str, name: Str, key: Str, words: Str, now: Bool) -> Str ! Str uses (sync, net.dial, fs, clock, fx) {
   if words.trim() == "" || words.len() > MAX_MORE { return Err("a message has 1 to ${MAX_MORE} bytes") }
   if key.len() < 16 || key.len() > 64 { return Err("that is no key") }
   let x = p.get(name)?
   if x.machine != machine { return Err("${name} is not on ${machine}") }
   let (to, _, _) = p.reach(name)?
-  let _ = p.ctx.call_service("messages:owner", ambient.jobj([("from", ambient.jstr(OWNER)), ("to", ambient.jstr(to)), ("project", ambient.jstr(name)), ("body", ambient.jstr(words)), ("key", ambient.jstr(key))]))?
+  let _ = p.ctx.call_service("messages:owner", ambient.jobj([("from", ambient.jstr(OWNER)), ("to", ambient.jstr(to)), ("project", ambient.jstr(name)), ("body", ambient.jstr(words)), ("key", ambient.jstr(key)), ("now", ambient.jbool(now))]))?
   Ok("sent\n")
 }
 

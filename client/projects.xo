@@ -74,6 +74,8 @@ struct OwnerAnswer {
   /// The report that it answers; 0 for a message to its session.
   report: Int
   text: Str
+  /// The step its session is in is stopped for it.
+  now: Bool = false
 } derive Json
 
 struct Answers { answers: List[OwnerAnswer] = [] } derive Json
@@ -296,7 +298,7 @@ fn (r: Starter) pass_on[e: Effects](l: List[OwnerAnswer], before: List[Took], ca
       took.push(t)
       continue
     }
-    match call(if a.report == 0 { ["starts", "tell", "--key=${a.id}", "--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
+    match call(if a.report == 0 { ["starts", "tell", "--key=${a.id}"] + (if a.now { ["--now"] } else { [] }) + ["--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
       Ok(_) => {
         log.info(if a.report == 0 { "the owner wrote" } else { "the owner answered" }, {"project": a.project})
         took.push(Took{id: a.id, why: ""})

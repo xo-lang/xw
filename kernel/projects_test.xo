@@ -316,7 +316,7 @@ test "a message to a project reaches its session, as the owner's word or not" us
   expect(go("helper", "msg send fix be quick")) == Err("the session of fix works in its box and hears nothing until it ends: wait for it, or cancel it")
   let _ = go("mac", "starts tabs fix open")?
   let _ = hook("start")?
-  expect(go("helper", "msg send fix make it blue")) == Ok("message #1 sent to fix-1\n")
+  expect(go("helper", "msg send fix make it blue")) == Ok("message #1 sent to fix-1\nit reads this after the step it is in, which can take minutes (--now stops that step)\n")
   let told = hook("tool")?
   expect(told.contains("message #1 from your owner (by helper): make it blue")) == true
   // Another agent speaks for itself, whatever it writes.

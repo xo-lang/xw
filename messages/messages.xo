@@ -43,6 +43,12 @@ ALTER TABLE messages ADD COLUMN key TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX messages_key ON messages (key) WHERE key <> '';
 """
 
+const NOW = """
+-- +goose Up
+-- The step its reader is in is stopped for it.
+ALTER TABLE messages ADD COLUMN now INTEGER NOT NULL DEFAULT 0;
+"""
+
 /// The longest body, in bytes.
 pub const MAX_BODY = 8000
 
@@ -61,6 +67,8 @@ pub struct Message {
   pub about: Str
   /// It speaks for the owner. Known by the sender's role, never by its text.
   pub of_owner: Bool
+  /// The step that its recipient is in is stopped, so that it reads this at once.
+  pub now: Bool = false
 } derive Json
 
 pub struct Messages {
@@ -93,7 +101,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       listens: ["tasks.assigned", "tasks.state", "decisions.made", "decisions.confirmed", "asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER), ("00004_key.sql", KEYS)])?
+      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER), ("00004_key.sql", KEYS), ("00005_now.sql", NOW)])?
       let m = Messages{store: st}
       bus.subscribe(ctx, "tasks.assigned", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ev.payload
@@ -138,7 +146,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         let now = m.store.now_ms()
         let id = m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
           if let Some(r) = tx.query("SELECT id FROM messages WHERE key = ?", [sql.str(key)]).map_err(fn(e) { "messages: ${e}" })?.first() { return r.int("id").map_err(fn(e) { "messages: ${e}" }) }
-          let id = insert(tx, now, from, to, body, 0, about: "project:${ambient.get_str(v, "project")}", of_owner: true)?
+          let id = insert(tx, now, from, to, body, 0, about: "project:${ambient.get_str(v, "project")}", of_owner: true, now_: ambient.get_bool(v, "now", false))?
           let _ = tx.exec("UPDATE messages SET key = ? WHERE id = ?", [sql.str(key), sql.int(id)]).map_err(fn(e) { "messages: ${e}" })?
           Ok(id)
         })?
@@ -153,9 +161,14 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
         if c.sub == "reply" { return m.answer(c.who, c.args.arg("id"), c.args.rest("text").join(" ")) }
         if c.sub != "send" { return m.command(c) }
-        let (to, note, about) = reach(ctx, c.args.arg("to"))?
-        let id = m.send(c.who, to, c.args.rest("text").join(" "), reply: c.args.int("reply"), of_owner: c.assistant || c.owner, about: about)?
-        Ok("message #${id} sent to ${to}\n${note}")
+        let (to, note, about, stops) = reach(ctx, c.args.arg("to"))?
+        let now = c.args.bool("now")
+        // It reaches the session as its owner's own word.
+        if now && !c.assistant && !c.owner { return Err("only the owner, or their assistant for them, stops what a session does") }
+        if now && !stops { return Err("only the session of a project can be stopped, and ${to} is none: leave out --now") }
+        let id = m.send(c.who, to, c.args.rest("text").join(" "), reply: c.args.int("reply"), of_owner: c.assistant || c.owner, about: about, now_: now)?
+        let told = note + (if now { "what it does now is stopped, so that it reads this first\n" } else if stops { "it reads this after the step it is in, which can take minutes (--now stops that step)\n" } else { "" })
+        Ok("message #${id} sent to ${to}\n${told}")
       })
     },
   }
@@ -185,17 +198,17 @@ struct Named {
   name: Str
 } derive Json
 
-/// The agent behind a name, what the sender should know, and what it is about. The name of a project
+/// The agent behind a name, what the sender should know, what it is about, and whether it can be stopped. The name of a project
 /// stands for whoever runs it.
-fn reach[fx: Effects](ctx: ambient.Context[fx], to: Str) -> (Str, Str, Str) ! Str uses (sync, fx) {
-  if !ctx.has_service("projects:reach") { return Ok((to, "", "")) }
+fn reach[fx: Effects](ctx: ambient.Context[fx], to: Str) -> (Str, Str, Str, Bool) ! Str uses (sync, fx) {
+  if !ctx.has_service("projects:reach") { return Ok((to, "", "", false)) }
   if ctx.has_service("agents:list") {
     let l = json.from_value[List[Named]](ctx.call_service("agents:list", ambient.jobj([]))?) ?? e => return Err("agents:list: ${e}")
-    if l.any(fn(a) { a.name == to }) { return Ok((to, "", "")) }
+    if l.any(fn(a) { a.name == to }) { return Ok((to, "", "", false)) }
   }
   let v = ctx.call_service("projects:reach", ambient.jobj([("name", ambient.jstr(to))]))?
   let (note, project) = (ambient.get_str(v, "note"), ambient.get_str(v, "project"))
-  Ok((ambient.get_str(v, "to"), if note == "" { "" } else { "${note}\n" }, if project == "" { "" } else { "project:${project}" }))
+  Ok((ambient.get_str(v, "to"), if note == "" { "" } else { "${note}\n" }, if project == "" { "" } else { "project:${project}" }, ambient.get_bool(v, "stops", false)))
 }
 
 fn msg_command() -> cli.Command {
@@ -203,7 +216,7 @@ fn msg_command() -> cli.Command {
   let id = cli.arg("id", "the message's number")
   cli.command("msg", "messages between agents", commands: [
     cli.command("inbox", "your unread messages, oldest first", flags: [as_json, cli.bool_flag("mark", "note that they were delivered")]),
-    cli.command("send", "send a message", args: [cli.arg("to", "an agent, or a project: then whoever runs it"), cli.rest("text", "the message", min: 1)], flags: [cli.int_flag("reply", "the message this answers")]),
+    cli.command("send", "send a message", args: [cli.arg("to", "an agent, or a project: then whoever runs it"), cli.rest("text", "the message", min: 1)], flags: [cli.int_flag("reply", "the message this answers"), cli.bool_flag("now", "to a project's session: stop the step it is in, so that it reads this at once. For when the owner says stop, interrupt or now, or no longer wants what it does; a step that is stopped may leave something half done")]),
     cli.command("ack", "mark a message read", args: [id]),
     cli.command("reply", "answer a message you got, and mark it read", args: [id, cli.rest("text", "the answer", min: 1)]),
     cli.command("thread", "the conversation a message belongs to", args: [id], flags: [as_json]),
@@ -265,7 +278,7 @@ fn text(ms: List[Message], now: Int) -> Str {
   out
 }
 
-const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms, about, of_owner"
+const COLS = "id, at_ms, thread, sender, recipient, body, delivered_ms, read_ms, about, of_owner, now"
 
 fn read(r: sql.Row) -> Message ! sql.SqlErr {
   Ok(Message{
@@ -279,6 +292,7 @@ fn read(r: sql.Row) -> Message ! sql.SqlErr {
     read_ms: r.int_opt("read_ms")?,
     about: r.str("about")?,
     of_owner: r.int("of_owner")? != 0,
+    now: r.int("now")? != 0,
   })
 }
 
@@ -288,10 +302,10 @@ fn read_all(rows: List[sql.Row]) -> List[Message] ! Str {
   Ok(out)
 }
 
-fn insert(tx: sql.Tx[fs], now: Int, from: Str, to: Str, body: Str, thread: Int, about: Str = "", of_owner: Bool = false) -> Int ! Str uses (net.dial, fs) {
+fn insert(tx: sql.Tx[fs], now: Int, from: Str, to: Str, body: Str, thread: Int, about: Str = "", of_owner: Bool = false, now_: Bool = false) -> Int ! Str uses (net.dial, fs) {
   let bad = fn(e: sql.SqlErr) -> Str { "messages: ${e}" }
-  let id = tx.query_one("INSERT INTO messages (at_ms, thread, sender, recipient, body, about, of_owner) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id", [
-    sql.int(now), sql.int(thread), sql.str(from), sql.str(to), sql.str(body), sql.str(about), sql.bool(of_owner),
+  let id = tx.query_one("INSERT INTO messages (at_ms, thread, sender, recipient, body, about, of_owner, now) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id", [
+    sql.int(now), sql.int(thread), sql.str(from), sql.str(to), sql.str(body), sql.str(about), sql.bool(of_owner), sql.bool(now_),
   ]).map_err(bad)?.int("id").map_err(bad)?
   if thread == 0 { let _ = tx.exec("UPDATE messages SET thread = id WHERE id = ?", [sql.int(id)]).map_err(bad)? }
   Ok(id)
@@ -314,12 +328,12 @@ fn item(x: Message) -> commands.Item {
     _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
   }
   let from = if x.of_owner && x.sender == "owner" { "your owner" } else if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }
-  commands.Item{key: "m${x.id}", text: "message #${x.id} from ${from}: ${x.body}\n  (${next})"}
+  commands.Item{key: "m${x.id}", text: "message #${x.id} from ${from}${if x.now { ", who stopped what you were doing so that you read this first" } else { "" }}: ${x.body}\n  (${next}${if x.now { ". The step that was stopped may have left something half done: look, then go on as this message wants" } else { "" }})"}
 }
 
 /// Sends a message and returns its number. `reply` is a message `from` sent
 /// or received, whose conversation this one joins (0: a new one).
-pub fn (m: Messages) send(from: Str, to: Str, body: Str, reply: Int = 0, of_owner: Bool = false, about: Str = "") -> Int ! Str uses (net.dial, fs, clock, sync) {
+pub fn (m: Messages) send(from: Str, to: Str, body: Str, reply: Int = 0, of_owner: Bool = false, about: Str = "", now_: Bool = false) -> Int ! Str uses (net.dial, fs, clock, sync) {
   if !commands.is_agent_name(from) || !commands.is_agent_name(to) { return Err("'${from}' to '${to}': agent names are a-z, 0-9, - and _") }
   if body.trim() == "" { return Err("the message is empty") }
   if body.len() > MAX_BODY { return Err("the message is ${body.len()} bytes; the most is ${MAX_BODY}") }
@@ -330,7 +344,7 @@ pub fn (m: Messages) send(from: Str, to: Str, body: Str, reply: Int = 0, of_owne
     thread = ms[0].thread
   }
   let now = m.store.now_ms()
-  m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str { insert(tx, now, from, to, body.trim(), thread, about: about, of_owner: of_owner) })
+  m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str { insert(tx, now, from, to, body.trim(), thread, about: about, of_owner: of_owner, now_: now_) })
 }
 
 /// Answers the message with that number, which `who` got, and marks it read.

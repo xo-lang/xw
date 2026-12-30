@@ -116,6 +116,8 @@ pub struct Stand {
   pub by: Str
   pub report: Int
   pub headline: Str
+  /// The owner's message for which the step it is in shall be stopped, until it has it; or 0.
+  pub stop: Int = 0
 } derive Json
 
 /// Something that the owner is notified of: that a session began to work, or that its

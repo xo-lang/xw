@@ -53,7 +53,7 @@ class H(http.server.BaseHTTPRequestHandler):
             elif m == 'DELETE':
                 s = S.pop(p[1]); code = 204
                 if s['p'].poll() is None: os.killpg(s['p'].pid, signal.SIGKILL); s['p'].wait()
-            elif p[2] == 'input': open(f"{d}/{S[p[1]]['title']}.typed", 'a').write(b['text'] + ('\n' if b['enter'] else '')); code = 204
+            elif p[2] == 'input': open(f"{d}/{S[p[1]]['title']}.typed", 'a').write(b['text'] + ('\n' if b['enter'] else '')); code = 204; S[p[1]]['p'].stdin.write((b['text'] + '\n').encode()); S[p[1]]['p'].stdin.flush()
             elif p[2] == 'interrupt': open(d + '/interrupted', 'a').write(S[p[1]]['title'] + '\n'); code = 204
             else: out = {'text': open(f"{d}/{S[p[1]]['title']}.screen").read()[-2000:]}
         self.say(code, out)
@@ -107,6 +107,10 @@ def stop():
         out = hook('Stop')
         if not out: return
         act(json.loads(out)['reason'])
+if name == 'busy':
+    # In a long step: nothing reaches it until it is stopped and something is typed.
+    line = sys.stdin.readline(); assert 'busy-1' in open(t + '/cw/interrupted').read() and line.startswith('I stopped') and '/tabs/busy/xw inbox' in line and 'skip' not in line, line
+    act(hook('UserPromptSubmit'))
 path = f'{socks}/{os.getpid()}'; s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(5); d = os.path.expanduser('~/.claude/sessions'); os.makedirs(d, exist_ok=True)
 json.dump({'sessionId': id, 'peerProtocol': 1, 'messagingSocketPath': path}, open(f'{d}/{os.getpid()}.json', 'w'))
 stop()
@@ -236,9 +240,13 @@ phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idl
 
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
+# A message waits for the end of a step, unless its owner stops that.
+new busy; wait_for "one in a long step" "is 'busy: underway .*reading'"; phone msg send busy "when you can" | grep -q 'after the step it is in' || fail "nobody says that it waits"; sleep 1; is 'busy: underway' || fail "it was stopped"; ! grep -q busy-1 "$t/cw/interrupted" 2> /dev/null || fail "a plain message stopped it"
+{ "$xw" --as mac msg send busy no --now 2>&1 || true; } | grep -q 'only the owner' || fail "anyone may stop it"
+phone msg send --now busy "skip it" | grep -q 'is stopped' || fail "a message that stops"; wait_for "stopped for a message" "is 'busy: done .*heard: .*when you can'"; grep -q 'who stopped what you were doing.*skip it' "$t/busy.heard" && [ "$(grep -c busy-1 "$t/cw/interrupted")" = 1 ] || fail "how it was stopped"
 phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"
 phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (answer it now'"
-! grep -q /input "$t/cw/log" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
+! grep /input "$t/cw/log" | grep -qv "I stopped what" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
 # Whoever wrote sees that it was read, and the answer; it writes to nobody else.
 wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (read)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
 wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"read\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
@@ -277,6 +285,7 @@ phone project close inn > /dev/null; wait_for "left the open agy" "phone project
 wait_for "a start after it" 'phone project start inn "once more" > /dev/null 2>&1'; wait_for "the same conversation there" '[ "$(cat "$t/inn.resumed" 2>/dev/null)" = "$i" ]'; wait_for "back in the list" '[ "$(tail -1 "$t/agy.archived")" = "$i False" ]'; wait_for "done again" "is 'inn: done .*gemini made it'"
 MODEL=gemini new slow; wait_for "a slow one" "is 'slow: underway .*reading'"; phone project cancel slow enough > /dev/null; wait_for "stopped in the open agy" 'grep -qx "$(cat "$HOME/.local/state/xw/tabs/slow/session")" "$t/agy.cancelled" 2>/dev/null'
 # The window is closed: the project says so, and goes on in a tab.
+MODEL=gemini new slowly; wait_for "one in a long step" "is 'slowly: underway .*reading'"; phone msg send slowly "skip it" --now > /dev/null; wait_for "stopped for a message in the open agy" "is 'slowly: done .*heard: .*who stopped what you were doing.*skip it'"; grep -qx "$(cat "$HOME/.local/state/xw/tabs/slowly/session")" "$t/agy.cancelled" || fail "it was not stopped"
 MODEL=gemini new slower; wait_for "another" "is 'slower: underway .*reading'"; i=$(cat "$HOME/.local/state/xw/tabs/slower/session"); kill "$win"; wait_for "a closed window" "is 'slower: blocked .*agy window it worked in was closed'"
 phone project start slower > /dev/null; wait_for "the same conversation in a tab" 'has sessions slower-1 && [ "$(cat "$t/slower.resumed" 2>/dev/null)" = "$i" ]'; phone project cancel slower enough > /dev/null
 MODEL=odd new odd; wait_for "agy without a tab" "is 'odd: planned, its start was refused' && grep -q 'agy with the terminal crosswalk' '$t/run.log'"

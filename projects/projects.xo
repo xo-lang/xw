@@ -145,7 +145,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
     contract: Some(ambient.PluginContract{
       provides: [
         ambient.ServiceContract{name: "projects:get", input: ambient.Shape.Fields(fields: [("name", "str")])},
-        ambient.ServiceContract{name: "projects:reach", input: ambient.Shape.Fields(fields: [("name", "str")]), output: ambient.Shape.Fields(fields: [("to", "str"), ("note", "str"), ("project", "str")])},
+        ambient.ServiceContract{name: "projects:reach", input: ambient.Shape.Fields(fields: [("name", "str")]), output: ambient.Shape.Fields(fields: [("to", "str"), ("note", "str"), ("project", "str"), ("stops", "bool")])},
         ambient.ServiceContract{name: "inbox:projects", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "status:projects"},
         ambient.ServiceContract{name: "search:projects"},
@@ -158,7 +158,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       calls: [
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
         ambient.ServiceContract{name: "asks:answer", input: ambient.Shape.Fields(fields: [("id", "int"), ("by", "str"), ("text", "str")])},
-        ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
+        ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])}, ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},
@@ -173,7 +173,9 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         p.look()?
         let (to, note, project) = p.reach(ambient.get_str(v, "name"))?
-        Ok(ambient.jobj([("to", ambient.jstr(to)), ("note", ambient.jstr(note)), ("project", ambient.jstr(project))]))
+        // Only what xw project-run started.
+        let stops = project != "" && p.get(project)?.model != ""
+        Ok(ambient.jobj([("to", ambient.jstr(to)), ("note", ambient.jstr(note)), ("project", ambient.jstr(project)), ("stops", ambient.jbool(stops))]))
       })
       let _ = ctx.provide_fn("inbox:projects", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         p.look()?
@@ -398,7 +400,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   if c.sub == "show" {
     let x = p.get(name)?
     let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who) { [] } else { p.talk(x)? }
-    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { "not delivered yet" } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
+    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { "not delivered yet: it reads it after the step it is in" } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
     return Ok(p.show(x, now, c.args.bool("json"))? + (if said.is_empty() { "" } else { "messages, newest first:\n${said.join("")}" }))
   }
   if c.sub == "wait" {
