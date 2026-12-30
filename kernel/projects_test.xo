@@ -179,7 +179,7 @@ test "a session is started by its machine only, and its token is for its project
   expect(go("helper", "project start fix")) == Ok("fix: planned, its start waits for approval 0s: it works\n")
   expect(go("helper", "project start fix")) == Err("fix waits for its start to be approved already")
   expect(go("other", "starts next")) == Ok("[]\n")
-  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":false,\"note\":\"\",\"lead\":\"\"}"
+  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":false,\"note\":\"\",\"lead\":\"\",\"repeats\":\"\"}"
   expect(go("mac", "starts next")) == Ok("[${wanted}]\n")
   let begin = fn(who: Str, what: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, ["starts", "begin", "--start=${what}", "--", "1"]) }
   expect(begin("other", wanted)) == Err("no start #1 of other")
@@ -294,7 +294,7 @@ test "tabs stay after the end until someone has them closed" uses (clock, fs, ne
   expect(go("helper", "project start fix")) == Err("fix is done: say what is wanted now")
   let _ = go("mac", "starts end 1")?
   expect(go("helper", "project start fix make it red")) == Ok("fix: done, its start waits for approval 0s: it is blue\n")
-  let more = "{\"id\":2,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":true,\"note\":\"make it red\",\"lead\":\"\"}"
+  let more = "{\"id\":2,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":true,\"note\":\"make it red\",\"lead\":\"\",\"repeats\":\"\"}"
   expect(go("mac", "starts next")) == Ok("[${more}]\n")
   expect(xw(k, os.env, "mac", ["starts", "begin", "--start=${more.replace("red", "pink")}", "--", "2"])) == Err("project fix was changed since it was approved")
   expect(go("fix-1", "report fix underway by myself").is_err()) == true
@@ -380,6 +380,57 @@ test "whoever starts a project can wait for it, and its owner is notified once" 
   let _ = go("fix-1", "report fix done it works")?
   expect(go("helper", "project wait fix")?.starts_with("fix: done 0s: it works\n")) == true
   expect(states()) == Ok(["fix done"])
+  k.stop()?
+}
+
+test "a project repeats, and each run is a start of its own" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "repeat")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let next = fn() -> List[projects.Start] ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { json.decode[List[projects.Start]](go("mac", "starts next")?.bytes()).map_err(fn(e) { "${e}" }) }
+  let begin = fn(s: projects.Start) -> () ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let _ = xw(k, os.env, "mac", ["starts", "begin", "--runs=tab", "--start=${json.encode(s).to_str_lossy()}", "--", "${s.id}"])?
+    let _ = go("mac", "starts tabs mail open")?
+    Ok(())
+  }
+  let _ = go("mac", "starts offers --zone=America/New_York /w strong")?
+  expect(go("helper", "project add odd --at 09:00 it works").is_err()) == true
+  expect(go("helper", "project add odd --model strong --at 9am it works").is_err()) == true
+  let _ = go("helper", "project add mail --model strong --at 21:00,9:00 sort it")?
+  expect(go("helper", "project show mail")?.contains("repeats each day at 09:00 and 21:00 (America/New_York)")) == true
+  // Its owner starts it, also the first time.
+  expect(next()?.len()) == 0
+  let _ = go("helper", "project start mail")?
+  let first = next()?[0]
+  expect((first.repeats, first.by)) == ("each day at 09:00 and 21:00 (America/New_York)", "helper")
+  begin(first)?
+  let _ = go("mail-1", "report mail done sorted --more=${"x".repeat(5000)}")?
+  expect(go("mac", "starts all")?.contains("x".repeat(5000))) == true
+  expect(go("helper", "brief")?.contains("tabs still open")) == false
+  // No time has come, and then its owner wants a run: the last session goes first.
+  expect((next()?.len(), go("mac", "starts closing"))) == (0, Ok("[]\n"))
+  expect(go("helper", "project start mail")) == Ok("mail starts a run in a moment\n")
+  expect((next()?.len(), go("mac", "starts closing"))) == (0, Ok("[\"mail\"]\n"))
+  let _ = go("mac", "starts tabs mail closed")?
+  let second = next()?[0]
+  expect((second.again, second.by, second.note, second.repeats)) == (true, "schedule", "", first.repeats)
+  expect(go("mac", "starts beat ${first.id}").is_err()) == true
+  begin(second)?
+  expect(go("helper", "project show mail")?.contains("underway: a run began")) == true
+  expect(go("mac", "starts repeat mail now").is_err()) == true
+  let _ = go("mail-1", "report mail done sorted")?
+  // From the phone: other times, a pause and its end.
+  let _ = go("mac", "starts repeat mail at=07:30")?
+  let _ = go("mac", "starts repeat mail pause=2200-01-05")?
+  expect(go("helper", "project show mail")?.contains("each day at 07:30 (America/New_York), paused until 2200-01-05")) == true
+  let _ = go("mac", "starts repeat mail pause=-")?
+  expect(go("mac", "starts all")?.contains("\"paused_ms\":0")) == true
+  expect(go("other", "starts repeat mail now").is_err()) == true
+  expect(go("mac", "starts repeat mail at=tea").is_err()) == true
+  let _ = go("helper", "project set mail --at=-")?
+  expect(go("mac", "starts repeat mail now").is_err()) == true
+  expect(go("helper", "project start mail").is_err()) == true
   k.stop()?
 }
 

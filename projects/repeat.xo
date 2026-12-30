@@ -1,0 +1,174 @@
+// Projects that repeat: at set times each day another session does one run of them. They are done
+// in between, and their owner can write to the session of the last run until the next one. That a
+// run may start without a question is up to the machine (package client).
+use github.com/xo-lang/xw/schedule
+use std/sql
+use std/time
+
+const REPEATS = """
+-- +goose Up
+-- The times of its runs (JSON, like ["09:00"]) in this zone; until when none starts; the time it
+-- last ran for, and whether its owner wants a run now.
+ALTER TABLE projects ADD COLUMN at TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE projects ADD COLUMN zone TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN slot_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN asked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects_machines ADD COLUMN zone TEXT NOT NULL DEFAULT '';
+"""
+
+/// Paused until its owner says otherwise.
+pub const FOREVER_MS = 253_402_300_799_000
+/// Whoever just heard from it may be writing back.
+const QUIET_MS = 600_000
+/// A run that was missed is left out when the next one is this close.
+const CLOSE_MS = HOUR_MS
+const MAX_TIMES = 12
+/// Who asks for these runs.
+const SCHEDULE = "schedule"
+/// How long the session of a run hears its owner.
+const LISTENS_HOURS = 36
+
+fn (x: Project) zoned() -> time.Zone { time.zone(x.zone) ?? _ => time.utc() }
+
+/// Its last time and its next one, whether paused or not.
+fn (x: Project) times(now: Int) -> (Int, Int) { schedule.slots(Time.from_unix_millis(now), x.zoned(), x.at) }
+
+/// Whether a run shall start now.
+fn (x: Project) due(now: Int) -> Bool {
+  if x.at.is_empty() || x.model == "" || (x.state != "done" && x.state != "blocked") || x.start == "wanted" { return false }
+  if x.asked { return true }
+  let (last, next) = x.times(now)
+  last > x.slot_ms && last >= x.paused_ms && now - x.since_ms >= QUIET_MS && (now - last < CLOSE_MS || next - now > CLOSE_MS)
+}
+
+/// When its next run starts, or 0.
+fn (x: Project) next_run(now: Int) -> Int {
+  if x.at.is_empty() || x.paused_ms >= FOREVER_MS { return 0 }
+  x.times(if x.paused_ms > now { x.paused_ms - 1 } else { now }).1
+}
+
+/// Its times in words, or "" for one that does not repeat.
+fn times_said(at: List[Str], zone: Str) -> Str { if at.is_empty() { "" } else { "each day at ${at.join(" and ")} (${zone})" } }
+
+/// What is to know of its runs in a line about it.
+fn (x: Project) repeats(now: Int) -> Str {
+  if x.at.is_empty() { return "" }
+  let until = if x.paused_ms >= FOREVER_MS { ", paused" } else if x.paused_ms > now { ", paused until ${time.format(Time.from_unix_millis(x.paused_ms), x.zoned(), "{year}-{month}-{day}")}" } else { "" }
+  "repeats ${times_said(x.at, x.zone)}${until}"
+}
+
+/// "9:00,21:00" as times of a day; "-" is none.
+fn clock_times(s: Str) -> List[Str] ! Str {
+  var out: List[Str] = []
+  if s.trim() == "-" { return Ok(out) }
+  for w in s.split(",").map(fn(x) { x.trim() }) {
+    let t = if w.len() == 4 { "0${w}" } else { w }
+    if t.len() != 5 || time.parse("2000-01-01 ${t}", "{year}-{month}-{day} {hour}:{minute}", time.utc()).is_err() { return Err("'${w}' is not a time like 09:00 or 21:00") }
+    if !out.contains(t) { out.push(t) }
+  }
+  if out.len() > MAX_TIMES { return Err("${out.len()} times a day; at most ${MAX_TIMES}") }
+  Ok(out.sort())
+}
+
+/// Until when it is paused: a day like 2027-01-05, on which it runs again, "on" for until it is
+/// said otherwise, or "-" for not at all.
+fn pause_end(s: Str, zone: time.Zone, now: Int) -> Int ! Str {
+  if s == "on" { return Ok(FOREVER_MS) }
+  // What was missed is not made up for.
+  if s == "-" { return Ok(now) }
+  let t = (time.parse("${s} 00:00", "{year}-{month}-{day} {hour}:{minute}", zone) ?? _ => return Err("'${s}' is not a day like 2027-01-05, nor \"on\" or \"-\"")).unix_millis()
+  if t <= now { Err("${s} is not in the future") } else { Ok(t) }
+}
+
+/// Sets its times, their zone and its pause; "" leaves one as it is.
+fn repeat(tx: sql.Tx[fs], now: Int, x: Project, at: Str, zone: Str, pause: Str) -> () ! Str uses (net.dial, fs) {
+  if at == "" && zone == "" && pause == "" { return Ok(()) }
+  if x.part_of != "" { return Err("${x.name} works for ${x.part_of}: that one can repeat") }
+  let l = if at == "" { x.at } else { clock_times(at)? }
+  if l.is_empty() && at == "" { return Err("say at which times ${x.name} runs: --at 09:00,21:00") }
+  if !l.is_empty() && (x.model == "" || x.machine == "") { return Err("only a project with a model repeats: --model NAME") }
+  if !l.is_empty() && x.goal == WAITS { return Err("${x.name} waits for its tasks: one that repeats needs a goal (--goal)") }
+  let its = if zone != "" { zone } else if x.zone != "" { x.zone } else { tx.query("SELECT zone FROM projects_machines WHERE name = ?", [sql.str(x.machine)]).map_err(db_err)?.first().and_then(fn(r) { r.str("zone").ok() }) ?? "" }
+  if !l.is_empty() && its == "" { return Err("say in which --zone the times are, like America/New_York") }
+  let z = if its == "" { time.utc() } else { time.zone(its) ?? _ => return Err("'${its}' is not a time zone like America/New_York") }
+  let until = if pause == "" { x.paused_ms } else { pause_end(pause, z, now)? }
+  // New times count from now on.
+  let slot = if l == x.at && its == x.zone { x.slot_ms } else { schedule.slots(Time.from_unix_millis(now), z, l).0 }
+  let _ = tx.exec("UPDATE projects SET at = ?1, zone = ?2, paused_ms = ?3, slot_ms = ?4, asked = CASE WHEN ?1 = '[]' THEN 0 ELSE asked END WHERE id = ?5", [sql.json(l), sql.str(its), sql.int(until), sql.int(slot), sql.int(x.id)]).map_err(db_err)?
+  Ok(())
+}
+
+fn ask_run(tx: sql.Tx[fs], x: Project) -> () ! Str uses (net.dial, fs) {
+  if x.at.is_empty() { return Err("${x.name} does not repeat") }
+  if x.state != "done" && x.state != "blocked" { return Err("${x.name} is ${x.state}") }
+  let _ = tx.exec("UPDATE projects SET asked = 1 WHERE id = ?", [sql.int(x.id)]).map_err(db_err)?
+  Ok(())
+}
+
+/// What the owner set on their phone: at=09:00,21:00 or pause=2027-01-05 (as above), or now.
+fn repeat_said(tx: sql.Tx[fs], now: Int, x: Project, what: Str) -> () ! Str uses (net.dial, fs) {
+  if what == "now" { return ask_run(tx, x) }
+  if let Some(t) = what.cut_prefix("at=") { return repeat(tx, now, x, t, "", "") }
+  if let Some(t) = what.cut_prefix("pause=") { return repeat(tx, now, x, "", "", t) }
+  Err("'${what}' is nothing to set")
+}
+
+/// Asks for the runs of `machine` that are due. The session of the last one goes first: two would
+/// work in the same folder, and a run begins without what was said in another.
+fn (p: Projects[fx]) next_runs(machine: Str) -> () ! Str uses (sync, net.dial, fs, clock, fx) {
+  let now = p.store.now_ms()
+  for x in read_all(p.store.query("${SELECT} WHERE p.machine = ? AND p.at <> '[]' AND p.state IN ('done', 'blocked')", [sql.str(machine)])?)? {
+    if !x.due(now) { continue }
+    let token = p.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+      let y = locked(tx, x.name)?
+      if !y.due(now) || y.tabs == "closing" { return Ok(0) }
+      if y.tabs == "open" {
+        let _ = tx.exec("UPDATE projects SET tabs = 'closing' WHERE id = ?", [sql.int(y.id)]).map_err(db_err)?
+        return Ok(0)
+      }
+      let old = tx.query("UPDATE projects_starts SET state = 'ended', note = 'its next run began' WHERE project = ? AND state = 'running' RETURNING token", [sql.int(y.id)]).map_err(db_err)?.first()
+      let _ = tx.exec("UPDATE projects SET slot_ms = ?1, asked = 0 WHERE id = ?2", [sql.int(y.times(now).0), sql.int(y.id)]).map_err(db_err)?
+      want(tx, now, y, SCHEDULE)?
+      Ok(old.and_then(fn(r) { r.int("token").ok() }) ?? 0)
+    })?
+    p.end_token(token)?
+  }
+  Ok(())
+}
+
+test "when a run is due" {
+  let at = fn(s: Str) -> Int { (time.parse(s, "{year}-{month}-{day} {hour}:{minute}", time.utc()) ?? _ => Time.from_unix_millis(0)).unix_millis() }
+  let base = Project{id: 1, name: "mail", goal: "g", folder: "/", state: "done", since_ms: at("2027-01-04 09:05"), lead: "", workers: [], after: "", on_project: "", on_agent: "", ask: None, wait_hours: 1, model: "claude", machine: "mac", hours: 4, sessions: 3, start: "ended", start_note: "", runs: "tab", by: "a", tabs: "", tabs_note: "", report: 1, headline: "", said_by: "", at: ["09:00", "21:00"], zone: "UTC", slot_ms: at("2027-01-04 09:00")}
+  for (when, x, is) in [
+    ("2027-01-04 20:59", base, false),
+    ("2027-01-04 21:00", base, true),
+    // The Mac slept through it: made up for, but not right before the next.
+    ("2027-01-05 07:00", base, true),
+    ("2027-01-05 08:30", base, false),
+    ("2027-01-04 21:00", base with {state: "underway"}, false),
+    ("2027-01-04 21:00", base with {state: "blocked"}, true),
+    ("2027-01-04 21:00", base with {start: "wanted"}, false),
+    // Its owner was just talking to it.
+    ("2027-01-04 21:00", base with {since_ms: at("2027-01-04 20:55")}, false),
+    ("2027-01-04 21:05", base with {since_ms: at("2027-01-04 20:55")}, true),
+    ("2027-01-04 21:00", base with {paused_ms: at("2027-01-06 00:00")}, false),
+    ("2027-01-06 09:00", base with {paused_ms: at("2027-01-06 00:00")}, true),
+    ("2027-01-04 21:00", base with {paused_ms: FOREVER_MS}, false),
+    ("2027-01-04 12:00", base with {paused_ms: FOREVER_MS, asked: true}, true),
+    ("2027-01-04 21:00", base with {at: []}, false),
+  ] { expect((when, x.due(at(when)))) == (when, is) }
+  expect(base.next_run(at("2027-01-04 10:00"))) == at("2027-01-04 21:00")
+  expect((base with {paused_ms: at("2027-01-06 00:00")}).next_run(at("2027-01-04 10:00"))) == at("2027-01-06 09:00")
+  expect((base with {paused_ms: FOREVER_MS}).next_run(at("2027-01-04 10:00"))) == 0
+}
+
+test "times and pauses as they are said" {
+  expect(clock_times("21:00, 9:00,09:00")) == Ok(["09:00", "21:00"])
+  expect(clock_times("-")) == Ok([])
+  for bad in ["", "9", "25:00", "9am", "09:00,"] { expect((bad, clock_times(bad).is_err())) == (bad, true) }
+  expect(pause_end("on", time.utc(), 5)) == Ok(FOREVER_MS)
+  expect(pause_end("-", time.utc(), 5)) == Ok(5)
+  expect(pause_end("1970-01-02", time.utc(), 5)) == Ok(DAY_MS)
+  for bad in ["1970-01-01", "tomorrow", ""] { expect((bad, pause_end(bad, time.utc(), 5).is_err())) == (bad, true) }
+}

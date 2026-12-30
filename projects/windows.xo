@@ -167,7 +167,7 @@ fn (w: WindowRow) deaf() -> Str? {
   None
 }
 
-fn (p: Projects[fx]) window_talk(name: Str) -> List[Word] ! Str uses (sync, fx) { p.words(ABOUT_WINDOW + name) }
+fn (p: Projects[fx]) window_talk(name: Str) -> List[Word] ! Str uses (sync, fx) { Ok(shorter(p.words(ABOUT_WINDOW + name)?)) }
 
 fn (p: Projects[fx]) window_run(c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
   let now = p.store.now_ms()

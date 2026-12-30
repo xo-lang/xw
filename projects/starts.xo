@@ -6,6 +6,7 @@ use github.com/xo-lang/xw/commands
 use std/cli
 use std/json
 use std/sql
+use std/time
 
 /// What a phone is shown: projects that go on or ended lately, and their newest reports.
 const SHOWN_MS = 30 * DAY_MS
@@ -31,7 +32,7 @@ const SILENT_MS = 600_000
 fn starts_command() -> cli.Command {
   let id = cli.arg("id", "the start's number")
   cli.command("starts", "what xw project-run calls: sessions to start for projects", commands: [
-    cli.command("offers", "what this machine has: the folder that its projects are in (- for none), and its models", args: [cli.arg("base", "from the root"), cli.rest("models", "their names", min: 1)]),
+    cli.command("offers", "what this machine has: the folder that its projects are in (- for none), and its models", args: [cli.arg("base", "from the root"), cli.rest("models", "their names", min: 1)], flags: [cli.str_flag("zone", "its time zone")]),
     cli.command("next", "what this machine shall start, as JSON"),
     cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true), cli.choice_flag("runs", "how its sessions run", ["tab", "background"])]),
     cli.command("held", "its owner could not be asked, or, without a reason, is being asked now", args: [id, cli.rest("why", "why")]),
@@ -51,6 +52,7 @@ fn starts_command() -> cli.Command {
     cli.command("again", "its session works though the project is done: it is underway again", args: [id]),
     cli.command("rest", "that session stopped without a report: the project is done, as it was", args: [id]),
     cli.command("use", "the model that the owner chose on their phone for the session of a project of this machine", args: [cli.arg("project", "its name"), cli.arg("model", "one that this machine has")]),
+    cli.command("repeat", "what the owner set on their phone for a project of this machine that repeats", args: [cli.arg("project", "its name"), cli.arg("what", "at=09:00,21:00, pause=2027-01-05, or now")]),
     cli.command("runs", "its session has this model now", args: [id, cli.arg("model", "its name")]),
     cli.command("keep", "its session keeps this model, as the other cannot be had", args: [id, cli.arg("model", "its name"), cli.rest("why", "why", min: 1)]),
     cli.command("leave", "its session is over, for the project goes on with another program, when its owner approves that", args: [id]),
@@ -79,11 +81,13 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       id: r.int("id").map_err(db_err)?, project: r.str("name").map_err(db_err)?, goal: r.str("goal").map_err(db_err)?, folder: r.str("folder").map_err(db_err)?,
       model: r.str("model").map_err(db_err)?, hours: r.int("hours").map_err(db_err)?, sessions: r.int("sessions").map_err(db_err)?, by: r.str("by").map_err(db_err)?,
       again: r.int("again").map_err(db_err)? != 0, note: r.str("wish").map_err(db_err)?, lead: r.str("lead").map_err(db_err)?,
+      repeats: times_said(r.json[List[Str]]("at").map_err(db_err)?, r.str("zone").map_err(db_err)?),
     })
   }
-  let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, s.by, s.wish, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS lead, EXISTS (SELECT 1 FROM projects_starts b WHERE b.project = p.id AND b.id < s.id AND b.token > 0) AS again FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
+  let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, p.at, p.zone, s.by, s.wish, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS lead, EXISTS (SELECT 1 FROM projects_starts b WHERE b.project = p.id AND b.id < s.id AND b.token > 0) AS again FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
   if c.sub.starts_with("window") { return p.window_starts_run(c) }
   if c.sub == "next" {
+    p.next_runs(c.who)?
     var l: List[Start] = []
     for r in p.store.query("${wanted} ORDER BY s.id", [sql.str(c.who)])? { l.push(as_start(r)?) }
     return Ok(json.encode(l).to_str_lossy() + "\n")
@@ -102,14 +106,14 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
   if c.sub == "all" {
     // All machines': the owner has one phone.
     var l: List[Overview] = []
-    for x in read_all(p.store.query("${SELECT} WHERE p.state NOT IN ('done', 'cancelled') OR p.since_ms > ? ORDER BY p.state IN ('done', 'cancelled'), p.since_ms DESC LIMIT ${MAX_SHOWN}", [sql.int(now - SHOWN_MS)])?)? {
+    for x in read_all(p.store.query("${SELECT} WHERE p.state NOT IN ('done', 'cancelled') OR p.at <> '[]' OR p.since_ms > ? ORDER BY p.state IN ('done', 'cancelled'), p.since_ms DESC LIMIT ${MAX_SHOWN}", [sql.int(now - SHOWN_MS)])?)? {
       var said: List[Remark] = []
       for r in p.store.query("SELECT at_ms, by, state, headline, more FROM projects_reports WHERE project = ? ORDER BY id DESC LIMIT ${MAX_REMARKS}", [sql.int(x.id)])? {
-        said.push(Remark{at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, state: r.str("state").map_err(db_err)?, headline: r.str("headline").map_err(db_err)?, more: r.str("more").map_err(db_err)?})
+        said.push(Remark{at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, state: r.str("state").map_err(db_err)?, headline: r.str("headline").map_err(db_err)?, more: commands.clip(r.str("more").map_err(db_err)?, if said.len() < WHOLE { MAX_DETAILS } else { 600 })})
       }
       // Only its own machine brings the answer.
       let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { p.talk(x)? } else { [] }, model: x.model, part_of: x.part_of})
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { shorter(p.talk(x)?) } else { [] }, model: x.model, part_of: x.part_of, at: x.at, zone: x.zone, paused_ms: if x.paused_ms > now { x.paused_ms } else { 0 }, next_ms: x.next_run(now), can_repeat: x.model != "" && x.machine == c.who && x.part_of == "" && x.goal != WAITS && x.state != "cancelled"})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }
@@ -127,6 +131,15 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       if x.machine != c.who { return Err("${name} is not on ${c.who}") }
       if !commands.is_agent_name(model) || x.start != "running" || x.tabs != "open" { return Err("no session of ${name} can take another model now") }
       let _ = tx.exec("UPDATE projects SET model = ? WHERE id = ?", [sql.str(model), sql.int(x.id)]).map_err(db_err)?
+      Ok("noted\n")
+    }).map_err(fn(e) { "answer: ${e}" })
+  }
+  if c.sub == "repeat" {
+    return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+      let x = locked(tx, c.args.arg("project"))?
+      if x.machine != c.who { return Err("${x.name} is not on ${c.who}") }
+      if x.state == "cancelled" { return Err("${x.name} is cancelled") }
+      repeat_said(tx, now, x, c.args.arg("what"))?
       Ok("noted\n")
     }).map_err(fn(e) { "answer: ${e}" })
   }
@@ -164,7 +177,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     let (base, models) = (c.args.arg("base"), c.args.rest("models").filter(commands.is_agent_name))
     if base != "-" && !base.starts_with("/") { return Err("'${base}' is no folder from the root") }
     return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
-      let _ = tx.exec("INSERT INTO projects_machines (name, base, models, seen_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (name) DO UPDATE SET base = ?2, models = ?3, seen_ms = ?4", [sql.str(c.who), sql.str(if base == "-" { "" } else { commands.clip(base, 900) }), sql.json(models), sql.int(now)]).map_err(db_err)?
+      let _ = tx.exec("INSERT INTO projects_machines (name, base, models, seen_ms, zone) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (name) DO UPDATE SET base = ?2, models = ?3, seen_ms = ?4, zone = ?5", [sql.str(c.who), sql.str(if base == "-" { "" } else { commands.clip(base, 900) }), sql.json(models), sql.int(now), sql.str(if time.zone(c.args.str("zone")).is_ok() { c.args.str("zone") } else { "" })]).map_err(db_err)?
       Ok("noted\n")
     })
   }
@@ -214,7 +227,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         mark(tx, "running", "")?
         let _ = tx.exec("UPDATE projects_starts SET runs = ?, model = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.str(asked.model), sql.int(id)]).map_err(db_err)?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
-        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.lead != "" { WAITING } else if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else if asked.goal == WAITS { WAITING } else { "approved, and a session (${x.model}) works on it" }, again: true})
+        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.lead != "" { WAITING } else if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else if asked.goal == WAITS { WAITING } else if asked.repeats != "" { "a run began" } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
       p.token(id, x, agent, c.who)
     }
@@ -414,10 +427,10 @@ fn (p: Projects[fx]) block(name: Str, why: Str) -> () ! Str uses (net.dial, fs, 
 }
 
 /// A token that speaks as the session, for its project only, and no longer than
-/// its hours.
+/// its hours; that of a run hears its owner until the next.
 fn (p: Projects[fx]) token(id: Int, x: Project, agent: Str, by: Str) -> Str ! Str uses (sync, net.dial, fs, clock, fx) {
   if !p.ctx.has_service("auth:mint") { return Err("sessions need the auth plugin") }
-  let t = p.ctx.call_service("auth:mint", ambient.jobj([("name", ambient.jstr(agent)), ("project", ambient.jstr(x.name)), ("by", ambient.jstr(by)), ("ends_ms", ambient.jint(p.store.now_ms() + x.hours * HOUR_MS))]))?
+  let t = p.ctx.call_service("auth:mint", ambient.jobj([("name", ambient.jstr(agent)), ("project", ambient.jstr(x.name)), ("by", ambient.jstr(by)), ("ends_ms", ambient.jint(p.store.now_ms() + (if x.at.is_empty() { x.hours } else { x.hours.max(LISTENS_HOURS) }) * HOUR_MS))]))?
   p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
     let _ = tx.exec("UPDATE projects_starts SET token = ? WHERE id = ?", [sql.int(ambient.get_int(t, "id", 0)), sql.int(id)]).map_err(db_err)?
     Ok(())

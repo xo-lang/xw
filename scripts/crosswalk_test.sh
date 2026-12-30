@@ -84,6 +84,7 @@ ears() { python3 "$t/ears.py" "$t" "$socks" "$name" "$me" "${all[@]}"; }; ONLY=s
 "$me" report "$name" underway "reading"; echo '❯'
 case $name in
   swap) case $told in "I changed"*) "$me" report swap done "went on with $model" ;; *) sleep 600 ;; esac ;;
+  mail) "$me" report mail done "it is sorted" --more "# 2 letters" ;;
   good) echo made > made; "$me" report good done "it is made" ;;
   asks) n=$("$me" ask --options 'one | two' "which one?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$me" report asks blocked --ask "$n" "which one?" ;;
 esac
@@ -247,6 +248,15 @@ b("assistant",[{"type":"text","text":"I will make it"},{"type":"tool_use","name"
 phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idle: it waits' 'said: I will make it' 'used Bash: API_TOKEN=\[hidden\] make it' 'got an error: no rule' 'On its screen now' '❯' 'Opus 5.6: 1 reply, 1k tokens written, 3 new read, 2.0M from cache'; do grep -q -- "$w" "$t/look" || fail "a look lacks: $w"; done
 ! grep -q 'abc123\|SECRET OUTPUT' "$t/look" || fail "a look shows too much"
 { "$xw" --as mac project look good 2>&1 || true; } | grep -q 'only a lead' || fail "anyone may look"; ! grep -aq 'I will make it' "$t"/xw.db* || fail "a look is kept"
+
+# One that repeats: a yes for the first run holds for the next, which is another conversation.
+tab() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["session"])' "$HOME/.local/state/xw/tabs/$1/tab.json"; }
+new mail --at 09:00,21:00; wait_for "a first run" "is 'mail: done, repeats each day at 09:00 and 21:00 (.*it is sorted'"
+grep -q 'IT REPEATS, each day at 09:00 and 21:00' "$t/asked" && grep -q 'NOTES.md' "$t/asked" || fail "its owner does not hear that it repeats"; was=$(tab mail); n=$(wc -l < "$t/count"); sleep 3.5
+phone project start mail | grep -q 'a run in a moment' || fail "a run now"; wait_for "another conversation" '[ "$(tab mail)" != "$was" ] && [ -n "$(tab mail)" ]'; wait_for "a second run" "is 'mail: done, .*it is sorted'"
+[ "$(wc -l < "$t/count")" -eq "$n" ] || fail "asked about a run like the first"; phone project show mail | grep -c 'a run began' | grep -qx 2 || fail "its runs"
+phone project set mail --goal "goal of mail and more" > /dev/null; sleep 3.5; phone project start mail > /dev/null; wait_for "a question about another goal" '[ "$(wc -l < "$t/count")" -gt "$n" ]'
+wait_for "the changed one" "is 'mail: done, '"; phone project set mail --at - > /dev/null; phone project close mail > /dev/null
 
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"

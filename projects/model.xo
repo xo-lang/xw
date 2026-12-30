@@ -43,6 +43,14 @@ pub struct Project {
   /// The project whose session leads this one, or "".
   pub part_of: Str = ""
   pub by: Str
+  /// It repeats at these times each day, in `zone`; then a start is one run (repeat.xo).
+  pub at: List[Str] = []
+  pub zone: Str = ""
+  /// No run starts before this.
+  pub paused_ms: Int = 0
+  /// The time that its newest run was for, and whether its owner wants one now.
+  pub slot_ms: Int = 0
+  pub asked: Bool = false
   /// The tabs its sessions have on their machine: "" for none, `open`, `closing`
   /// or `closed`, and what there is to know before they are closed.
   pub tabs: Str
@@ -90,6 +98,7 @@ fn (p: Project) line(now: Int) -> Str {
   let stands = match p.state {
     "waiting" => "waiting on ${p.on_project}${p.on_agent}"
     "planned" => if p.start == "refused" { "planned, its start was refused" } else if p.after == "" { "planned" } else { "planned, after ${p.after}" }
+    "done" => "done${if p.at.is_empty() { "" } else { ", ${p.repeats(now)}" }}"
     s => s
   }
   let how = if p.start == "wanted" { "${p.state}, its start waits for approval${if p.start_note == "" { "" } else { ", but the owner could not be asked (${p.start_note})" }}" } else { stands }
@@ -117,6 +126,8 @@ pub struct Start {
   pub note: Str = ""
   /// The project whose session gives this one its tasks, or "".
   pub lead: Str = ""
+  /// It is one run of a project that repeats, and when that does; or "".
+  pub repeats: Str = ""
 } derive Json
 
 /// How a project stands for the machine that runs its session.
@@ -168,6 +179,13 @@ pub struct Overview {
   pub part_of: Str = ""
   /// Which models worked on it. Its machine fills this in; Workstream does not know it.
   pub used: List[Used] = []
+  /// When it repeats, until when that is paused (or 0), and its next run (or 0).
+  pub at: List[Str] = []
+  pub zone: Str = ""
+  pub paused_ms: Int = 0
+  pub next_ms: Int = 0
+  /// Whether the owner can let it repeat.
+  pub can_repeat: Bool = false
 } derive Json
 
 pub struct Used {

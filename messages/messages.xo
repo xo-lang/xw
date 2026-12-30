@@ -192,7 +192,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ambient.get_str(v, "project")
-        Ok(json.to_value(read_all(m.store.query("SELECT ${COLS} FROM messages WHERE about IN (?, ?) OR (about LIKE 'team:%' AND instr(about || ':', ?) > 0) ORDER BY id DESC LIMIT 10", [sql.str("project:${p}"), sql.str("reply:${p}"), sql.str(":${p}:")])?)?))
+        Ok(json.to_value(read_all(m.store.query("SELECT ${COLS} FROM messages WHERE about IN (?, ?) OR (about LIKE 'team:%' AND instr(about || ':', ?) > 0) ORDER BY id DESC LIMIT 40", [sql.str("project:${p}"), sql.str("reply:${p}"), sql.str(":${p}:")])?)?))
       })
       let _ = ctx.provide_fn("panel:messages", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(m.page(ambient.get_str(v, "who"), ambient.get_str(v, "id"))?)) })
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {

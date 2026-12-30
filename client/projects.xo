@@ -1,6 +1,7 @@
 // `xw project-run`: starts the sessions of projects on this machine. Workstream
 // proposes a start; the owner of this machine approves it, every time, and the
-// answer is only in this program's memory: nothing on the disk could be forged.
+// answer is only in this program's memory: nothing on the disk could be forged. Only the
+// runs of a project that repeats go on with one yes (repeat.xo).
 // A session works in a box (box.xo).
 use github.com/xo-lang/xw/commands
 use github.com/xo-lang/xw/projects
@@ -81,6 +82,8 @@ struct OwnerAnswer {
   now: Bool = false
   /// Another model for its session, and no message.
   model: Str = ""
+  /// When it repeats (`starts repeat`), and no message.
+  repeat: Str = ""
 } derive Json
 
 struct Answers { answers: List[OwnerAnswer] = [] } derive Json
@@ -155,7 +158,7 @@ fn once_more(s: projects.Start, xw: Str) -> Str {
 
 fn told(s: projects.Start, before: Str) -> Str {
   let again = if before == "" { "" } else { "\nSessions before you worked on this. What was said about it, newest first:\n\n${before}\nLook at the folder for what they left, and go on from there.\n" }
-  "${TOLD.trim()}\n\nThe project is ${s.project}. Its goal:\n\n${s.goal}\n${once_more(s, "xw")}${again}"
+  "${TOLD.trim()}\n\n${if s.repeats == "" { "" } else { TOLD_REPEATS.trim().replace("WHEN", s.repeats).replace("XW", "xw") + "\n\n" }}The project is ${s.project}. Its goal:\n\n${s.goal}\n${once_more(s, "xw")}${again}"
 }
 
 fn read_start_setup(files: Fs, file: Str) -> StartSetup ! Str uses fs {
@@ -208,7 +211,9 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
           if offer.join(" ") != offered || r.os.clock.now() >= offer_at {
             offered = offer.join(" ")
             offer_at = r.os.clock.now() + 1h
-            if let Err(e) = call(["starts", "offers", "--"] + offer) {
+            // An older server knows no zone.
+            let told = if call(["starts", "offers", "--zone=${r.zone()}", "--"] + offer).is_ok() { Ok("") } else { call(["starts", "offers", "--"] + offer) }
+            if let Err(e) = told {
               log.warn("Workstream does not know what this machine has", {"error": e})
               offer_at = r.os.clock.now() + 1m
             }
@@ -347,7 +352,7 @@ fn (r: Starter) pass_on[e: Effects](l: List[OwnerAnswer], before: List[Took], ca
       took.push(t)
       continue
     }
-    match call(if a.report == 0 && a.model == "" && a.project.starts_with(projects.OWN) && call(["starts", "window-all"]).map(fn(t) { t.contains("\"name\":\"${a.project}\"") }) == Ok(true) { ["starts", "window-tell", "--key=${a.id}", "--", a.project, a.text] } else if a.model != "" { ["starts", "use", "--", a.project, a.model] } else if a.report == 0 { ["starts", "tell", "--key=${a.id}"] + (if a.now { ["--now"] } else { [] }) + ["--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
+    match call(if a.repeat != "" { ["starts", "repeat", "--", a.project, a.repeat] } else if a.report == 0 && a.model == "" && a.project.starts_with(projects.OWN) && call(["starts", "window-all"]).map(fn(t) { t.contains("\"name\":\"${a.project}\"") }) == Ok(true) { ["starts", "window-tell", "--key=${a.id}", "--", a.project, a.text] } else if a.model != "" { ["starts", "use", "--", a.project, a.model] } else if a.report == 0 { ["starts", "tell", "--key=${a.id}"] + (if a.now { ["--now"] } else { [] }) + ["--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
       Ok(_) => {
         log.info(if a.report == 0 { "the owner wrote" } else { "the owner answered" }, {"project": a.project})
         took.push(Took{id: a.id, why: ""})
@@ -459,7 +464,10 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
     }
   }
   match say {
-    Say.Yes => asking.set(false)
+    Say.Yes => {
+      asking.set(false)
+      if x.repeats != "" { r.keep_standing(x, at.folder)? }
+    }
     Say.No => {
       asking.set(false)
       let _ = call(["starts", "refuse", "--", id, "refused by the owner"])?
@@ -480,6 +488,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
       return Ok("not started: ${why}")
     }
   }
+  if x.repeats != "" && x.note == "" { r.new_talk(x.project)? }
   var turn = json.decode[Turn](call(["starts", "begin", "--runs=${if m.terminal == "" { "background" } else { "tab" }}", "--start=${json.encode(x).to_str_lossy()}", "--", id])?.bytes()) ?? e => return Err("${e}")
   var left = Duration.from_secs_int(x.hours * 3600)
   var before = ""
@@ -510,9 +519,10 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
 }
 
 /// Whether the owner says yes to exactly this, and what it would be.
-fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Place, Say) ! Str uses (fs, proc, stdio) {
+fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Place, Say) ! Str uses (fs, proc, stdio, clock) {
   let (m, at) = r.unfit(setup, x)?
-  let q = StartQuestion{start: x, folder: at.folder, new: at.new, program: if m.terminal == "" { m.run.join(" ") } else { m.in_tab(projects.session_name(x.project)) }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { "${r.told_tab(x, "")}\nIts standing rules:\n\n${r.rules(x, m)}\n" }}
+  if !at.new && holds(r.standings(), x, at.folder, r.os.clock.now().unix_millis(), if r.beat < 1s { 3s } else { APART }) { return Ok((m, at, Say.Yes)) }
+  let q = StartQuestion{start: x, folder: at.folder, new: at.new, program: if m.terminal == "" { m.run.join(" ") } else { m.in_tab(projects.session_name(x.project)) }, boxed: m.terminal == "", text: said_repeats(x) + if m.terminal == "" { told(x, "") } else { "${r.told_tab(x, "")}\nIts standing rules:\n\n${r.rules(x, m)}\n" }}
   if setup.approve.is_empty() {
     if !r.os.stdio.stdin_is_tty() { return Ok((m, at, Say.Nothing(why: "no approver is set, and nobody is at a terminal"))) }
     r.os.stdio.println(commands.printable("\n${x.by} wants to start project ${x.project} in ${if at.new { "the new folder " } else { "" }}${at.folder}\n${q.program}, up to ${x.sessions} sessions and ${x.hours} hours\n\n${q.text}"))

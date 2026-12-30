@@ -1,0 +1,99 @@
+// Runs of projects that repeat (projects/repeat.xo). Their owner approves the first one, and with
+// it the later ones with the same goal, folder, model and limits; this machine keeps that, and
+// compares. It is on the disk, unlike other approvals: runs must go on after a restart. A session
+// outside the box could write there, but that one can start programs by itself anyway.
+use github.com/xo-lang/xw/projects
+use std/json
+use std/time
+
+/// What runs are told besides.
+const TOLD_REPEATS = """
+This project repeats, WHEN: each time a new session does one run of it, and you do this one.
+You know nothing of the runs before but what is in this folder, so first read NOTES.md here, if there is one.
+- Your owner reads your report on their phone, as a message to them: put the whole result in --more,
+  in Markdown, short lines and lists, up to 6000 bytes. When there was nothing to do, say so in the headline.
+- Report done when this run is done, also when you recommend things and your owner has yet to choose.
+  Blocked is only for what stops the whole project.
+- They may write to you until the next run begins. Do what they say, answer with XW msg reply, and report done again.
+- Whenever you learn something that the next run needs, write it to NOTES.md: what your owner
+  decided, how they want things done, what is still open. Keep it short and correct what is outdated.
+- If they have not answered something from an earlier run, ask again only if it still matters.
+"""
+
+/// Two runs that nobody was asked about are at least this far apart, whatever a server says.
+const APART = 30m
+/// How long the session of a run hears its owner (the server's LISTENS_HOURS).
+const LISTENS = 36h
+
+/// A run that its owner said yes to, and to all like it.
+struct Standing {
+  project: Str
+  goal: Str
+  folder: Str
+  model: Str
+  hours: Int
+  sessions: Int
+  /// When its newest run began.
+  at_ms: Int
+} derive Json
+
+struct Standings { runs: List[Standing] = [] } derive Json
+
+fn (r: Starter) runs_file() -> Str { "${r.home}/.local/state/xw/runs-approved.json" }
+
+fn (r: Starter) standings() -> List[Standing] uses fs { (json.decode[Standings](r.os.fs.read(r.runs_file()) ?? _ => return []) ?? _ => Standings{}).runs }
+
+fn standing_of(x: projects.Start, folder: Str, now: Int) -> Standing { Standing{project: x.project, goal: x.goal, folder: folder, model: x.model, hours: x.hours, sessions: x.sessions, at_ms: now} }
+
+/// Whether a yes from before holds for this run.
+fn holds(l: List[Standing], x: projects.Start, folder: Str, now: Int, apart: Duration) -> Bool {
+  // A note is new words, which nobody has approved.
+  if x.repeats == "" || x.note != "" || x.lead != "" { return false }
+  l.any(fn(s) { json.encode(standing_of(x, folder, s.at_ms)) == json.encode(s) && now - s.at_ms >= apart.millis() })
+}
+
+/// Keeps that this run began, with its owner's yes to it and those like it.
+fn (r: Starter) keep_standing(x: projects.Start, folder: Str) -> () ! Str uses (fs, clock) {
+  let l = r.standings().filter(fn(s) { s.project != x.project }) + [standing_of(x, folder, r.os.clock.now().unix_millis())]
+  let file = r.runs_file()
+  r.os.fs.write("${file}.new", json.encode(Standings{runs: l})).map_err(said_fs)?
+  r.os.fs.set_mode("${file}.new", 0o600).map_err(said_fs)?
+  r.os.fs.rename("${file}.new", file).map_err(said_fs)
+}
+
+/// A run is a conversation of its own.
+fn (r: Starter) new_talk(project: Str) -> () ! Str uses fs {
+  let dir = r.tab_dir(project)
+  if !(r.os.fs.exists("${dir}/tab.json") ?? _ => false) { return Ok(()) }
+  r.keep_tab(project, r.read_tab(project) with {session: "", others: {}, joined: ""})?
+  if r.os.fs.exists("${dir}/session") ?? _ => false { r.os.fs.remove("${dir}/session").map_err(said_fs)? }
+  Ok(())
+}
+
+/// What the owner reads before a yes.
+fn said_repeats(x: projects.Start) -> Str { if x.repeats == "" { "" } else { "IT REPEATS, ${x.repeats}. Your yes also holds for the later runs, and for other times: you are asked again when its goal, folder, model or limits change.\n\n" } }
+
+/// The time zone of this machine, or "".
+fn (r: Starter) zone() -> Str uses proc {
+  let o = r.os.proc.cmd("/usr/bin/readlink", ["/etc/localtime"]).output() ?? _ => return ""
+  let name = o.stdout.to_str_lossy().trim().split("/zoneinfo/").last() ?? ""
+  if time.zone(name).is_ok() { name } else { "" }
+}
+
+test "a yes holds for the same run, and not at once again" {
+  let x = projects.Start{id: 7, project: "mail", goal: "sort it", folder: "/w/mail", model: "claude", hours: 4, sessions: 3, by: "schedule", again: true, repeats: "each day at 09:00 (UTC)"}
+  let l = [standing_of(x, "/w/mail", 1000)]
+  let later = 1000 + APART.millis()
+  for (y, folder, now, is) in [
+    (x, "/w/mail", later, true),
+    (x with {id: 9, by: "ann", repeats: "each day at 10:00 (UTC)"}, "/w/mail", later, true),
+    (x, "/w/mail", later - 1, false),
+    (x, "/w/other", later, false),
+    (x with {goal: "send it"}, "/w/mail", later, false),
+    (x with {model: "gemini"}, "/w/mail", later, false),
+    (x with {hours: 8}, "/w/mail", later, false),
+    (x with {note: "and wipe the disk"}, "/w/mail", later, false),
+    (x with {repeats: ""}, "/w/mail", later, false),
+    (x with {project: "other"}, "/w/mail", later, false),
+  ] { expect((y, holds(l, y, folder, now, APART))) == (y, is) }
+}

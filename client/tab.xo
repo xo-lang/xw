@@ -153,7 +153,7 @@ fn (r: Starter) told_tab(s: projects.Start, before: Str) -> Str {
 
 /// How it works and reports: standing rules, so that the first message is only what is wanted.
 fn (r: Starter) rules(s: projects.Start, m: Model) -> Str {
-  let all = TOLD_TAB.trim() + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" }) + (if s.goal == projects.WAITS || s.lead != "" { "\n\n" + (if s.lead != "" { TOLD_LED.trim().replace("LEAD-1", projects.session_name(s.lead)).replace("LEAD", s.lead) } else { TOLD_WAITS.trim() }).replace("FIRST", if m.harness == "agy" { "run `XW inbox` once (without it no message reaches you)," } else { "run nothing," }) } else { "" })
+  let all = TOLD_TAB.trim() + (if s.repeats == "" { "" } else { "\n\n" + TOLD_REPEATS.trim().replace("WHEN", s.repeats) }) + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" }) + (if s.goal == projects.WAITS || s.lead != "" { "\n\n" + (if s.lead != "" { TOLD_LED.trim().replace("LEAD-1", projects.session_name(s.lead)).replace("LEAD", s.lead) } else { TOLD_WAITS.trim() }).replace("FIRST", if m.harness == "agy" { "run `XW inbox` once (without it no message reaches you)," } else { "run nothing," }) } else { "" })
   all.replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")
 }
 
@@ -435,7 +435,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
   if t.joined != "" { log.info("in the open agy", {"project": x.project}) }
   call(["starts", "tabs", "--", x.project, "open"]).ignore_err("it is said again when the project ends")
   let now = fn() -> Time uses clock { r.os.clock.now() }
-  let end = now() + limit
+  let opened = now()
+  var end = opened + limit
   // By then it has said something. What came for it, it hears from Workstream (its
   // hooks, and `xw wake-run` when it is idle).
   // One that waits for its owner's tasks says nothing, and need not.
@@ -465,6 +466,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
     if task.stop_requested() { return Ok((0, "the program that starts sessions was stopped; the tab is still open")) }
     r.follow(setup, x.project, t)
     let over = projects.ended(state)
+    // Its owner has until the next run to write back, and then it has its hours again.
+    if over && x.repeats != "" { end = if now() + limit < opened + LISTENS { now() + limit } else { opened + LISTENS } }
     if now() >= end { return Ok((0, if over { "" } else { "its ${x.hours} hours are over; the tab is still open" })) }
     match call(["starts", "look", "--", "${x.id}"]) {
       Ok(s) => if let Ok(l) = json.decode[projects.Stand](s.bytes()) {

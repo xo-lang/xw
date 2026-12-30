@@ -134,6 +134,8 @@ const MAX_GOAL = 2000
 /// A headline is read aloud.
 const MAX_HEADLINE = 200
 const MAX_MORE = 1000
+/// What a session says beside its headline, such as a whole rundown.
+const MAX_DETAILS = 6000
 const MAX_WORKERS = 20
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
@@ -207,7 +209,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS), ("00008_machines.sql", MACHINES), ("00009_windows.sql", WINDOWS), ("00010_answers.sql", ANSWERS)])?
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS), ("00008_machines.sql", MACHINES), ("00009_windows.sql", WINDOWS), ("00010_answers.sql", ANSWERS), ("00011_repeats.sql", REPEATS)])?
       let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({}), kept: Mutex.new({})}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -273,6 +275,9 @@ fn project_command() -> cli.Command {
     cli.str_flag("machine", "the machine that starts it (xw project-run); not needed when only one has the model"),
     cli.int_flag("hours", "how long its sessions may work in all (${HOURS})"),
     cli.int_flag("sessions", "how many there may be, one after another (${SESSIONS})"),
+    cli.str_flag("at", "it repeats: each day at these times, with commas (09:00,21:00), a new session does one run of it, and its owner approves only the first; \"-\" ends that", value: "times"),
+    cli.str_flag("zone", "the time zone of --at, like America/New_York; that of its machine when left out"),
+    cli.str_flag("pause", "no run starts until this day (2027-01-05), or \"on\" until you say otherwise; \"-\" ends the pause", value: "until"),
     cli.int_flag("wait-hours", "how long it may wait for others before it needs the owner (${WAIT_HOURS})"),
   ]
   cli.command("project", "work with a goal and an end, done by one session or by a lead with workers", commands: [
@@ -280,7 +285,7 @@ fn project_command() -> cli.Command {
     cli.command("show", "one project with its reports", args: [name], flags: [cli.bool_flag("json", "as JSON")]),
     cli.command("add", "plan a project (leads, the assistant)", args: [name, cli.rest("goal", "what is true when it is done")], flags: [cli.bool_flag("waits", "without a goal: its session opens, does nothing, and the owner gives it the tasks there themselves")] + flags),
     cli.command("set", "change a project (leads, the assistant); \"-\" empties --lead, --workers and --after", args: [name], flags: [cli.str_flag("goal", "another goal")] + flags),
-    cli.command("start", "start a planned project, or let a blocked one go on, or one that a machine did and is done (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")], flags: [cli.int_flag("wait", "answer when its session has said something, or after this many seconds (at most ${MAX_WAIT})")]),
+    cli.command("start", "start a planned project, or let a blocked one go on, or one that a machine did and is done; one that repeats does a run now (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")], flags: [cli.int_flag("wait", "answer when its session has said something, or after this many seconds (at most ${MAX_WAIT})")]),
     cli.command("wait", "answer when a project is done, blocked or cancelled", args: [name], flags: [cli.int_flag("seconds", "or after this long (at most ${MAX_WAIT})", default: MAX_WAIT)]),
     cli.command("look", "what its session is doing right now: its last steps and its screen, from the machine it is on (leads, the assistant)", args: [name]),
     cli.command("cancel", "end it without reaching its goal (leads, the assistant)", args: [name, cli.rest("why", "why", min: 1)]),
@@ -293,14 +298,14 @@ fn project_command() -> cli.Command {
 
 fn report_command() -> cli.Command {
   cli.command("report", "say how a project stands, when you run it", args: [cli.arg("project", "its name"), cli.arg("state", "underway, waiting, blocked (on the owner) or done"), cli.rest("headline", "one sentence that can be read aloud", min: 1)], flags: [
-    cli.str_flag("more", "details, up to ${MAX_MORE} bytes"),
+    cli.str_flag("more", "details, up to ${MAX_DETAILS} bytes; Markdown shows as such on the owner's phone"),
     cli.str_flag("on-project", "the project it waits for"),
     cli.str_flag("on-agent", "the agent it waits for"),
     cli.int_flag("ask", "the open question it is blocked on (xw ask)"),
   ])
 }
 
-const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, coalesce((SELECT note FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start_note, coalesce((SELECT runs FROM projects_starts WHERE project = p.id AND runs <> '' ORDER BY id DESC LIMIT 1), CASE WHEN p.tabs <> '' THEN 'tab' ELSE '' END) AS runs, coalesce((SELECT model FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS has, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS part_of, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
+const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, coalesce((SELECT note FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start_note, coalesce((SELECT runs FROM projects_starts WHERE project = p.id AND runs <> '' ORDER BY id DESC LIMIT 1), CASE WHEN p.tabs <> '' THEN 'tab' ELSE '' END) AS runs, coalesce((SELECT model FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS has, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS part_of, p.by, p.at, p.zone, p.paused_ms, p.slot_ms, p.asked, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
 /// What needs the owner first.
 const ORDER = "ORDER BY CASE p.state WHEN 'blocked' THEN 0 WHEN 'underway' THEN 1 WHEN 'waiting' THEN 2 WHEN 'planned' THEN 3 ELSE 4 END, p.id"
 
@@ -331,6 +336,11 @@ fn read_all(rows: List[sql.Row]) -> List[Project] ! Str {
       has: r.str("has").map_err(db_err)?,
       part_of: r.str("part_of").map_err(db_err)?,
       by: r.str("by").map_err(db_err)?,
+      at: r.json[List[Str]]("at").map_err(db_err)?,
+      zone: r.str("zone").map_err(db_err)?,
+      paused_ms: r.int("paused_ms").map_err(db_err)?,
+      slot_ms: r.int("slot_ms").map_err(db_err)?,
+      asked: r.int("asked").map_err(db_err)? != 0,
       tabs: r.str("tabs").map_err(db_err)?,
       tabs_note: r.str("tabs_note").map_err(db_err)?,
       report: r.int("report").map_err(db_err)?,
@@ -458,7 +468,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   let name = c.args.arg("name")
   if c.sub == "show" {
     let x = p.get(name)?
-    let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who || (c.project != "" && same_team(p.get(c.project)?, x))) { [] } else { p.talk(x)? }
+    let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who || (c.project != "" && same_team(p.get(c.project)?, x))) { [] } else { p.talk(x)?.indexed().filter(fn(e) { e.0 < 10 }).map(fn(e) { e.1 }).map(fn(w) { w with {text: commands.clip(w.text, 1500)} }) }
     let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { if w.by == "" { "not delivered yet: it reads it after the step it is in" } else { "not read yet" } } else if w.state == "delivered" { "delivered, no sign yet that it was read" } else if w.state == "read" && w.by == "" { "read, not answered yet" } else { w.state }})\n" })
     return Ok(p.show(x, now, c.args.bool("json"))? + (if said.is_empty() { "" } else { "messages, newest first:\n${said.join("")}" }))
   }
@@ -481,14 +491,14 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
         if !tx.query("SELECT 1 FROM projects WHERE name = ?", [sql.str(name)]).map_err(db_err)?.is_empty() { return Err("there is a project '${name}' already") }
         let _ = tx.exec("INSERT INTO projects (name, goal, folder, state, since_ms, lead, workers, wait_hours, hours, sessions, by, created_ms) VALUES (?1, ?2, '', 'planned', ?3, '', '[]', ?4, ?6, ?7, ?5, ?3)", [sql.str(name), sql.str(goal), sql.int(now), sql.int(WAIT_HOURS), sql.str(c.who), sql.int(HOURS), sql.int(SESSIONS)]).map_err(db_err)?
-        change(tx, c)
+        change(tx, now, c)
       })?
       let x = p.get(name)?
       if x.model != "" { return Ok("${x.line(now)}\nin ${x.folder} on ${x.machine}, with ${x.model}\n") }
     }
     "set" => {
       let was = p.get(name)?
-      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { change(tx, c) })?
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { change(tx, now, c) })?
       let model = p.get(name)?.model
       if model != "" && model != was.model && was.start == "running" { return p.changed(was, model) }
     }
@@ -498,6 +508,10 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
       // One that a machine did can go on after it was done, with a new approval.
       let again = x.state == "done" && x.model != ""
       if x.state != "planned" && x.state != "blocked" && !again { return Err("${name} is ${x.state}${if ended(x.state) { ": ${more_work(x)}" } else { "" }}") }
+      if !x.at.is_empty() && note.trim() == "" && (again || (x.state == "blocked" && x.start != "running")) {
+        p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { ask_run(tx, locked(tx, name)?) })?
+        return Ok("${name} starts a run in a moment\n")
+      }
       if again && note.trim() == "" { return Err("${name} is done: say what is wanted now") }
       // Closed, and the machine has not said yet that its session is over.
       if again && (x.tabs == "closing" || (x.tabs == "closed" && x.start == "running")) { return Err("the tabs of ${name} are being closed: start it again in a moment") }
@@ -562,11 +576,16 @@ struct Written {
 /// What was written to whoever runs it, and back.
 fn (p: Projects[fx]) talk(x: Project) -> List[Word] ! Str uses (sync, fx) { p.words(x.name) }
 
+/// The newest ones whole, and the start of older ones: the phone gets them again and again.
+fn shorter(l: List[Word]) -> List[Word] { l.indexed().map(fn(e) { if e.0 < WHOLE { e.1 } else { e.1 with {text: commands.clip(e.1.text, 600)} } }) }
+
+const WHOLE = 8
+
 /// What was written about it, the newest first.
 fn (p: Projects[fx]) words(about: Str) -> List[Word] ! Str uses (sync, fx) {
   if !p.ctx.has_service("messages:about") { return Ok([]) }
   let l = json.from_value[List[Written]](p.ctx.call_service("messages:about", ambient.jobj([("project", ambient.jstr(about))]))?).map_err(fn(e) { "messages:about: ${e}" })?
-  Ok(l.map(fn(w) { Word{at_ms: w.at_ms, by: if w.of_owner && w.sender != OURSELVES { "" } else { w.sender }, text: commands.clip(w.body, if w.about.starts_with("team:") { 1500 } else { 600 }), state: if w.of_owner && w.answered { "answered" } else if w.read_ms.is_some() || w.seen_ms.is_some() { "read" } else if w.delivered_ms.is_some() { "delivered" } else { "new" }} }))
+  Ok(l.map(fn(w) { Word{at_ms: w.at_ms, by: if w.of_owner && w.sender != OURSELVES { "" } else { w.sender }, text: w.body, state: if w.of_owner && w.answered { "answered" } else if w.read_ms.is_some() || w.seen_ms.is_some() { "read" } else if w.delivered_ms.is_some() { "delivered" } else { "new" }} }))
 }
 
 /// How the project stands once `until` holds, or after `seconds`.
@@ -645,11 +664,12 @@ fn (p: Projects[fx]) reach(name: Str) -> (Str, Str, Str) ! Str uses (net.dial, f
 }
 
 /// Sets what the flags say and leaves the rest.
-fn change(tx: sql.Tx[fs], c: commands.Call) -> () ! Str uses (net.dial, fs) {
+fn change(tx: sql.Tx[fs], now: Int, c: commands.Call) -> () ! Str uses (net.dial, fs) {
   let a = c.args
   let x = locked(tx, a.arg("name"))?
   // Another model for one that is done is for what comes next.
-  if ended(x.state) && !(x.state == "done" && x.model != "" && a.str("model") != "" && a.str("model") != "-") { return Err("${x.name} is ${x.state}: more work is a new project") }
+  let repeats = !x.at.is_empty() || a.str("at") != ""
+  if ended(x.state) && !(x.state == "done" && x.model != "" && (repeats || (a.str("model") != "" && a.str("model") != "-"))) { return Err("${x.name} is ${x.state}: more work is a new project") }
   let set = fn(col: Str, v: sql.SqlValue) -> () ! Str uses (net.dial, fs) {
     let _ = tx.exec("UPDATE projects SET ${col} = ? WHERE id = ?", [v, sql.int(x.id)]).map_err(db_err)?
     Ok(())
@@ -676,6 +696,7 @@ fn change(tx: sql.Tx[fs], c: commands.Call) -> () ! Str uses (net.dial, fs) {
   }
   set("model", sql.str(model))?
   set("machine", sql.str(machine))?
+  repeat(tx, now, locked(tx, x.name)?, a.str("at"), a.str("zone"), a.str("pause"))?
   for (flag, most) in [("hours", 72), ("sessions", 20)] {
     if let Some(n) = a.int_opt(flag) {
       if n < 1 || n > most { return Err("--${flag} is 1 to ${most}") }
@@ -717,7 +738,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) report(c: commands.Call) -> Str
   if !["underway", "waiting", "blocked", "done"].contains(state) { return Err("a report says underway, waiting, blocked or done, not '${state}'") }
   let headline = sentence(a.rest("headline").join(" "), "headline", MAX_HEADLINE)?
   let more = a.str("more").trim()
-  if more.len() > MAX_MORE { return Err("--more is ${more.len()} bytes; the most is ${MAX_MORE}") }
+  if more.len() > MAX_DETAILS { return Err("--more is ${more.len()} bytes; the most is ${MAX_DETAILS}") }
   let (on_project, on_agent) = (a.str("on-project"), a.str("on-agent"))
   if state == "waiting" {
     if (on_project == "") == (on_agent == "") { return Err("say what it waits for: --on-project NAME or --on-agent NAME (when it is the owner, it is blocked)") }
@@ -789,7 +810,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) show(x: Project, now: Int, as_j
     l.push(Said{id: r.int("id").map_err(db_err)?, at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, state: r.str("state").map_err(db_err)?, headline: r.str("headline").map_err(db_err)?, more: r.str("more").map_err(db_err)?})
   }
   if as_json { return Ok(json.encode(Whole{project: x, reports: l}).to_str_lossy() + "\n") }
-  var out = "${x.line(now)}\n  goal: ${x.goal}\n  ${x.people()}${if x.folder == "" { "" } else { "\n  folder: ${x.folder}" }}\n  may wait ${x.wait_hours}h, planned by ${x.by}\n"
+  var out = "${x.line(now)}\n  goal: ${x.goal}\n  ${x.people()}${if x.folder == "" { "" } else { "\n  folder: ${x.folder}" }}\n${if x.at.is_empty() { "" } else { "  ${x.repeats(now)}\n" }}  may wait ${x.wait_hours}h, planned by ${x.by}\n"
   if p.ctx.has_service("tasks:queue") {
     let ts = json.from_value[List[TaskLine]](p.ctx.call_service("tasks:queue", ambient.jobj([]))?) ?? e => return Err("tasks:queue: ${e}")
     for t in ts.filter(fn(t) { t.project == x.name }) { out = "${out}  task #${t.id} [${t.state}] ${t.agent}: ${t.title}\n" }
@@ -799,8 +820,8 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) show(x: Project, now: Int, as_j
     out = "${out}  newest start, on ${r.str("machine").map_err(db_err)?}: ${r.str("state").map_err(db_err)?}${if note == "" { "" } else { " (${note})" }}, up to ${x.sessions} sessions and ${x.hours}h${if x.runs == "tab" { ", in a tab" } else if x.runs == "" { "" } else { ", in the background" }}\n"
   }
   if x.tabs != "" { out = "${out}  tabs on ${x.machine}: ${x.tabs}${if x.tabs_note == "" { "" } else { " (${x.tabs_note})" }}\n" }
-  for r in l {
-    out = "${out}  ${commands.ago((now - r.at_ms).max(0))} ago ${if r.by == "" { "Workstream" } else { r.by }}: ${r.state}: ${r.headline}${if r.more == "" { "" } else { "\n    ${commands.indent(r.more)}" }}\n"
+  for (i, r) in l.indexed() {
+    out = "${out}  ${commands.ago((now - r.at_ms).max(0))} ago ${if r.by == "" { "Workstream" } else { r.by }}: ${r.state}: ${r.headline}${if r.more == "" { "" } else { "\n    ${commands.indent(commands.clip(r.more, if i < 3 { MAX_DETAILS } else { 300 }))}" }}\n"
   }
   Ok(out)
 }
@@ -830,7 +851,7 @@ fn (p: Projects[fx]) brief(who: Str) -> Str ! Str uses (net.dial, fs, clock, syn
   let l = p.open()?
   let over = read_all(p.store.query("${SELECT} WHERE p.state IN ('done', 'cancelled') AND p.part_of IS NULL AND p.since_ms >= ? ORDER BY p.since_ms DESC, r.id DESC", [sql.int(since)])?)?
   // Not in every brief: it would be a nag.
-  let offers = read_all(p.store.query("${SELECT} WHERE p.part_of IS NULL AND p.state IN ('done', 'cancelled') AND p.tabs = 'open' AND (?1 - p.tabs_told_ms > ${DAY_MS} OR ?1 - p.tabs_told_ms <= ${SAME_BRIEF_MS}) ORDER BY p.id", [sql.int(now)])?)?
+  let offers = read_all(p.store.query("${SELECT} WHERE p.part_of IS NULL AND p.state IN ('done', 'cancelled') AND p.tabs = 'open' AND p.at = '[]' AND (?1 - p.tabs_told_ms > ${DAY_MS} OR ?1 - p.tabs_told_ms <= ${SAME_BRIEF_MS}) ORDER BY p.id", [sql.int(now)])?)?
   if !offers.is_empty() {
     p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
       let _ = tx.exec("UPDATE projects SET tabs_told_ms = ?1 WHERE state IN ('done', 'cancelled') AND tabs = 'open' AND ?1 - tabs_told_ms > ${DAY_MS}", [sql.int(now)]).map_err(db_err)?
