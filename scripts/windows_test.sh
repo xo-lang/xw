@@ -68,9 +68,9 @@ python3 "$t/agy.py" 2> "$t/agy.err" & P+=($!)
 
 # The owner: says what $t/say has, and their phone shows and sends.
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/asks"; while [ ! -e "%s/say" ]; do sleep 0.05; done; exit "$(cat "%s/say")"\n' "$t" "$t" "$t" "$t" > "$t/bin/ask"
-printf '#!/bin/sh\ncat > "%s/shown.new"; mv "%s/shown.new" "%s/shown"; cat "%s/answers" 2>/dev/null || echo "{}"\n' "$t" "$t" "$t" "$t" > "$t/bin/show"; chmod +x "$t"/bin/*
+printf '#!/bin/sh\ncat > "%s/shown.new"; mv "%s/shown.new" "%s/shown"; cat "%s/answers" 2>/dev/null || echo "{}"\n' "$t" "$t" "$t" "$t" > "$t/bin/show"; printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/bin/tell"; : > "$t/told"; chmod +x "$t"/bin/*
 cat > "$HOME/.config/xw/projects.json" <<J
-{"folders":["$HOME/space/"],"new_in":["$HOME/space"],"xw":"$xw","approve":["$t/bin/ask"],"connect":["$t/bin/ask"],"show":["$t/bin/show"],"models":{"claude":{"run":["/bin/true"]}}}
+{"folders":["$HOME/space/"],"new_in":["$HOME/space"],"xw":"$xw","approve":["$t/bin/ask"],"connect":["$t/bin/ask"],"show":["$t/bin/show"],"notify":["$t/bin/tell"],"models":{"claude":{"run":["/bin/true"]}}}
 J
 for _ in $(seq 100); do curl -fs "$XW_SERVER/healthz" > /dev/null && break; sleep 0.05; done
 start() { "$xw" --as mac project-run --beat 100ms 2>> "$t/run.log" & run=$!; P+=($run); }
@@ -97,6 +97,7 @@ print(p.get("held"),p.get("hears"),[(w["by"],w["text"],w["state"]) for w in p.ge
 wait_for "it was read" "state my-shop-bugs | grep -q \"times 3?', 'read'\""; wait_for "at work" "phone window list | grep -q 'my-shop-bugs.*at work'"; phone window show my-shop-bugs > "$t/show"; for w in 'at work' 'read, not answered yet' 'an earlier private word' 'used Bash: ls'; do grep -q "$w" "$t/show" || fail "a look lacks: $w"; done
 rm "$t/busy"; wait_for "its answer" "state my-shop-bugs | grep -q \"'my-shop-bugs', 'It is 51. API_TOKEN=\\[hidden\\]'.*times 3?', 'answered'\""
 phone inbox | grep -q 'from my-shop-bugs: It is 51' || fail "the assistant does not hear the answer"; [ "$(grep -c 'What is 17' "$t/Shop bugs.heard")" -eq 1 ] || fail "it was told twice"
+wait_for "its owner is notified" "grep -q '\"project\":\"my-shop-bugs\",\"state\":\"answered\"' '$t/told'"; sleep 0.5; [ "$(grep -c answered "$t/told")" -eq 1 ] && ! grep -q 51 "$t/told" || fail "notified twice, or of what it said"
 
 # From the phone, once, and only to a connected one.
 echo '{"answers":[{"id":"00112233445566aa","project":"my-shop-bugs","report":0,"text":"from my phone"},{"id":"00112233445566bb","project":"my-private-notes","report":0,"text":"no way"}]}' > "$t/answers"

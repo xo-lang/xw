@@ -44,7 +44,7 @@ fn starts_command() -> cli.Command {
     cli.command("seen", "what a session does and shows, for whoever asked", args: [cli.arg("project", "its name"), cli.rest("text", "what was seen", min: 1)]),
     cli.command("closing", "the projects whose tabs this machine shall close, as JSON"),
     cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")], flags: [cli.bool_flag("kept", "they could not be closed, as the owner wants")]),
-    cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
+    cli.command("notices", "what the owner is to be notified of by this machine, as JSON", flags: [cli.bool_flag("answers", "also that a session answered them")]),
     cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
     cli.command("answer", "what the owner answered on their phone to a blocked project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the answer", min: 1)], flags: [cli.int_flag("report", "the report they answered", required: true)]),
     cli.command("tell", "what the owner wrote on their phone to a project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true), cli.bool_flag("now", "stop the step its session is in for it")]),
@@ -54,7 +54,7 @@ fn starts_command() -> cli.Command {
     cli.command("runs", "its session has this model now", args: [id, cli.arg("model", "its name")]),
     cli.command("keep", "its session keeps this model, as the other cannot be had", args: [id, cli.arg("model", "its name"), cli.rest("why", "why", min: 1)]),
     cli.command("leave", "its session is over, for the project goes on with another program, when its owner approves that", args: [id]),
-    cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
+    cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")], flags: [cli.bool_flag("answer", "it was an answer")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
   ] + window_starts())
@@ -95,6 +95,8 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     for x in read_all(p.store.query("${SELECT} WHERE p.machine IN ('', ?) AND p.since_ms > p.noticed_ms AND (p.part_of IS NULL OR p.state = 'blocked') AND (p.state IN ('blocked', 'done') OR (p.state = 'underway' AND p.model <> '' AND p.noticed_ms = 0)) ORDER BY p.since_ms", [sql.str(c.who)])?)? {
       if x.state != "underway" || x.said_by == x.runner() { l.push(Notice{project: x.name, state: x.state, since_ms: x.since_ms}) }
     }
+    // Last, so that a phone that knows no answers still gets the others.
+    if c.args.bool("answers") { l = l + p.answers_for(c.who)? }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }
   if c.sub == "all" {
@@ -127,6 +129,11 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       let _ = tx.exec("UPDATE projects SET model = ? WHERE id = ?", [sql.str(model), sql.int(x.id)]).map_err(db_err)?
       Ok("noted\n")
     }).map_err(fn(e) { "answer: ${e}" })
+  }
+  if c.sub == "noticed" && c.args.bool("answer") {
+    let id = Int.parse(c.args.arg("since")) ?? return Err("'${c.args.arg("since")}' is not a message number")
+    p.answers_until(c.who, id)?
+    return Ok("noted\n")
   }
   if c.sub == "noticed" {
     let since = Int.parse(c.args.arg("since")) ?? return Err("'${c.args.arg("since")}' is not a since_ms")
@@ -301,6 +308,45 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       Ok("noted\n")
     }
   }
+}
+
+struct Answer {
+  id: Int
+  project: Str
+} derive Json
+
+struct Answered {
+  last: Int
+  answers: List[Answer]
+} derive Json
+
+fn (p: Projects[fx]) answers_until(machine: Str, id: Int) -> () ! Str uses (net.dial, fs, clock, sync) {
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let _ = tx.exec("INSERT INTO projects_answers (machine, message) VALUES (?1, ?2) ON CONFLICT (machine) DO UPDATE SET message = max(message, ?2)", [sql.str(machine), sql.int(id)]).map_err(db_err)?
+    Ok(())
+  })
+}
+
+/// The newest answer of each session of `machine` that its owner was not notified of, the oldest first.
+fn (p: Projects[fx]) answers_for(machine: Str) -> List[Notice] ! Str uses (sync, net.dial, fs, clock, fx) {
+  if !p.ctx.has_service("messages:answers") { return Ok([]) }
+  let after = p.store.query("SELECT message FROM projects_answers WHERE machine = ?", [sql.str(machine)])?.first().and_then(fn(r) { r.int("message").ok() })
+  let got = json.from_value[Answered](p.ctx.call_service("messages:answers", ambient.jobj([("after", ambient.jint(after ?? -1))]))?).map_err(fn(e) { "messages:answers: ${e}" })?
+  if after.is_none() {
+    // What was answered before is no news.
+    p.answers_until(machine, got.last)?
+    return Ok([])
+  }
+  var l: List[Notice] = []
+  for (i, a) in got.answers.indexed() {
+    if got.answers[i + 1..].any(fn(b) { b.project == a.project }) { continue }
+    let (name, on) = match a.project.cut_prefix(ABOUT_WINDOW) {
+      Some(w) => (w, p.window(w).map(fn(x) { x.machine }) ?? _ => "")
+      None => (a.project, p.get(a.project).map(fn(x) { x.machine }) ?? _ => "")
+    }
+    if on == machine { l.push(Notice{project: name, state: "answered", since_ms: a.id}) }
+  }
+  Ok(l)
 }
 
 /// The open question that it is blocked on.

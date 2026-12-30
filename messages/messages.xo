@@ -105,6 +105,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str"), ("keys", "list")])},
+        ambient.ServiceContract{name: "messages:answers", input: ambient.Shape.Fields(fields: [("after", "int")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "panel:messages", input: ambient.Shape.Fields(fields: [("who", "str"), ("id", "str")])},
@@ -180,6 +181,13 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
           Ok(r.first().and_then(fn(x) { x.str("sender").ok() }) ?? "")
         })?
         Ok(ambient.jobj([("from", ambient.jstr(from))]))
+      })
+      // What sessions answered to the owner's own words since message `after`, the oldest first; without one, only which was the last.
+      let _ = ctx.provide_fn("messages:answers", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let after = ambient.get_int(v, "after", -1)
+        if after < 0 { return Ok(ambient.jobj([("last", ambient.jint(m.store.query("SELECT coalesce(max(id), 0) AS n FROM messages", [])?.first().and_then(fn(r) { r.int("n").ok() }) ?? 0)), ("answers", ambient.jlist([]))])) }
+        let l = read_all(m.store.query("SELECT ${COLS} FROM messages WHERE id > ? AND about LIKE 'reply:%' AND EXISTS (SELECT 1 FROM messages o WHERE o.thread = messages.thread AND o.id < messages.id AND o.of_owner AND o.sender = messages.recipient AND o.recipient = messages.sender AND o.sender <> 'workstream') ORDER BY id", [sql.int(after)])?)?
+        Ok(ambient.jobj([("last", ambient.jint(l.last().map(fn(x) { x.id }) ?? after)), ("answers", ambient.jlist(l.map(fn(x) { ambient.jobj([("id", ambient.jint(x.id)), ("project", ambient.jstr(x.about.trim_prefix("reply:")))]) })))]))
       })
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {

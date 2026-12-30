@@ -84,6 +84,12 @@ ALTER TABLE projects ADD COLUMN noticed_ms INTEGER NOT NULL DEFAULT 0;
 UPDATE projects SET noticed_ms = since_ms WHERE state <> 'planned';
 """
 
+const ANSWERS = """
+-- +goose Up
+-- Until which message the owner was notified, by each machine, that a session answered them.
+CREATE TABLE projects_answers (machine TEXT PRIMARY KEY, message INTEGER NOT NULL);
+"""
+
 const AGAIN = """
 -- +goose Up
 -- What the owner wants of it, when it had been worked on before.
@@ -192,6 +198,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])}, ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:send", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("body", "str")])},
         ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str"), ("keys", "list")])},
+        ambient.ServiceContract{name: "messages:answers", input: ambient.Shape.Fields(fields: [("after", "int")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},
@@ -200,7 +207,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS), ("00008_machines.sql", MACHINES), ("00009_windows.sql", WINDOWS)])?
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS), ("00008_machines.sql", MACHINES), ("00009_windows.sql", WINDOWS), ("00010_answers.sql", ANSWERS)])?
       let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({}), kept: Mutex.new({})}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {

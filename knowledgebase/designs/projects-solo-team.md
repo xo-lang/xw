@@ -125,7 +125,7 @@ done     -> underway, when a machine did it and its owner wants more
   word: the project is blocked, so its owner hears of it. Agents it started count as work.
 - The owner is notified when a session began to work, and when a project is blocked or
   done: once for each state, by the project's machine, or by any for one without a machine
-  (`notify` in `projects.json`: a program that gets `{project, state, since_ms}`).
+  (`notify` in `projects.json`: a program that gets `{project, state, since_ms}`; the state is `answered` when a session wrote back to the owner's own words, which counts for the newest answer of each).
 - The owner's phone can show how all projects stand and what was said of them: `show` in
   `projects.json` is a program that gets `{projects: [...]}` (`xw starts all`) when it
   changes and once a minute.

@@ -282,7 +282,7 @@ wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phon
 wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"answered\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
 grep -q '"used":\[{"model":"Opus 5.6","helper":false,"replies":1,"written":1200,"read":2000003,"cached":2000000}\]' "$t/shown" || fail "its model and tokens, for the phone"
 me=$HOME/.local/state/xw/tabs/good/xw; ! "$me" msg reply 99 hi 2> /dev/null && ! "$me" msg send phone hi 2> /dev/null || fail "it writes to anyone"; ! "$xw" --as mac project show good | grep -q 'the owner: and round' || fail "anyone reads the conversation"
-wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
+wait_for "notified of an answer" "grep -q '\"project\":\"good\",\"state\":\"answered\"' '$t/told'"; wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
 # The owner's phone gets how all stand, and what was said.
 stands() { python3 -I -c 'import json,sys; p={x["name"]: x for x in json.load(open(sys.argv[1]))["projects"]}; g=p["good"]; assert p["early"]["state"]=="cancelled" and g["state"]=="done" and g["goal"]=="goal of good" and g["reports"][0]["headline"].startswith("heard:") and any(r["headline"]=="make it blue" for r in g["reports"]) and g["reports"][0]["at_ms"]>=g["reports"][-1]["at_ms"]' "$t/shown" 2> /dev/null; }
 wait_for "how projects stand, for the phone" stands

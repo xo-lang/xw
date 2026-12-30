@@ -66,7 +66,7 @@ new() { local n=$1; shift; phone project add "$n" --model strong --machine mac -
 
 # Without a yes nothing starts, and it is asked again.
 new good; wait_for "a second question" '[ "$(wc -l < "$t/count")" -ge 2 ]'; is 'good: planned, its start waits' || fail "started without an answer"; wait_for "why nobody was asked" "is 'good: .*could not be asked (the approver ended with 1)'"
-"$xw" --as mac starts all | grep -q '"held":"[^"]*ended with 1' || fail "why, on the phone"; [ ! -e "$app/told" ] || fail "a session without a yes"
+wait_for "why, on the phone" "\"$xw\" --as mac starts all | grep -q '\"held\":\"[^\"]*ended with 1'"; [ ! -e "$app/told" ] || fail "a session without a yes"
 python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); s=q["start"]; assert (s["project"],s["goal"],s["by"],s["hours"],s["sessions"],q["folder"])==("good","goal of good","phone",4,3,sys.argv[2]); assert "goal of good" in q["text"] and "xw report" in q["text"] and "model" in q["program"]' "$t/asked" "$app" || fail "what the owner was told"
 echo 0 > "$t/say"; wait_for "a good session" "is 'good: done .*it is made'"
 phone project show good | grep -q 'in the background' && "$xw" --as mac starts all | grep -q '"runs":"background","held":""' || fail "how it ran"

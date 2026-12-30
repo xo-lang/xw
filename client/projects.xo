@@ -292,10 +292,10 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
 
 /// Notifies the owner of what is new. What fails is told later, as it is then.
 fn (r: Starter) tell[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (proc, e) {
-  for n in json.decode[List[projects.Notice]](call(["starts", "notices"])?.bytes()) ?? e => return Err("${e}") {
+  for n in json.decode[List[projects.Notice]]((call(["starts", "notices", "--answers"]) ?? _ => call(["starts", "notices"])?).bytes()) ?? e => return Err("${e}") {
     let o = r.os.proc.cmd(setup.notify[0], setup.notify[1..]).stdin(json.encode(n)).output() ?? e => return Err("${e}")
     if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
-    let _ = call(["starts", "noticed", "--", n.project, "${n.since_ms}"])?
+    let _ = call(["starts", "noticed"] + (if n.state == "answered" { ["--answer"] } else { [] }) + ["--", n.project, "${n.since_ms}"])?
   }
   Ok(())
 }

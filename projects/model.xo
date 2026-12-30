@@ -132,10 +132,11 @@ pub struct Stand {
   pub model: Str = ""
 } derive Json
 
-/// Something that the owner is notified of: that a session began to work, or that its
-/// project is blocked or done.
+/// Something that the owner is notified of: that a session began to work or answered them, or
+/// that its project is blocked or done.
 pub struct Notice {
   pub project: Str
+  /// A state, or answered: then since_ms is the number of the answer.
   pub state: Str
   pub since_ms: Int
 } derive Json
