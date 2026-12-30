@@ -124,7 +124,10 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
         let step = agy_step(os.stdio.read_all() ?? e => return Err("${e}")) ?? return Ok("{}\n")
         let name = named(step.session)
         if name == "" { return Ok("{}\n") }
-        if args.str("tab") != "" && who != "" { keep_conversation(os, home, args.str("tab"), step.session, who).ignore_err("the news matters more") }
+        if args.str("tab") != "" && who != "" {
+          keep_conversation(os, home, args.str("tab"), step.session, who).ignore_err("the news matters more")
+          wait_followed(os, args.str("tab"))
+        }
         let answer = (send.run)(name, step.args())?
         Ok(if answer == "" { "{}\n" } else { answer })
       }

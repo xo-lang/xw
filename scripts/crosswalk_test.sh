@@ -10,7 +10,8 @@ cd "$(dirname "$0")/.."
 xw=$PWD/${1:-bin/xw}
 [ -x /usr/bin/sandbox-exec ] || { echo "ok: crosswalk_test (skipped: project-run needs macOS)"; exit 0; }
 t=$(cd "$(mktemp -d)" && pwd -P); P=(); socks=$(mktemp -d /tmp/xwcw.XXXXXX)
-trap 'kill "${P[@]}" 2>/dev/null || true; sleep 0.3; kill -9 "${P[@]}" 2>/dev/null || true; rm -rf "${t:?}" "${socks:?}"' EXIT
+# The sessions are in process groups of their own, and outlive the pretend Crosswalk.
+trap 'for g in $(cat "$t/cw/groups" 2>/dev/null); do kill -9 -- "-$g" 2>/dev/null || true; done; kill "${P[@]}" 2>/dev/null || true; sleep 0.3; kill -9 "${P[@]}" 2>/dev/null || true; rm -rf "${t:?}" "${socks:?}"' EXIT
 port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
 export HOME="$t/it's home" XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB CLAUDE_CONFIG_DIR || true
 mkdir -p "$HOME/.config/xw/tokens" "$HOME/work/app" "$t/bin"; app=$HOME/work/app
@@ -46,12 +47,13 @@ class H(http.server.BaseHTTPRequestHandler):
             elif p[0] == 'groups': G.pop(p[1]); code = 204
             elif p == ['sessions']:
                 if m == 'POST':
-                    b['id'] = str(uuid.uuid4()); b['p'] = subprocess.Popen(['/bin/sh', '-c', b['command']], cwd=b['work_dir'], stdin=subprocess.PIPE, stdout=open(f"{d}/{b['title']}.screen", 'ab'), stderr=subprocess.STDOUT, start_new_session=True); S[b['id']] = b; out = live(b)
+                    b['id'] = str(uuid.uuid4()); b['p'] = subprocess.Popen(['/bin/sh', '-c', b['command']], cwd=b['work_dir'], stdin=subprocess.PIPE, stdout=open(f"{d}/{b['title']}.screen", 'ab'), stderr=subprocess.STDOUT, start_new_session=True); S[b['id']] = b; open(d + '/groups', 'a').write(f"{b['p'].pid}\n"); out = live(b)
                 else: out = [live(s) for s in S.values()]
             elif p[1] not in S: code, out = 404, {'error': 'not found'}
             elif m == 'DELETE':
                 s = S.pop(p[1]); code = 204
                 if s['p'].poll() is None: os.killpg(s['p'].pid, signal.SIGKILL); s['p'].wait()
+            elif p[2] == 'input': open(f"{d}/{S[p[1]]['title']}.typed", 'a').write(b['text'] + ('\n' if b['enter'] else '')); code = 204
             elif p[2] == 'interrupt': open(d + '/interrupted', 'a').write(S[p[1]]['title'] + '\n'); code = 204
             else: out = {'text': open(f"{d}/{S[p[1]]['title']}.screen").read()[-2000:]}
         self.say(code, out)
@@ -124,7 +126,8 @@ import http.server, json, os, re, subprocess, sys, uuid
 a = sys.argv[1:]; get = lambda f: a[a.index(f) + 1]; home = os.path.expanduser('~/.gemini/antigravity-cli')
 if a[:2] == ['login', '--status']: sys.exit(os.path.exists(t + '/agy.out'))
 json.dump(a, open(t + '/agy.args', 'w')); conf = json.load(open(get('--settings'))); told = get('--prompt-interactive')
-assert '--no-server' in a and '--sandbox' in a and conf['agentMode'] == 'auto' and os.getcwd() == conf['trustedWorkspaces'][0]
+# With this flag the real one forgets what it was told.
+assert '--remote-control' not in a and '--no-server' in a and '--sandbox' in a and conf['agentMode'] == 'auto' and os.getcwd() == conf['trustedWorkspaces'][0]
 name = re.search(r'^The project is (.*)\. Its goal:$', told, re.M)[1]; me = conf['permissions']['allow'][0][8:-1]; assert me + ' report' in told and 'BypassSandbox' in told
 old = '--conversation' in a; id = get('--conversation') if old else str(uuid.uuid4()); assert old != ('--new-project' in a)
 log = f'{home}/brain/{id}/.system_generated/logs'; os.makedirs(log, exist_ok=True); os.makedirs(home + '/conversations', exist_ok=True); open(f'{home}/conversations/{id}.db', 'w')
@@ -226,7 +229,7 @@ sleep 1; ! grep -q '"project":"good"' "$t/told" || fail "told twice that it is d
 
 # Gemini, by agy: the same, with the conversation's id from its hook.
 touch "$t/agy.out"; MODEL=gemini new gem; wait_for "agy signed out" "is 'gem: blocked .*Gemini is signed out.*agy login'"; rm "$t/agy.out"; phone project start gem > /dev/null
-wait_for "a session of agy" "is 'gem: done .*gemini made it'"; d=$HOME/.local/state/xw/tabs/gem; id=$(cat "$d/session"); [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] || fail "which conversation it is"
+wait_for "a session of agy" "is 'gem: done .*gemini made it'"; d=$HOME/.local/state/xw/tabs/gem; id=$(cat "$d/session"); [ "$(cat "$t/cw/gem-1.typed")" = "/remote-control on" ] && [ ! -e "$d/follow" ] || fail "Remote Control of agy, once"; [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] || fail "which conversation it is"
 python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["boxed"] is False and "Gemini, in a Crosswalk tab, NOT in" in q["program"] and "BypassSandbox" in q["text"], q' "$t/asked" || fail "what the owner was told of agy"
 phone project look gem > "$t/look" || fail "a look at agy"; for w in 'was told: make it' 'said: I will make it' 'used run_command: API_TOKEN=\[hidden\] make it' 'exit code 2' 'Gemini 4 Neon high: 1 reply, 50 tokens written, 1k read'; do grep -q -- "$w" "$t/look" || fail "a look at agy lacks: $w"; done; ! grep -q 'abc123\|SECRET OUTPUT' "$t/look" || fail "a look at agy shows too much"
 phone msg send gem "and round" > /dev/null; wait_for "a message to agy" "is 'gem: done .*heard: .*and round'"; wait_for "its answer" "phone project show gem | grep -q 'gem-1: got it'"

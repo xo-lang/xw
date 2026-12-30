@@ -26,7 +26,7 @@ Its own `--model` in `run` picks another one than its owner's default (`agy mode
 
 | | Claude Code | agy (1.6.6, tried 2026-12-30) |
 |---|---|---|
-| Followed from a phone | the Claude app | Antigravity, or its web page (`--remote-control`) |
+| Followed from a phone | the Claude app | Antigravity, or its web page |
 | Signed in | `claude auth status` | `agy login --status` |
 | Commands | as its owner set it | `auto` mode: in agy's own sandbox, without a network; it asks before a risky one runs outside. Only this project's `xw` runs outside without asking |
 | Trust in the folder | asked in the tab, once | given with the approval, which says so |
@@ -39,6 +39,14 @@ Its own `--model` in `run` picks another one than its owner's default (`agy mode
   `~/.gemini/config/projects`. The default project may bring other folders, which the session
   could then write to.
 - `--no-server`, always: agy's server goes on with every interrupted conversation.
+- Remote Control is typed (`/remote-control on`), the only thing that is: started with
+  `--remote-control`, agy forgets what `--prompt-interactive` told it (1.6.6), and the first real
+  project stood still. It is typed while the first hook waits for it (the file `follow`), for at any
+  other time a question for permission could be open, which the Enter would answer with yes.
+- Each session is an instance of its own in Antigravity's list. An `agy` that a person
+  started cannot take in another session; only agy's shared server can (`agy remote-control start`,
+  then `agy --server`). Not used: see the next line, and whether it keeps to the settings of one
+  session was not tried.
 - The session may not write to the tab's folder: hooks run outside the sandbox.
 
 ## What happens
@@ -50,7 +58,7 @@ Its own `--model` in `run` picks another one than its owner's default (`agy mode
    Crosswalk never sees the token. If Crosswalk runs it again (after a restart of the Mac),
    it resumes the conversation.
 4. The session reports with the `xw` in that folder, first of all that it is underway.
-5. Nothing is typed into the tab. Its settings (`settings.json` in that folder, beside its
+5. Nothing is typed into the tab (but for one word to agy, see above). Its settings (`settings.json` in that folder, beside its
    owner's own) make it run `xw hook-run claude` at each step, so it hears answers, notes
    and messages as every agent does, and `xw wake-run` wakes it when it is idle
    ([sessions-and-harnesses.md](sessions-and-harnesses.md)). That service must run on

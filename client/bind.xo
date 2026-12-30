@@ -64,6 +64,24 @@ fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
   os.fs.rename(new, file).map_err(fn(e) { "${e}" })
 }
 
+/// Holds agy at its first step until `project-run` has turned Remote Control on in its tab:
+/// that is typed, and while a hook runs no question can be open that it would answer.
+/// With nobody there it goes on after a while.
+fn wait_followed(os: Os, tab: Str) uses (fs, clock) {
+  if os.fs.exists("${tab}/followed") ?? _ => true { return }
+  os.fs.write("${tab}/followed", b"") ?? _ => return
+  os.fs.write("${tab}/follow", b"") ?? _ => return
+  let end = os.clock.now() + FOLLOW
+  while os.clock.now() < end {
+    if !(os.fs.exists("${tab}/follow") ?? _ => false) { return }
+    os.clock.sleep(100ms)
+  }
+  os.fs.remove("${tab}/follow").ignore_err("it was just done")
+}
+
+/// agy gives its hooks 10 s, and the news needs some of it.
+const FOLLOW = 6s
+
 /// agy chooses the id of a conversation itself: the first hook in a project's tab notes
 /// it there, to go on with it later, and whose it is, so that it can be woken.
 fn keep_conversation(os: Os, home: Str, tab: Str, id: Str, agent: Str) -> () ! Str uses (env, fs) {
