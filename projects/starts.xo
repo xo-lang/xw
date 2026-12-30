@@ -15,6 +15,9 @@ const MAX_REMARKS = 15
 /// What a machine says of a done project whose session is at work. The session need not hear it.
 pub const WORKS_AGAIN = "its session is working on it again"
 
+/// What a session of another program is told first.
+const TAKES_OVER = "Another model worked on this until now: go on where it stopped."
+
 /// The name an answer from the owner's phone goes by.
 const OWNER = "owner"
 
@@ -35,13 +38,17 @@ fn starts_command() -> cli.Command {
     cli.command("looks", "the projects whose sessions someone wants to see now, as JSON"),
     cli.command("seen", "what a session does and shows, for whoever asked", args: [cli.arg("project", "its name"), cli.rest("text", "what was seen", min: 1)]),
     cli.command("closing", "the projects whose tabs this machine shall close, as JSON"),
-    cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")]),
+    cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")], flags: [cli.bool_flag("kept", "they could not be closed, as the owner wants")]),
     cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
     cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
     cli.command("answer", "what the owner answered on their phone to a blocked project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the answer", min: 1)], flags: [cli.int_flag("report", "the report they answered", required: true)]),
     cli.command("tell", "what the owner wrote on their phone to a project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true), cli.bool_flag("now", "stop the step its session is in for it")]),
     cli.command("again", "its session works though the project is done: it is underway again", args: [id]),
     cli.command("rest", "that session stopped without a report: the project is done, as it was", args: [id]),
+    cli.command("use", "the model that the owner chose on their phone for the session of a project of this machine", args: [cli.arg("project", "its name"), cli.arg("model", "one that this machine has")]),
+    cli.command("runs", "its session has this model now", args: [id, cli.arg("model", "its name")]),
+    cli.command("keep", "its session keeps this model, as the other cannot be had", args: [id, cli.arg("model", "its name"), cli.rest("why", "why", min: 1)]),
+    cli.command("leave", "its session is over, for the project goes on with another program, when its owner approves that", args: [id]),
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
@@ -94,7 +101,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       }
       // Only its own machine brings the answer.
       let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { p.talk(x)? } else { [] }})
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { p.talk(x)? } else { [] }, model: x.model})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }
@@ -104,6 +111,16 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
   }
   if c.sub == "tell" {
     return p.told(c.who, c.args.arg("project"), c.args.str("key"), c.args.rest("text").join(" "), c.args.bool("now")).map_err(fn(e) { "answer: ${e}" })
+  }
+  if c.sub == "use" {
+    let (name, model) = (c.args.arg("project"), c.args.arg("model"))
+    return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+      let x = locked(tx, name)?
+      if x.machine != c.who { return Err("${name} is not on ${c.who}") }
+      if !commands.is_agent_name(model) || x.start != "running" || x.tabs != "open" { return Err("no session of ${name} can take another model now") }
+      let _ = tx.exec("UPDATE projects SET model = ? WHERE id = ?", [sql.str(model), sql.int(x.id)]).map_err(db_err)?
+      Ok("noted\n")
+    }).map_err(fn(e) { "answer: ${e}" })
   }
   if c.sub == "noticed" {
     let since = Int.parse(c.args.arg("since")) ?? return Err("'${c.args.arg("since")}' is not a since_ms")
@@ -142,6 +159,8 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
       let x = locked(tx, name)?
       if x.machine != c.who { return Err("${name} is not on ${c.who}") }
+      // Only news of the closing itself takes the owner's wish back.
+      if x.tabs == "closing" && state == "open" && !c.args.bool("kept") { return Ok("being closed\n") }
       // What could not be closed is offered again.
       let _ = tx.exec("UPDATE projects SET tabs = ?1, tabs_note = ?2, tabs_told_ms = CASE WHEN tabs = 'closing' THEN 0 ELSE tabs_told_ms END WHERE id = ?3", [sql.str(state), sql.str(note), sql.int(x.id)]).map_err(db_err)?
       Ok("noted\n")
@@ -166,7 +185,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         // Nobody approved what it says now.
         if json.encode(as_start(r)?) != json.encode(asked) { return Err("project ${x.name} was changed since it was approved") }
         mark(tx, "running", "")?
-        let _ = tx.exec("UPDATE projects_starts SET runs = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.int(id)]).map_err(db_err)?
+        let _ = tx.exec("UPDATE projects_starts SET runs = ?, model = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.str(asked.model), sql.int(id)]).map_err(db_err)?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
         enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
@@ -189,7 +208,35 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     }
     "look" => {
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "running", "") })?
-      Ok(json.encode(Stand{state: x.state, by: x.said_by, report: x.report, headline: x.headline, stop: p.urgent(agent)?}).to_str_lossy() + "\n")
+      Ok(json.encode(Stand{state: x.state, by: x.said_by, report: x.report, headline: x.headline, stop: p.urgent(agent)?, model: x.model}).to_str_lossy() + "\n")
+    }
+    "runs" => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let _ = tx.exec("UPDATE projects_starts SET model = ? WHERE id = ?", [sql.str(c.args.arg("model")), sql.int(id)]).map_err(db_err)?
+        Ok(())
+      })?
+      Ok("noted\n")
+    }
+    "keep" => {
+      p.kept.with(fn(var k) { k[x.name] = commands.clip(commands.one_line(c.args.rest("why").join(" ")), MAX_HEADLINE) })
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let _ = tx.exec("UPDATE projects SET model = ? WHERE id = ?", [sql.str(c.args.arg("model")), sql.int(x.id)]).map_err(db_err)?
+        Ok(())
+      })?
+      Ok("noted\n")
+    }
+    "leave" => {
+      p.end_token(row.token)?
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let y = locked(tx, x.name)?
+        mark(tx, "ended", "it goes on with ${y.model}")?
+        if ended(y.state) { return Ok(()) }
+        enter(tx, now, y, Report{by: "", state: "blocked", headline: "it goes on with ${y.model} as soon as you approve that"})?
+        // The question itself is what they hear.
+        let _ = tx.exec("UPDATE projects SET noticed_ms = since_ms WHERE id = ?", [sql.int(y.id)]).map_err(db_err)?
+        want(tx, now, y, y.by, wish: TAKES_OVER)
+      })?
+      Ok("noted\n")
     }
     "stuck" => {
       if x.state != "underway" { return Err("${x.name} is ${x.state}") }

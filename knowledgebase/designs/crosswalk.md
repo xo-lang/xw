@@ -76,11 +76,38 @@ always opens a tab.
    Crosswalk never sees the token. If Crosswalk runs it again (after a restart of the Mac),
    it resumes the conversation.
 4. The session reports with the `xw` in that folder, first of all that it is underway.
-5. Nothing is typed into the tab (but for one word to agy, see above). Its settings (`settings.json` in that folder, beside its
+5. Nothing is typed into the tab (but for one word to agy, see above, and one fixed line after a stop, see below). Its settings (`settings.json` in that folder, beside its
    owner's own) make it run `xw hook-run claude` at each step, so it hears answers, notes
    and messages as every agent does, and `xw wake-run` wakes it when it is idle
    ([sessions-and-harnesses.md](sessions-and-harnesses.md)). That service must run on
    the machine. With a real session it took 4 to 10 seconds, also in auto mode (2026-12-29).
+
+## Stopping its step for a message
+
+A message waits for the step that the session is in, which can take minutes: hooks run only
+between steps. `xw msg send NAME --now TEXT` (its owner or their assistant only) stops that step, and the
+session reads the message at once, with its conversation intact. Tried with both 2026-12-30.
+
+- Claude Code: Crosswalk's interrupt, then one fixed line is typed. After a stop Claude goes on only for its
+  own user, and what comes by its messaging socket is not that. The message itself comes by the hook.
+- agy: `CancelCascadeInvocation`, and once the step has ended (it answers 500 before) a message.
+- At most 3 tries, 15 s apart, by the program that watches the session (`break_in` in `client/join.xo`).
+
+## Another model
+
+`xw project set NAME --model M` while its session runs (`client/swap.xo`, tried with both 2026-12-30):
+
+- **The same program** (the two models differ in nothing but `--model`): the same conversation goes on, and nobody is
+  asked, for it may do what it could before. A step it is in is stopped, and it is told to go on.
+- **Another program**: the session is stopped and its tab closed. A new start waits for the owner's
+  approval. Each program's conversation is kept (`others` in `tab.json`), so going back resumes the old one.
+- A model that the machine does not have, or agy does not know: the project keeps the one it had, and
+  whoever asked reads why.
+- Claude Code gets a new tab with `--resume` and the new `--model`, only after the old process has ended:
+  its last hook would otherwise say that the new session is gone, and nothing would wake it.
+- agy takes the model with a message, for that message only (`requestedModel`). So it goes with every one
+  that we send (the file `model` in the tab's folder, also read by `wake-run`). **What a person types in agy itself
+  runs on the model chosen there.**
 
 ## Blocked, and why
 
@@ -98,6 +125,8 @@ ended in it; the approved hours are over.
 - `cancelled` interrupts the session at once.
 - `xw brief` then offers to close the tabs, at most once a day, and says how many files are
   not committed. The assistant asks, and calls `project_close` after a yes.
+- A wish to close stays until the machine has closed the tabs or says why not (`starts tabs --kept`): other
+  news of them, such as files not committed, does not undo it.
 - The machine closes the tab it opened, never while the session works, and the group when
   nothing else is in it. No file is deleted. The machine keeps the conversation's number (`tab.json`).
 

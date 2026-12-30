@@ -1,0 +1,102 @@
+// Another model for a session in a tab, or in its owner's agy. Of the same program it keeps its
+// conversation, and nothing is asked: it may do what it could before. Another program is
+// another start, which the owner approves.
+use github.com/xo-lang/xw/projects
+use std/json
+
+/// What tab() ends with when another program goes on.
+const LEFT = -2
+
+/// The arguments without the model.
+fn bare(run: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  var skip = false
+  for w in run {
+    if skip { skip = false } else if w == "--model" { skip = true } else if !w.starts_with("--model=") { out.push(w) }
+  }
+  out
+}
+
+/// Whether one differs from the other in nothing but the model.
+fn (m: Model) kin(o: Model) -> Bool { (m with {run: bare(m.run)}) == (o with {run: bare(o.run)}) }
+
+/// The model that agy is told with each message to the project's session, or "".
+fn (r: Starter) tab_model(project: Str) -> Str uses fs { r.os.fs.read("${r.tab_dir(project)}/model").map(fn(b) { b.to_str_lossy() }) ?? _ => "" }
+
+/// The processes that say they hold the Claude Code session `id`.
+fn claude_pids(files: Fs, home: Str, id: Str) -> List[Int] uses fs {
+  var out: List[Int] = []
+  for f in files.read_dir("${home}/.claude/sessions") ?? _ => [] {
+    if f.is_dir || !f.name.ends_with(".json") { continue }
+    let v = json.parse_value(files.read_text(f.path) ?? _ => continue) ?? _ => continue
+    if text(v, "sessionId") != id { continue }
+    if let Some(json.Value.Int(p)) = v.get("pid") { out.push(p) }
+  }
+  out
+}
+
+/// Whether the agy that holds the project's session knows the model `id`.
+fn (r: Starter) agy_has(project: Str, id: Str) -> () ! Str uses (fs, net.dial) {
+  let b = bound(r.os.fs, r.home, r.read_tab(project).session) ?? return Err("where its agy listens is not known")
+  if b.address == "" { return Err("where its agy listens is not known") }
+  agy_choice(r.os, b, id).map(fn(_) { () })
+}
+
+/// Gives the session the model `m`, which its owner calls `name`. At work it is stopped for
+/// that, and goes on.
+fn (r: Starter) swap(setup: StartSetup, x: projects.Start, m: Model, name: Str, folder: Str, t: Tab, working: Bool) -> Tab ! Str uses (fs, net.dial, clock, proc) {
+  let dir = r.tab_dir(x.project)
+  let text = "I changed the model that you run on to ${name}, and stopped what you were doing for that. Go on with it. The step that was stopped may have left something half done: look first."
+  if m.harness == "agy" {
+    let model = r.agy_model(m)?
+    // One that has just begun does not listen yet.
+    var found = r.agy_has(x.project, model)
+    for _ in 0..20 {
+      if found.is_ok() { break }
+      r.os.clock.sleep(1s)
+      found = r.agy_has(x.project, model)
+    }
+    found?
+    r.os.fs.write("${dir}/model", model.bytes()).map_err(said_fs)?
+    if working { r.agy_anew(x.project, t, text)? }
+    return Ok(t)
+  }
+  if working {
+    let _ = r.cw(setup, "POST", "/sessions/${t.id}/interrupt")?
+    r.os.clock.sleep(1500ms)
+  }
+  r.os.fs.write("${dir}/told", (if working { text } else { "" }).bytes()).map_err(said_fs)?
+  r.os.fs.write("${dir}/run", tab_script(m, dir, folder, projects.session_name(x.project), t.session).bytes()).map_err(said_fs)?
+  let old = claude_pids(r.os.fs, r.home, t.session)
+  let _ = r.cw(setup, "DELETE", "/sessions/${t.id}")?
+  // Its last hook says that the session is gone: after the first one of the next, Workstream
+  // would think that of the next one too, and wake it for nothing.
+  for _ in 0..40 {
+    if !old.any(fn(p) { r.os.proc.cmd("/bin/kill", ["-0", "${p}"]).output().map(fn(o) { o.code == 0 }) ?? _ => false }) { break }
+    r.os.clock.sleep(250ms)
+  }
+  var new = t
+  r.new_tab(setup, x.project, folder, new)
+}
+
+/// Ends the session, for another program to go on with the project.
+fn (r: Starter) make_way(setup: StartSetup, project: Str, t: Tab) -> () ! Str uses (fs, net.dial, clock) {
+  r.interrupt(setup, t)
+  var why = ""
+  for _ in 0..10 {
+    r.os.clock.sleep(1s)
+    match r.close_tab(setup, project) {
+      Ok(_) => return Ok(())
+      Err(e) => why = e
+    }
+  }
+  Err(why)
+}
+
+test "a model of the same program" {
+  let a = Model{run: ["/c", "--model", "opus"], terminal: "crosswalk"}
+  expect(a.kin(a with {run: ["/c", "--model=sonnet"]})) == true
+  expect(a.kin(a with {run: ["/c"]})) == true
+  expect(a.kin(a with {run: ["/c", "--model", "opus", "--yes"]})) == false
+  expect(a.kin(a with {run: ["/c"], harness: "agy"})) == false
+}

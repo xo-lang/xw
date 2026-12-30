@@ -279,7 +279,10 @@ test "tabs stay after the end until someone has them closed" uses (clock, fs, ne
   expect(go("other", "starts closing")) == Ok("[]\n")
   expect(go("mac", "starts closing")) == Ok("[\"fix\"]\n")
   // It could not: it is offered again, and says why.
-  let _ = go("mac", "starts tabs fix open -- not closed: its session is still working")?
+  // News from before the wish to close them does not undo it.
+  let _ = go("mac", "starts tabs fix open -- 2 files are not committed")?
+  expect(go("mac", "starts closing")) == Ok("[\"fix\"]\n")
+  let _ = go("mac", "starts tabs --kept fix open -- not closed: its session is still working")?
   expect(go("helper", "brief")?.contains("fix on mac: not closed: its session is still working")) == true
   let _ = go("helper", "project close fix")?
   let _ = go("mac", "starts tabs fix closed")?

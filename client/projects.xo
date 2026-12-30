@@ -76,6 +76,8 @@ struct OwnerAnswer {
   text: Str
   /// The step its session is in is stopped for it.
   now: Bool = false
+  /// Another model for its session, and no message.
+  model: Str = ""
 } derive Json
 
 struct Answers { answers: List[OwnerAnswer] = [] } derive Json
@@ -269,7 +271,7 @@ fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[Shown], call: f
     for p in json.decode[List[projects.Overview]](text.bytes()) ?? e => return Err("${e}") {
       let c = if commands.is_agent_name(p.name) { r.used(setup, p.name, last.counted.get(p.name)) } else { None }
       if let Some(c) = c { counted[p.name] = c }
-      l.push(p with {used: c.map(fn(c) { c.used }) ?? []})
+      l.push(p with {used: c.map(fn(c) { c.used }) ?? [], models: if p.hears { setup.models.keys() } else { [] }})
     }
     let o = r.os.proc.cmd(setup.show[0], setup.show[1..]).stdin(json.encode(AllProjects{projects: l, took: last.took})).output() ?? e => return Err("${e}")
     if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
@@ -298,7 +300,7 @@ fn (r: Starter) pass_on[e: Effects](l: List[OwnerAnswer], before: List[Took], ca
       took.push(t)
       continue
     }
-    match call(if a.report == 0 { ["starts", "tell", "--key=${a.id}"] + (if a.now { ["--now"] } else { [] }) + ["--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
+    match call(if a.model != "" { ["starts", "use", "--", a.project, a.model] } else if a.report == 0 { ["starts", "tell", "--key=${a.id}"] + (if a.now { ["--now"] } else { [] }) + ["--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
       Ok(_) => {
         log.info(if a.report == 0 { "the owner wrote" } else { "the owner answered" }, {"project": a.project})
         took.push(Took{id: a.id, why: ""})
@@ -437,6 +439,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
   for n in 1..x.sessions + 1 {
     let from = r.os.clock.now()
     let (code, note) = (if m.terminal == "" { r.session(setup, x, m, folder, turn, told(x, before), left, call) } else { r.tab(setup, x, m, folder, turn, r.told_tab(x, m, before), left, parked, call) }) ?? e => (-1, e)
+    if code == LEFT { return Ok("another program goes on with it") }
     left = left - (r.os.clock.now() - from)
     log.info("a session ended", {"project": x.project, "session": n, "code": code, "note": note})
     var state = r.again(call, ["starts", "over", "--code=${code}", "--note=${commands.clip(note, 150)}"] + (if m.terminal == "" || note == "" { [] } else { ["--say"] }) + ["--", id])?

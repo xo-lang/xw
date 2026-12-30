@@ -38,6 +38,8 @@ pub struct Project {
   pub start_note: Str
   /// How its newest session runs: `tab`, `background`, or "" when none did.
   pub runs: Str
+  /// The model that its newest session has: another than `model` until its machine has changed it.
+  pub has: Str = ""
   pub by: Str
   /// The tabs its sessions have on their machine: "" for none, `open`, `closing`
   /// or `closed`, and what there is to know before they are closed.
@@ -118,6 +120,8 @@ pub struct Stand {
   pub headline: Str
   /// The owner's message for which the step it is in shall be stopped, until it has it; or 0.
   pub stop: Int = 0
+  /// The model that it shall have.
+  pub model: Str = ""
 } derive Json
 
 /// Something that the owner is notified of: that a session began to work, or that its
@@ -148,6 +152,9 @@ pub struct Overview {
   pub hears: Bool = false
   /// What was written to its session and back, the newest first.
   pub talk: List[Word] = []
+  /// The model it has, and those that its machine can give it now; the machine fills these in.
+  pub model: Str = ""
+  pub models: List[Str] = []
   /// Which models worked on it. Its machine fills this in; Workstream does not know it.
   pub used: List[Used] = []
 } derive Json

@@ -31,6 +31,8 @@ struct Tab {
   harness: Str = "claude"
   /// Where the agy of its owner listens that took the session in; "" when it has a tab.
   joined: Str = ""
+  /// The conversations that other programs had here, by harness: each can go on.
+  others: Map[Str, Str] = {}
   folder: Str = ""
 } derive Json
 
@@ -245,15 +247,16 @@ fn agy_settings(dir: Str, folder: Str) -> Bytes {
 /// the conversation goes on instead of the work being done twice.
 fn tab_script(m: Model, dir: Str, folder: Str, me: Str, session: Str) -> Str {
   let run = m.run.map(sh_word).join(" ")
-  let told = "\"$(cat ${sh_word("${dir}/told")})\""
+  // Nothing, when it only gets another model.
+  let told = "\"$@\""
   let env = m.env.entries().map(fn(e) { "export ${e.0}=${sh_word(e.1)}\n" }).join("")
-  let head = "#!/bin/bash\n# Written by xw project-run.\ncd ${sh_word(folder)} || exit 1\n${env}"
+  let head = "#!/bin/bash\n# Written by xw project-run.\ncd ${sh_word(folder)} || exit 1\n${env}told=$(cat ${sh_word("${dir}/told")})\nset -- ${if m.harness == "agy" { "--prompt-interactive " } else { "" }}\"$told\"\n[ -n \"$told\" ] || set --\n"
   if m.harness == "agy" {
     // Never by its server: that goes on with every conversation that was interrupted. A
     // project of its own, for the default one may bring other folders. Not with
     // --remote-control: agy 1.6.6 then forgets what it was told (`follow` turns it on).
     let options = "--no-server --sandbox --settings ${sh_word("${dir}/settings.json")} --add-dir ${sh_word("${dir}/hooks")}"
-    return "${head}rm -f ${sh_word("${dir}/followed")} ${sh_word("${dir}/follow")}\nid=$(cat ${sh_word("${dir}/session")} 2>/dev/null)\nif [ -n \"$id\" ] && [ -e \"$HOME/.gemini/antigravity-cli/conversations/$id.db\" ]; then\n  exec ${run} ${options} --conversation \"$id\" --prompt-interactive ${told}\nfi\nexec ${run} ${options} --new-project --prompt-interactive ${told}\n"
+    return "${head}rm -f ${sh_word("${dir}/followed")} ${sh_word("${dir}/follow")}\nid=$(cat ${sh_word("${dir}/session")} 2>/dev/null)\nif [ -n \"$id\" ] && [ -e \"$HOME/.gemini/antigravity-cli/conversations/$id.db\" ]; then\n  exec ${run} ${options} --conversation \"$id\" ${told}\nfi\nexec ${run} ${options} --new-project ${told}\n"
   }
   let options = "--remote-control ${sh_word(me)} --settings ${sh_word("${dir}/settings.json")} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
   "${head}if compgen -G \"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${session}.jsonl\" > /dev/null; then\n  exec ${run} ${options} --resume ${session} ${told}\nfi\nexec ${run} ${options} --session-id ${session} ${told}\n"
@@ -283,7 +286,9 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   r.os.fs.set_mode(dir, 0o700).map_err(said_fs)?
   var t = r.read_tab(x.project)
   if t.folder != folder || t.harness != m.harness {
-    t = Tab{group: t.group, folder: folder, harness: m.harness}
+    var others = if t.folder == folder { t.others } else { {} }
+    if t.folder == folder && t.session != "" { others[t.harness] = t.session }
+    t = Tab{group: t.group, folder: folder, harness: m.harness, others: others, session: others.get(m.harness) ?? ""}
     if r.os.fs.exists("${dir}/session") ?? _ => false { r.os.fs.remove("${dir}/session").map_err(said_fs)? }
   }
   if t.session == "" && m.harness == "claude" { t.session = uuid(crypto.random_bytes(r.os.rand, 16)) }
@@ -297,6 +302,7 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
     r.os.fs.create_dir_all("${dir}/hooks/.agents").map_err(said_fs)?
     r.os.fs.write("${dir}/hooks/.agents/hooks.json", agy_hooks(dir, me)).map_err(said_fs)?
     r.os.fs.write("${dir}/settings.json", agy_settings(dir, folder)).map_err(said_fs)?
+    r.os.fs.write("${dir}/model", (r.agy_model(m) ?? _ => "").bytes()).map_err(said_fs)?
     // Its folder may have been emptied when its tab was closed.
     if t.session != "" { r.os.fs.write("${dir}/session", t.session.bytes()).map_err(said_fs)? }
   } else { r.os.fs.write("${dir}/settings.json", tab_settings(dir, me)).map_err(said_fs)? }
@@ -331,8 +337,14 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
     // Kept at once: a group nobody knows of would never be closed.
     r.keep_tab(x.project, t)?
   }
-  t.id = json.decode[CwSession](r.cw(setup, "POST", "/sessions", body: json.encode(CwSession{title: me, command: "exec ${sh_word("${dir}/run")}", work_dir: folder, group_id: t.group}))?).map_err(fn(e) { "Crosswalk's new session: ${e}" })?.id
-  r.keep_tab(x.project, t)?
+  r.new_tab(setup, x.project, folder, t)
+}
+
+/// Runs the project's script in a new tab of its group.
+fn (r: Starter) new_tab(setup: StartSetup, project: Str, folder: Str, var t: Tab) -> Tab ! Str uses (fs, net.dial, clock) {
+  let s = CwSession{title: projects.session_name(project), command: "exec ${sh_word("${r.tab_dir(project)}/run")}", work_dir: folder, group_id: t.group}
+  t.id = json.decode[CwSession](r.cw(setup, "POST", "/sessions", body: json.encode(s))?).map_err(fn(e) { "Crosswalk's new session: ${e}" })?.id
+  r.keep_tab(project, t)?
   Ok(t)
 }
 
@@ -366,13 +378,29 @@ fn (r: Starter) loose(folder: Str) -> Str uses proc {
 
 /// Follows a project's tab until it is gone or its time is over: a code, and what to
 /// tell the owner. The tab itself stays.
-fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, folder: Str, turn: Turn, text: Str, limit: Duration, parked: Mutex[List[Int]], call: fn(List[Str]) -> Str ! Str uses e) -> (Int, Str) ! Str uses (fs, env, net.dial, clock, proc, rand, sync, log, e) {
+fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Model, folder: Str, turn: Turn, text: Str, limit: Duration, parked: Mutex[List[Int]], call: fn(List[Str]) -> Str ! Str uses e) -> (Int, Str) ! Str uses (fs, env, net.dial, clock, proc, rand, sync, log, e) {
   let me = projects.session_name(x.project)
+  var m = first
+  // The model it has, and the one it shall have.
+  var has = x.model
   defer { parked.with(fn(var l) { l = l.filter(fn(i) { i != x.id }) }) }
   r.login(m)?
   // Before it opens, so that nothing said from then on is missed.
-  var seen = json.decode[projects.Stand](call(["starts", "look", "--", "${x.id}"])?.bytes()).map_err(fn(e) { "${e}" })?.report
-  let t = r.open_tab(setup, x, m, folder, turn, text, if m.harness == "agy" && m.join { r.open_agy() } else { None })?
+  let stand = json.decode[projects.Stand](call(["starts", "look", "--", "${x.id}"])?.bytes()).map_err(fn(e) { "${e}" })?
+  var seen = stand.report
+  var wanted = has
+  // It got another between two sessions.
+  if stand.model != "" && stand.model != has {
+    if let Some(n) = setup.models.get(stand.model) {
+      if n.kin(m) {
+        m = n
+        has = stand.model
+      }
+    }
+    wanted = stand.model
+    if has == wanted { call(["starts", "runs", "--", "${x.id}", has]).ignore_err("only told") }
+  }
+  var t = r.open_tab(setup, x, m, folder, turn, text, if m.harness == "agy" && m.join { r.open_agy() } else { None })?
   if t.joined != "" { log.info("in the open agy", {"project": x.project}) }
   call(["starts", "tabs", "--", x.project, "open"]).ignore_err("it is said again when the project ends")
   let now = fn() -> Time uses clock { r.os.clock.now() }
@@ -414,6 +442,7 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
           seen = l.report
         }
         state = l.state
+        if l.model != "" { wanted = l.model }
         if l.stop != stop {
           stop = l.stop
           stops = 0
@@ -427,6 +456,40 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
       let left = r.loose(folder)
       call(["starts", "tabs", "--", x.project, "open"] + (if left == "" { [] } else { [left] })).ignore_err("the brief offers to close them without it")
       return Ok((0, ""))
+    }
+    if wanted != has {
+      let fresh = read_start_setup(r.os.fs, r.file) ?? _ => setup
+      let done: Result[Bool, Str] = match fresh.models.get(wanted) {
+        None => Err("this machine knows no model '${commands.clip(wanted, 60)}' (it has ${fresh.models.keys().join(", ")})")
+        Some(n) => if n.kin(m) {
+          match r.swap(setup, x, n, wanted, folder, t, state == "underway") {
+            Ok(new) => {
+              t = new
+              m = n
+              Ok(true)
+            }
+            Err(e) => Err(e)
+          }
+        } else { r.make_way(setup, x.project, t).map(fn(_) { false }) }
+      }
+      match done {
+        Ok(true) => {
+          log.info("another model", {"project": x.project, "from": has, "to": wanted})
+          has = wanted
+          idle = None
+          call(["starts", "runs", "--", "${x.id}", has]).ignore_err("it is told with the next change")
+        }
+        Ok(false) => {
+          log.info("another program goes on", {"project": x.project, "from": has, "to": wanted})
+          call(["starts", "tabs", "--", x.project, "closed"]).ignore_err("a new start opens them")
+          let _ = call(["starts", "leave", "--", "${x.id}"])?
+          return Ok((LEFT, ""))
+        }
+        Err(e) => {
+          log.warn("not another model", {"project": x.project, "error": e})
+          if call(["starts", "keep", "--", "${x.id}", has, e]).is_ok() { wanted = has }
+        }
+      }
     }
     if stop > 0 && stops < 3 && now() >= stop_at {
       stops = stops + 1
@@ -520,7 +583,7 @@ fn (r: Starter) close_tabs[e: Effects](setup: StartSetup, var tries: Map[Str, Ti
         ("open", e)
       }
     }
-    if call(["starts", "tabs", "--", p, state] + (if note == "" { [] } else { [note] })).is_ok() {
+    if call(["starts", "tabs"] + (if state == "open" { ["--kept"] } else { [] }) + ["--", p, state] + (if note == "" { [] } else { [note] })).is_ok() {
       let _ = tries.remove(p)
       log.info("tabs", {"project": p, "are": state, "note": note})
     }
@@ -553,7 +616,7 @@ fn (r: Starter) close_tab(setup: StartSetup, project: Str) -> Str ! Str uses (fs
   r.os.fs.remove_all(r.tab_dir(project)).map_err(said_fs)?
   // Which conversation it was: it may go on one day.
   r.os.fs.create_dir_all(r.tab_dir(project)).map_err(said_fs)?
-  r.keep_tab(project, Tab{session: t.session, folder: t.folder, harness: t.harness})?
+  r.keep_tab(project, Tab{session: t.session, folder: t.folder, harness: t.harness, others: t.others})?
   Ok(if others == 0 { "" } else { "the group stays: ${others} more in it" })
 }
 

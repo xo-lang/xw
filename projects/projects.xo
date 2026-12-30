@@ -96,6 +96,15 @@ const RUNS = """
 ALTER TABLE projects_starts ADD COLUMN runs TEXT NOT NULL DEFAULT '';
 """
 
+const MODEL = """
+-- +goose Up
+-- The model that its session has.
+ALTER TABLE projects_starts ADD COLUMN model TEXT NOT NULL DEFAULT '';
+"""
+
+/// A machine changes the model of a session in less.
+const MODEL_SECS = 40
+
 const MAX_GOAL = 2000
 /// A headline is read aloud.
 const MAX_HEADLINE = 200
@@ -120,6 +129,8 @@ struct Projects[fx: Effects] {
   ctx: ambient.Context[fx]
   /// By project. Only in memory: what a session says and does is not kept here.
   looks: Mutex[Map[Str, Look]]
+  /// Why a machine did not give a project another model.
+  kept: Mutex[Map[Str, Str]]
 }
 
 /// What the assistant asked of a session, and what its machine saw there.
@@ -167,8 +178,8 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS)])?
-      let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({})}
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL)])?
+      let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({}), kept: Mutex.new({})}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         p.look()?
@@ -223,7 +234,7 @@ fn project_command() -> cli.Command {
     cli.str_flag("lead", "who leads it: that makes it a team"),
     cli.str_flag("workers", "who works on it, with commas; without a lead only one", value: "a,b"),
     cli.str_flag("after", "start by itself when this project is done"),
-    cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude, gemini-neon or gemini-helium; a wrong one is answered with those it has"),
+    cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude, gemini-neon or gemini-helium; a wrong one is answered with those it has. claude (which is Opus) when the owner names none. With set, while a session works: it goes on with this one, in the same conversation when both are Claude or both Gemini, and otherwise in a new session that the owner approves on their phone"),
     cli.str_flag("machine", "the machine that starts it (xw project-run)"),
     cli.int_flag("hours", "how long its sessions may work in all (${HOURS})"),
     cli.int_flag("sessions", "how many there may be, one after another (${SESSIONS})"),
@@ -251,7 +262,7 @@ fn report_command() -> cli.Command {
   ])
 }
 
-const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, coalesce((SELECT note FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start_note, coalesce((SELECT runs FROM projects_starts WHERE project = p.id AND runs <> '' ORDER BY id DESC LIMIT 1), CASE WHEN p.tabs <> '' THEN 'tab' ELSE '' END) AS runs, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
+const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, coalesce((SELECT note FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start_note, coalesce((SELECT runs FROM projects_starts WHERE project = p.id AND runs <> '' ORDER BY id DESC LIMIT 1), CASE WHEN p.tabs <> '' THEN 'tab' ELSE '' END) AS runs, coalesce((SELECT model FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS has, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
 /// What needs the owner first.
 const ORDER = "ORDER BY CASE p.state WHEN 'blocked' THEN 0 WHEN 'underway' THEN 1 WHEN 'waiting' THEN 2 WHEN 'planned' THEN 3 ELSE 4 END, p.id"
 
@@ -279,6 +290,7 @@ fn read_all(rows: List[sql.Row]) -> List[Project] ! Str {
       start: r.str("start").map_err(db_err)?,
       start_note: r.str("start_note").map_err(db_err)?,
       runs: r.str("runs").map_err(db_err)?,
+      has: r.str("has").map_err(db_err)?,
       by: r.str("by").map_err(db_err)?,
       tabs: r.str("tabs").map_err(db_err)?,
       tabs_note: r.str("tabs_note").map_err(db_err)?,
@@ -422,7 +434,12 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
         change(tx, c)
       })?
     }
-    "set" => p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { change(tx, c) })?
+    "set" => {
+      let was = p.get(name)?
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { change(tx, c) })?
+      let model = p.get(name)?.model
+      if model != "" && model != was.model && was.start == "running" { return p.changed(was, model) }
+    }
     "start" => {
       let note = c.args.rest("note").join(" ")
       let x = p.get(name)?
@@ -497,6 +514,15 @@ fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -
   Err("")
 }
 
+/// What became of another model for a session that runs.
+fn (p: Projects[fx]) changed(was: Project, model: Str) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  if was.runs != "tab" { return Ok("${was.name} has ${model} from its next session on\n") }
+  p.kept.with(fn(var k) { let _ = k.remove(was.name) })
+  let x = p.wait(was.name, MODEL_SECS, fn(x) { x.has == model || x.model != model || x.start != "running" })?
+  if x.model != model { return Err("${was.name} still has ${x.model}: ${p.kept.with(fn(k) { k.get(was.name) }) ?? "someone changed it back"}") }
+  Ok(if x.start == "wanted" { "${was.name} goes on with ${model} in a new session, as soon as the owner approves that on their phone\n" } else if x.start != "running" { "${was.name} has ${model} when it is started again\n" } else if x.headline == TAKES_OVER { "${was.name} goes on with ${model} in a new session, which the owner has approved\n" } else if x.has == model { "${was.name} has ${model} now, in the same conversation${if was.state == "underway" { ", and goes on" } else { "" }}\n" } else { "${was.machine} has not changed the model of ${was.name} yet: look at it in a moment (xw project look ${was.name})\n" })
+}
+
 /// Has the project's machine look at its session.
 fn (p: Projects[fx]) seen(x: Project) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
   if x.model == "" || x.machine == "" { return Err("no machine runs ${x.name}: its reports are all there is (xw project show ${x.name})") }
@@ -549,7 +575,8 @@ fn (p: Projects[fx]) reach(name: Str) -> (Str, Str, Str) ! Str uses (net.dial, f
 fn change(tx: sql.Tx[fs], c: commands.Call) -> () ! Str uses (net.dial, fs) {
   let a = c.args
   let x = locked(tx, a.arg("name"))?
-  if ended(x.state) { return Err("${x.name} is ${x.state}: more work is a new project") }
+  // Another model for one that is done is for what comes next.
+  if ended(x.state) && !(x.state == "done" && x.model != "" && a.str("model") != "" && a.str("model") != "-") { return Err("${x.name} is ${x.state}: more work is a new project") }
   let set = fn(col: Str, v: sql.SqlValue) -> () ! Str uses (net.dial, fs) {
     let _ = tx.exec("UPDATE projects SET ${col} = ? WHERE id = ?", [v, sql.int(x.id)]).map_err(db_err)?
     Ok(())

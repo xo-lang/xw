@@ -64,6 +64,8 @@ each a one-line notice, never the news itself; the hook then brings that.
   than the agent's. `agy --conversation ID --print` starts a second process, and
   what is said there is lost when the first one goes on. `agy server start` goes
   on with every interrupted conversation, so nothing may start it.
+- A session in the middle of a step hears nothing until that step ends. For a project's session,
+  `xw msg send --now` stops the step ([crosswalk.md](crosswalk.md)).
 - Nothing starts a session that was closed: its news waits for its next start.
 
 ## Who a session is

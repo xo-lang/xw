@@ -74,12 +74,16 @@ P
 cat >> "$t/bin/claude" <<'P'
 if [ "$1 $2" = "auth status" ]; then cat "$t/login"; grep -q true "$t/login"; exit; fi
 printf '%s\n' "$@" > "$t/args"; for a in "$@"; do told=$a; done
-all=("$@"); name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); pwd > "$t/$name.pwd"
+all=("$@"); name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); model=$(sed -n '/^--model$/{n;p;}' "$t/args"); quiet=
+# With another model it is told so, or nothing; its name is in its options.
+if [ -z "$name" ]; then name=$(sed -n '/^--remote-control$/{n;s/-1$//p;}' "$t/args"); me=$HOME/.local/state/xw/tabs/$name/xw; echo "$model" >> "$t/$name.models"; case $told in "I changed the model"*) ;; *) quiet=1 ;; esac; fi; pwd > "$t/$name.pwd"
 while [ $# -gt 0 ]; do case $1 in --session-id) mkdir -p "$HOME/.claude/projects/x"; echo > "$HOME/.claude/projects/x/$2.jsonl" ;; --resume) echo "$2" > "$t/$name.resumed" ;; esac; shift; done
 [ "$name" != trust ] || { echo 'Trust this folder?'; echo '❯ No, exit'; echo 'enter to confirm · esc to cancel'; read -r _; }
 ears() { python3 "$t/ears.py" "$t" "$socks" "$name" "$me" "${all[@]}"; }; ONLY=start ears
+[ -z "$quiet" ] || { ears; exit; }
 "$me" report "$name" underway "reading"; echo '❯'
 case $name in
+  swap) case $told in "I changed"*) "$me" report swap done "went on with $model" ;; *) sleep 600 ;; esac ;;
   good) echo made > made; "$me" report good done "it is made" ;;
   asks) n=$("$me" ask --options 'one | two' "which one?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$me" report asks blocked --ask "$n" "which one?" ;;
 esac
@@ -172,9 +176,10 @@ class H(http.server.BaseHTTPRequestHandler):
         b = json.loads(self.rfile.read(int(self.headers['Content-Length']))); m = self.path.split('/')[-1]; ok = self.headers.get('x-codeium-csrf-token') == KEY; out = b''; go = None
         if ok and m == 'new': out = str(uuid.uuid4()).encode(); go = lambda: Conv(out.decode(), b['told'], folders(b['project'])[1]).work(True)
         elif ok and m == 'UpdateConversationAnnotations': assert b['mergeAnnotations']; open(t + '/agy.archived', 'a').write(f"{b['cascadeId']} {b['annotations']['archived']}\n")
+        elif ok and m == 'GetCascadeModelConfigData': out = json.dumps({'clientModelConfigs': [{'label': 'x', 'modelId': i, 'modelOrAlias': {'model': v}} for i, v in (('gemini-4-neon-high', 'M1'), ('carbon-1', 'M2'))]}).encode()
         elif ok and m == 'CancelCascadeInvocation': open(t + '/agy.cancelled', 'a').write(b['cascadeId'] + '\n')
         elif ok and m == 'SendUserCascadeMessage':
-            text = b['items'][0]['text']; c = C.get(b['cascadeId'])
+            text = b['items'][0]['text']; c = C.get(b['cascadeId']); open(t + '/agy.models', 'a').write(f"{b['cascadeId']} {b.get('cascadeConfig', {'plannerConfig': {'requestedModel': {'model': '-'}}})['plannerConfig']['requestedModel']['model']} {text[:20]}\n")
             if 'Its goal:' in text:
                 # One that is on the disk is opened by it.
                 open(f'{t}/{re.search("The project is (.*)[.] Its", text)[1]}.resumed', 'w').write(b['cascadeId'])
@@ -203,7 +208,7 @@ printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask
 cat > "$HOME/.config/xw/projects.json" <<J
 {"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
  "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"},
-  "gemini": {"run": ["$t/bin/agy"], "harness": "agy", "terminal": "crosswalk"}, "odd": {"run": ["$t/bin/agy"], "harness": "agy"}}}
+  "gemini": {"run": ["$t/bin/agy"], "harness": "agy", "terminal": "crosswalk"}, "sonnet": {"run": ["$t/bin/claude", "--model", "sonnet"], "terminal": "crosswalk"}, "carbon": {"run": ["$t/bin/agy", "--model", "carbon-1"], "harness": "agy", "terminal": "crosswalk"}, "odd": {"run": ["$t/bin/agy"], "harness": "agy"}}}
 J
 wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
 "$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!; P+=($run)
@@ -244,9 +249,19 @@ wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not commit
 new busy; wait_for "one in a long step" "is 'busy: underway .*reading'"; phone msg send busy "when you can" | grep -q 'after the step it is in' || fail "nobody says that it waits"; sleep 1; is 'busy: underway' || fail "it was stopped"; ! grep -q busy-1 "$t/cw/interrupted" 2> /dev/null || fail "a plain message stopped it"
 { "$xw" --as mac msg send busy no --now 2>&1 || true; } | grep -q 'only the owner' || fail "anyone may stop it"
 phone msg send --now busy "skip it" | grep -q 'is stopped' || fail "a message that stops"; wait_for "stopped for a message" "is 'busy: done .*heard: .*when you can'"; grep -q 'who stopped what you were doing.*skip it' "$t/busy.heard" && [ "$(grep -c busy-1 "$t/cw/interrupted")" = 1 ] || fail "how it was stopped"
+# Another model: in the same conversation, and of another program after a new approval.
+new swap; wait_for "one that gets another model" "is 'swap: underway .*reading'"; i=$(sed -n '/^--session-id$/{n;p;}' "$t/args"); n=$(wc -l < "$t/count")
+{ phone project set swap --model none 2>&1 || true; } | grep -q "still has claude: this machine knows no model 'none'" || fail "a model that nobody has"
+phone project set swap --model sonnet | grep -q 'sonnet now, in the same conversation, and goes on' || fail "another Claude"; wait_for "it went on" "is 'swap: done .*went on with sonnet'"; [ "$(cat "$t/swap.resumed")" = "$i" ] && [ "$(wc -l < "$t/count")" -eq "$n" ] || fail "not the same conversation, or asked for it"
+phone project set swap --model claude | grep -q 'claude now, in the same conversation$' || fail "another model when it is done"; wait_for "opened quietly" '[ "$(tail -1 "$t/swap.models")" = opus ]'; sleep 0.5; is 'swap: done .*went on with sonnet' || fail "it was told something"
+wait_for "it still hears" 'phone msg send swap "more" > /dev/null && sleep 1 && is "swap: done .*heard"'
+phone project set swap --model gemini > "$t/out"; grep -q 'when it is started again' "$t/out" || fail "another program when it is done"; ! has sessions swap-1 || fail "its old tab is open"
+phone project start swap "go on" > /dev/null; wait_for "Gemini goes on" "is 'swap: done .*gemini made it'"
+phone project set swap --model claude > /dev/null; rm -f "$t/swap.resumed"; wait_for "a start with Claude again" 'phone project start swap "and back" > /dev/null 2>&1'; wait_for "its old conversation" '[ "$(cat "$t/swap.resumed" 2> /dev/null)" = "$i" ]'
+n=$(wc -l < "$t/count"); phone project set swap --model gemini | grep -q 'as soon as the owner approves\|which the owner has approved' || fail "another program at work"; wait_for "the owner was asked" '[ "$(wc -l < "$t/count")" -gt "$n" ]'; grep -q 'Another model worked on this until now' "$t/asked" || fail "what the owner was told of another model"; wait_for "Gemini goes on at once" "is 'swap: done .*gemini made it'"; phone project cancel swap no > /dev/null 2>&1 || true
 phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"
 phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (answer it now'"
-! grep /input "$t/cw/log" | grep -qv "I stopped what" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
+! grep /input "$t/cw/log" | grep -qv "I stopped what\|/remote-control on" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
 # Whoever wrote sees that it was read, and the answer; it writes to nobody else.
 wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (read)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
 wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"read\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
@@ -286,6 +301,9 @@ wait_for "a start after it" 'phone project start inn "once more" > /dev/null 2>&
 MODEL=gemini new slow; wait_for "a slow one" "is 'slow: underway .*reading'"; phone project cancel slow enough > /dev/null; wait_for "stopped in the open agy" 'grep -qx "$(cat "$HOME/.local/state/xw/tabs/slow/session")" "$t/agy.cancelled" 2>/dev/null'
 # The window is closed: the project says so, and goes on in a tab.
 MODEL=gemini new slowly; wait_for "one in a long step" "is 'slowly: underway .*reading'"; phone msg send slowly "skip it" --now > /dev/null; wait_for "stopped for a message in the open agy" "is 'slowly: done .*heard: .*who stopped what you were doing.*skip it'"; grep -qx "$(cat "$HOME/.local/state/xw/tabs/slowly/session")" "$t/agy.cancelled" || fail "it was not stopped"
+MODEL=gemini new slowmo; wait_for "one that gets another model" "is 'slowmo: underway .*reading'"; i=$(cat "$HOME/.local/state/xw/tabs/slowmo/session")
+phone project set slowmo --model carbon | grep -q 'carbon now, in the same conversation, and goes on' || fail "another Gemini"; grep -q "^$i M2 I changed the model" "$t/agy.models" && grep -qx "$i" "$t/agy.cancelled" || fail "how it got another model"
+phone msg send slowmo "and round" --now > /dev/null; wait_for "a message to it" "is 'slowmo: done .*heard'"; grep "^$i" "$t/agy.models" | tail -1 | grep -q ' M2 ' || fail "the other model was forgotten"
 MODEL=gemini new slower; wait_for "another" "is 'slower: underway .*reading'"; i=$(cat "$HOME/.local/state/xw/tabs/slower/session"); kill "$win"; wait_for "a closed window" "is 'slower: blocked .*agy window it worked in was closed'"
 phone project start slower > /dev/null; wait_for "the same conversation in a tab" 'has sessions slower-1 && [ "$(cat "$t/slower.resumed" 2>/dev/null)" = "$i" ]'; phone project cancel slower enough > /dev/null
 MODEL=odd new odd; wait_for "agy without a tab" "is 'odd: planned, its start was refused' && grep -q 'agy with the terminal crosswalk' '$t/run.log'"
@@ -310,7 +328,7 @@ phone asks "$id" | grep -q 'answered by owner: 1' || fail "whose answer it is"; 
 says a3 asks "it is plugged in"; wait_for "word of a repair" "is 'asks: done .*heard:'"; grep -q 'it is plugged in' "$t/asks.heard" || fail "what the owner did"; rm "$t/answers"
 
 # Closing: not while it works, not what someone else opened, and no file.
-echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "phone project show good | grep -q 'open (not closed: its session is still working)'"; has sessions good-1 || fail "closed while it worked"
+echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "grep 'project=good are=open' \"$t/run.log\" | grep -q 'not closed: its session is still working'"; has sessions good-1 || fail "closed while it worked"
 wait_for "which is underway then" "is 'good: underway'"; ! phone project close good 2> /dev/null || fail "closed at work"
 echo idle > "$t/cw/status"; wait_for "and done again" "is 'good: done'"; phone project close good > /dev/null; wait_for "closed" "phone project show good | grep -q 'tabs on mac: closed'"
 ! has sessions good-1 && ! has groups good && [ -e "$app/made" ] && [ "$(ls "$HOME/.local/state/xw/tabs/good")" = tab.json ] || fail "what is left of good"

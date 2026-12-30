@@ -70,7 +70,8 @@ fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.di
     "hxo" => hxo_post(os, home, w, text)
     "agy" => {
       let b = bound(os.fs, home, w.id) ?? return None
-      Some(agy_post(os, b, w.id, text))
+      let model = os.fs.read("${home}/.local/state/xw/tabs/${w.agent.trim_suffix("-1")}/model").map(fn(m) { m.to_str_lossy() }) ?? _ => ""
+      Some(agy_post(os, b, w.id, text, if w.agent.ends_with("-1") { model } else { "" }))
     }
     _ => None
   }
@@ -146,11 +147,29 @@ fn hxo_post(os: Os, home: Str, w: sessions.Waiting, body: Str) -> Result[(), Str
 /// One message in the conversation, as agy's own programs send it to the process
 /// that holds it. Not an API: a version that changes it gets none. Never by
 /// `agy --conversation`: a second process on a conversation loses messages.
-fn agy_post(os: Os, b: Bound, id: Str, body: Str) -> () ! Str uses net.dial {
+fn agy_post(os: Os, b: Bound, id: Str, body: Str, model: Str = "") -> () ! Str uses net.dial {
   if !is_local(b.address) { return Err("where it listens is not known until its agent runs an xw command") }
-  agy_call(os, b, "SendUserCascadeMessage", agy_body(id, body))
+  agy_call(os, b, "SendUserCascadeMessage", agy_body(id, body, agy_choice(os, b, model) ?? _ => ""))
 }
 
-pub fn agy_body(id: Str, body: Str) -> Str {
-  "{\"cascadeId\":${json.encode_str(id)},\"items\":[{\"text\":${json.encode_str(body)}}]}"
+pub fn agy_body(id: Str, body: Str, model: Str = "") -> Str {
+  let choice = if model == "" { "" } else { ",\"cascadeConfig\":{\"plannerConfig\":{\"requestedModel\":${model}}}" }
+  "{\"cascadeId\":${json.encode_str(id)},\"items\":[{\"text\":${json.encode_str(body)}}]${choice}}"
+}
+
+struct AgyModel {
+  id as "modelId": Str = ""
+  value as "modelOrAlias": json.Value = json.Value.Null
+} derive Json
+
+struct AgyModels {
+  models as "clientModelConfigs": List[AgyModel] = []
+} derive Json
+
+/// What agy calls the model `id` in a message. It holds for that message only: without it agy
+/// takes the one that the conversation began with.
+fn agy_choice(os: Os, b: Bound, id: Str) -> Str ! Str uses net.dial {
+  if id == "" { return Err("no model") }
+  let l = json.decode[AgyModels](agy_get(os, b, "GetCascadeModelConfigData", "{}")?) ?? e => return Err("agy's models: ${e}")
+  l.models.find(fn(m) { m.id == id && m.value != json.Value.Null }).map(fn(m) { m.value.encode() }).or_err("agy has no model ${id} (it has ${l.models.len()})")
 }

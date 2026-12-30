@@ -34,10 +34,12 @@ struct AgyAnswer {
 } derive Json
 
 /// One request to the process that holds a conversation: not an API either.
-fn agy_call(os: Os, b: Bound, method: Str, body: Str) -> () ! Str uses net.dial {
+fn agy_call(os: Os, b: Bound, method: Str, body: Str) -> () ! Str uses net.dial { agy_get(os, b, method, body).map(fn(_) { () }) }
+
+fn agy_get(os: Os, b: Bound, method: Str, body: Str) -> Bytes ! Str uses net.dial {
   let c = http.client(os.net, timeout: LIMIT).with_redirects(0)
   let r = c.send(http.new_request("POST", "http://${b.address}/exa.language_server_pb.LanguageServerService/${method}", headers: {"Content-Type": "application/json", "x-codeium-csrf-token": b.token}, body: body.bytes())) ?? _ => return Err("agy did not answer: its process may have ended")
-  if r.status == 200 { Ok(()) } else { Err("agy answered ${r.status}") }
+  if r.status == 200 { Ok(r.body) } else { Err("agy answered ${r.status}") }
 }
 
 /// Whether the session of that name has an agy to itself, in a tab.
@@ -114,7 +116,7 @@ fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: S
   if old {
     note(r.os, r.home, t.session, b)?
     r.keep_tab(x.project, t)?
-    agy_call(r.os, b, "SendUserCascadeMessage", agy_body(t.session, told))?
+    agy_post(r.os, b, t.session, told, r.tab_model(x.project))?
     // It was archived when the project was closed, and a message alone leaves it so.
     agy_archive(r.os, b, t.session, false).ignore_err("it works all the same")
     return Ok(t)
@@ -168,6 +170,11 @@ fn (r: Starter) break_in(setup: StartSetup, project: Str, t: Tab) -> () ! Str us
     let _ = r.cw(setup, "POST", "/sessions/${t.id}/input", body: json.encode(CwInput{text: text, enter: true}))?
     return Ok(())
   }
+  r.agy_anew(project, t, text)
+}
+
+/// The same for agy, by its own way in.
+fn (r: Starter) agy_anew(project: Str, t: Tab, text: Str) -> () ! Str uses (fs, net.dial, clock) {
   let id = r.read_tab(project).session
   let b = bound(r.os.fs, r.home, id) ?? return Err("where its agy listens is not known")
   agy_call(r.os, b, "CancelCascadeInvocation", "{\"cascadeId\":${json.encode_str(id)}}")?
@@ -175,7 +182,7 @@ fn (r: Starter) break_in(setup: StartSetup, project: Str, t: Tab) -> () ! Str us
   // It answers 500 until the step has ended.
   for _ in 0..8 {
     r.os.clock.sleep(1s)
-    if agy_post(r.os, b, id, text).is_ok() { return Ok(()) }
+    if agy_post(r.os, b, id, text, r.tab_model(project)).is_ok() { return Ok(()) }
   }
   Err("agy does not take the message")
 }
