@@ -118,7 +118,22 @@ struct Projects[fx: Effects] {
   clock: Clock[clock]
   store: store.Store
   ctx: ambient.Context[fx]
+  /// By project. Only in memory: what a session says and does is not kept here.
+  looks: Mutex[Map[Str, Look]]
 }
+
+/// What the assistant asked of a session, and what its machine saw there.
+struct Look {
+  machine: Str
+  asked_ms: Int
+  seen_ms: Int = 0
+  text: Str = ""
+}
+
+/// How long a look waits for its machine, and stays in memory.
+const LOOK_SECS = 20
+const LOOK_KEPT_MS = 60_000
+const MAX_LOOK = 16_000
 
 fn db_err(e: sql.SqlErr) -> Str { "projects: ${e}" }
 
@@ -151,7 +166,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
       st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS)])?
-      let p = Projects{clock: clock_, store: st, ctx: ctx}
+      let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({})}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         p.look()?
@@ -217,6 +232,7 @@ fn project_command() -> cli.Command {
     cli.command("set", "change a project (leads, the assistant); \"-\" empties --lead, --workers and --after", args: [name], flags: [cli.str_flag("goal", "another goal")] + flags),
     cli.command("start", "start a planned project, or let a blocked one go on, or one that a machine did and is done (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")], flags: [cli.int_flag("wait", "answer when its session has said something, or after this many seconds (at most ${MAX_WAIT})")]),
     cli.command("wait", "answer when a project is done, blocked or cancelled", args: [name], flags: [cli.int_flag("seconds", "or after this long (at most ${MAX_WAIT})", default: MAX_WAIT)]),
+    cli.command("look", "what its session is doing right now: its last steps and its screen, from the machine it is on (leads, the assistant)", args: [name]),
     cli.command("cancel", "end it without reaching its goal (leads, the assistant)", args: [name, cli.rest("why", "why", min: 1)]),
     cli.command("close", "close the tabs that the sessions of an ended project left open (leads, the assistant)", args: [name]),
   ])
@@ -384,6 +400,10 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   }
   if !c.lead && !c.assistant { return Err("only a lead or the owner's assistant changes projects") }
   match c.sub {
+    "look" => {
+      let x = p.get(name)?
+      return Ok("${x.line(now)}\n${p.seen(x)?}\n")
+    }
     "add" => {
       if !commands.is_agent_name(name) { return Err("'${name}' cannot name a project (a-z, 0-9, - and _)") }
       let goal = sentence(c.args.rest("goal").join(" "), "goal", MAX_GOAL)?
@@ -448,6 +468,22 @@ fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -
     p.clock.sleep(300ms)
   }
   Err("")
+}
+
+/// Has the project's machine look at its session.
+fn (p: Projects[fx]) seen(x: Project) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  if x.model == "" || x.machine == "" { return Err("no machine runs ${x.name}: its reports are all there is (xw project show ${x.name})") }
+  let asked = p.store.now_ms()
+  // Not what an earlier look saw.
+  p.looks.with(fn(var l) { l[x.name] = Look{machine: x.machine, asked_ms: asked} })
+  while p.store.now_ms() < asked + LOOK_SECS * 1000 && !task.stop_requested() {
+    let got = p.looks.with(fn(l) { l.get(x.name) })
+    if let Some(g) = got {
+      if g.seen_ms >= asked { return Ok(g.text) }
+    }
+    p.clock.sleep(200ms)
+  }
+  Err("${x.machine} did not answer in ${LOOK_SECS} seconds: it may be asleep or offline, or xw project-run is not running there")
 }
 
 /// What to tell whoever started a session: with `seconds`, what it says first.

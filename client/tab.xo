@@ -269,6 +269,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
   var out = false
   var noted: Str? = None
   var loose_at = now()
+  // Since when it has been doing nothing; None while it works.
+  var idle: Time? = None
   while true {
     pause(r.os.clock, r.beat)
     if task.stop_requested() { return Ok((0, "the program that starts sessions was stopped; the tab is still open")) }
@@ -300,7 +302,10 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
         answered = now()
         match l.find(fn(s) { s.id == t.id }) {
           None => return Ok((0, if projects.ended(state) { "" } else { "its tab was closed" }))
-          Some(s) => dead = if s.status == "dead" { dead + 1 } else { 0 }
+          Some(s) => {
+            dead = if s.status == "dead" { dead + 1 } else { 0 }
+            idle = if s.status == "working" || state != "underway" { None } else { Some(idle ?? now()) }
+          }
         }
       }
     }
@@ -320,6 +325,14 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
       if now() >= d && state == "underway" {
         due = None
         call(["starts", "stuck", "--", "${x.id}", held_up(r.screen(setup, t))]).ignore_err("it may just have said something")
+      }
+    }
+    if let Some(since) = idle {
+      // An agent that it started may be at work while its screen stands still.
+      let last = r.active(r.records(setup, t.session)) ?? since
+      if now() - (if last > since { last } else { since }) >= r.quiet {
+        idle = None
+        call(["starts", "stuck", "--", "${x.id}", "its session stopped ${commands.ago(r.quiet.millis())} ago without saying how this stands: ask the assistant to look at it, or look at its tab"]).ignore_err("it may just have said something")
       }
     }
     if now() >= login_at {

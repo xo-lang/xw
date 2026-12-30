@@ -145,6 +145,15 @@ has groups good && has sessions good-1 || fail "no group or tab"
 
 phone project show good | grep -q ', in a tab' || fail "how it runs"
 
+# The assistant looks at a session: what it did, its errors and its screen, and no keys.
+f=$HOME/.claude/projects/x/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["session"])' "$HOME/.local/state/xw/tabs/good/tab.json").jsonl
+python3 -I -c 'import json,sys,datetime
+n=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"); b=lambda t,c: print(json.dumps({"type":t,"timestamp":n,"message":{"role":t,"content":c}}))
+b("assistant",[{"type":"text","text":"I will make it"},{"type":"tool_use","name":"Bash","input":{"command":"API_TOKEN=abc123 make it"}}]); b("user",[{"type":"tool_result","content":"SECRET OUTPUT"},{"type":"tool_result","is_error":True,"content":"no rule to make it"}])' >> "$f"
+phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idle: it waits' 'said: I will make it' 'used Bash: API_TOKEN=\[hidden\] make it' 'got an error: no rule' 'On its screen now' '❯'; do grep -q -- "$w" "$t/look" || fail "a look lacks: $w"; done
+! grep -q 'abc123\|SECRET OUTPUT' "$t/look" || fail "a look shows too much"
+{ "$xw" --as mac project look good 2>&1 || true; } | grep -q 'only a lead' || fail "anyone may look"; ! grep -aq 'I will make it' "$t"/xw.db* || fail "a look is kept"
+
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
 phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"
@@ -203,4 +212,8 @@ for p in later good; do
   grep -q 'one more verse' "$t/args" && [ "$(cw sessions | grep -o "\"title\": \"$p-1\"" | wc -l)" -eq 1 ] || fail "what $p was told, or a second tab"
   phone project cancel $p enough > /dev/null 2>&1 || is "$p: done"
 done
+# It stops without a word: its owner hears of it, but not while an agent of its is at work.
+kill -TERM "$run"; wait "$run" || fail "a polite stop"; "$xw" --as mac project-run --beat 100ms --quiet 3s 2>> "$t/run.log" & run=$!; P+=($run)
+echo working > "$t/cw/status"; new still; wait_for "a tab" "is 'still: underway .*reading'"; sleep 4; is 'still: underway' || fail "one at work was called quiet"
+echo idle > "$t/cw/status"; wait_for "a quiet session" "is 'still: blocked .*stopped 3s ago without saying'"
 echo "ok: crosswalk_test"

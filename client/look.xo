@@ -1,0 +1,170 @@
+// What the session of a project does right now, for the owner's assistant (`xw project
+// look`): Claude Code's own record of the conversation, shortened, and what its tab
+// shows. It leaves this machine only when it is asked for.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/json
+use std/regexp
+
+/// As much of the end of a conversation as is read.
+const TAIL = "1500000"
+const STEPS = 14
+const SCREEN_LINES = 24
+
+struct Said {
+  type_ as "type": Str = ""
+  timestamp: Str = ""
+  message: json.Value = json.Value.Null
+} derive Json
+
+/// Something that was said or done.
+struct Deed {
+  at: Time?
+  text: Str
+}
+
+/// Hides what looks like a key or a password. It can miss one: that is why whole outputs
+/// of commands are left out.
+fn mask(s: Str) -> Str {
+  let named = regexp.must("(?i)([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization)[a-z0-9_-]*[\"']?\\s*[:=]\\s*[\"']?(?:bearer\\s+|basic\\s+)?)[^\\s\"',;]+")
+  let known = regexp.must("(?i:bearer\\s+)[A-Za-z0-9._~+/=-]{8,}|\\b(?:sk-|ghp_|gho_|ghs_|github_pat_|glpat-|xox[a-z]-|xw_|AKIA|ASIA|AIza|eyJ)[A-Za-z0-9._-]{8,}|://[^/\\s:@]+:[^/\\s@]+@")
+  let long = regexp.must("[A-Za-z0-9_+=]{28,}")
+  long.replace_all_with(known.replace_all_literal(named.replace_all(s, "${"$"}{1}[hidden]"), "[hidden]"), fn(w) {
+    if w.contains_where(fn(c) { c >= '0' && c <= '9' }) && w.contains_where(fn(c) { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }) { "[hidden]" } else { w }
+  })
+}
+
+/// Masked before it is cut, so that no half of a key is left.
+fn brief(s: Str, n: Int) -> Str { commands.clip(commands.one_line(mask(s)), n) }
+
+/// What a tool is used for, in the fields that say it best.
+fn used(name: Str, input: json.Value) -> Str {
+  for k in ["description", "command", "file_path", "pattern", "query", "url", "prompt", "skill"] {
+    let v = ambient.get_str(input, k)
+    if v != "" { return "${name}: ${brief(v, 240)}" }
+  }
+  name
+}
+
+fn words_of(v: json.Value) -> Str {
+  match v {
+    json.Value.Str(s) => s
+    json.Value.List(l) => l.map(fn(b) { ambient.get_str(b, "text") }).filter(fn(s) { s != "" }).join(" ")
+    _ => ""
+  }
+}
+
+/// What was said and done, oldest first, out of the lines of a conversation. Results are
+/// left out unless they are errors.
+fn steps(text: Str) -> List[Deed] {
+  var out: List[Deed] = []
+  for l in text.lines() {
+    // The first may be the rest of one, and there are kinds nobody knows here.
+    let s = json.decode[Said](l.bytes()) ?? _ => continue
+    if s.type_ != "assistant" && s.type_ != "user" { continue }
+    let at = Time.parse_rfc3339(s.timestamp)
+    match s.message.get("content") {
+      Some(json.Value.Str(t)) => out.push(Deed{at: at, text: "${if s.type_ == "user" { "was told" } else { "said" }}: ${brief(t, 300)}"})
+      Some(json.Value.List(blocks)) => {
+        for b in blocks {
+          match ambient.get_str(b, "type") {
+            "text" => out.push(Deed{at: at, text: "${if s.type_ == "user" { "was told" } else { "said" }}: ${brief(ambient.get_str(b, "text"), 400)}"})
+            "tool_use" => out.push(Deed{at: at, text: "used ${used(ambient.get_str(b, "name"), b.get("input") ?? json.Value.Null)}"})
+            "tool_result" => if ambient.get_bool(b, "is_error", false) { out.push(Deed{at: at, text: "got an error: ${brief(words_of(b.get("content") ?? json.Value.Null), 240)}"}) }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  out
+}
+
+/// The files of a conversation: its own first, then those of the agents it started.
+fn (r: Starter) records(setup: StartSetup, session: Str) -> List[Str] uses (fs, env) {
+  if session == "" { return [] }
+  var homes = ["${r.home}/.claude"]
+  if let Some(d) = r.os.env.get("CLAUDE_CONFIG_DIR") { homes.push(d) }
+  for m in setup.models.values() {
+    if let Some(d) = m.env.get("CLAUDE_CONFIG_DIR") { homes.push(d) }
+  }
+  for h in homes {
+    for d in r.os.fs.read_dir("${h}/projects") ?? _ => [] {
+      let f = "${h}/projects/${d.name}/${session}"
+      if !(r.os.fs.exists("${f}.jsonl") ?? _ => false) { continue }
+      var out = ["${f}.jsonl"]
+      for a in r.os.fs.read_dir("${f}/subagents") ?? _ => [] {
+        if a.name.ends_with(".jsonl") { out.push("${f}/subagents/${a.name}") }
+      }
+      return out
+    }
+  }
+  []
+}
+
+/// When a session or one of its agents last wrote something down.
+fn (r: Starter) active(files: List[Str]) -> Time? uses fs {
+  var last: Time? = None
+  for f in files {
+    if let Some(i) = r.os.fs.stat(f) ?? _ => None {
+      if last.map(fn(t) { i.modified > t }) ?? true { last = Some(i.modified) }
+    }
+  }
+  last
+}
+
+/// What the assistant is told of the session of `project`.
+fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.dial, clock, proc) {
+  if !commands.is_agent_name(project) { return "that is no project" }
+  let t = r.read_tab(project)
+  if t.session == "" { return "It has no session in a tab on this machine, so only its reports are known." }
+  let now = r.os.clock.now()
+  let since = fn(at: Time?) -> Str { at.map(fn(a) { "${commands.ago((now - a).millis().max(0))} ago" }) ?? "some time ago" }
+  let files = r.records(setup, t.session)
+  let tab = match r.cw_tabs(setup) {
+    Err(e) => e
+    Ok(l) => match l.find(fn(s) { t.id != "" && s.id == t.id }) {
+      None => "its tab is closed"
+      Some(s) => match s.status {
+        "working" => "at work"
+        "dead" => "Claude has ended in its tab"
+        _ => "idle: it waits for something, or has stopped"
+      }
+    }
+  }
+  var out = "Its session: ${tab}. It last wrote something down ${since(r.active(files))}${if files.len() > 1 { ", and has started ${files.len() - 1} agents of its own" } else { "" }}.\n"
+  if let Some(f) = files.first() {
+    let text = r.os.proc.cmd("/usr/bin/tail", ["-c", TAIL, f]).output().map(fn(o) { o.stdout.to_str_lossy() }) ?? _ => ""
+    let l = steps(text)
+    let last = l[(l.len() - STEPS).max(0)..]
+    if !last.is_empty() { out += "What it did last, newest at the end (outputs are left out):\n" + last.map(fn(s) { "  ${since(s.at)}: ${s.text}\n" }).join("") }
+  }
+  let rows = mask(r.screen(setup, t)).lines().filter(fn(l) { l.trim() != "" })
+  if !rows.is_empty() { out += "On its screen now:\n" + rows[(rows.len() - SCREEN_LINES).max(0)..].map(fn(l) { "  | ${commands.clip(l, 160)}\n" }).join("") }
+  out
+}
+
+/// Answers whoever asked for a look.
+fn (r: Starter) looked[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, env, net.dial, clock, proc, e) {
+  for p in json.decode[List[Str]](call(["starts", "looks"])?.bytes()) ?? e => return Err("${e}") {
+    let _ = call(["starts", "seen", "--", p, r.look(setup, p)])?
+  }
+  Ok(())
+}
+
+test "keys are hidden, and words are not" {
+  let made_up = "abc.def-" + "123456"
+  expect(mask("send Authorization: Bearer ${made_up} x").contains(made_up)) == false
+  expect(mask("DB_PASSWORD=hunter2 run")) == "DB_PASSWORD=[hidden] run"
+  expect(mask("{\"api_key\": \"k1\"}")) == "{\"api_key\": \"[hidden]\"}"
+  expect(mask("push ghp_abcdefgh1234 to https://me:pw1@x.test/a")) == "push [hidden] to https[hidden]x.test/a"
+  expect(mask("0123456789abcdef0123456789abcdef01")) == "[hidden]"
+  expect(mask("reads /Users/me/work/a_rather_long_name_of_a_file_here.md")) == "reads /Users/me/work/a_rather_long_name_of_a_file_here.md"
+}
+
+test "steps say what was done, and errors, but no outputs" {
+  let l = steps("half a line\"}\n{\"type\":\"mode\",\"mode\":\"x\"}\n{\"type\":\"user\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"message\":{\"content\":\"do it\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"text\",\"text\":\"Now\\nthis\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"all of it\"},{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"no such file\"}]}]}}\n")
+  expect(l.map(fn(s) { s.text })) == ["was told: do it", "said: Now this", "used Bash: ls", "got an error: no such file"]
+  expect(l[0].at.is_some()) == true
+}

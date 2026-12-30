@@ -33,7 +33,8 @@ pub fn list() -> List[cli.Command] {
     cli.command("unregister", "make this session nobody's"),
     cli.command("project-run", "start the sessions of projects on this machine, each after its owner approved it, until stopped", flags: [
       cli.str_flag("setup", "which folders and models, and who is asked (default: ~/.config/xw/projects.json)"),
-      cli.duration_flag("beat", "how often to look", default: 15s),
+      cli.duration_flag("beat", "how often to look", default: 3s),
+      cli.duration_flag("quiet", "after how long its owner hears that a session has stopped without a word", default: 15m),
     ]),
     cli.command("wake-run", "tell idle sessions on this machine what came, until stopped", flags: [cli.duration_flag("beat", "how often to look", default: 15s)]),
     cli.command("skill-save", "save the skill in a folder: SKILL.md, and small files beside it", args: [cli.arg("name", "the skill's name"), cli.arg("dir", "the folder")], flags: [cli.str_flag("note", "what is new")]),
@@ -66,7 +67,7 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
       Ok("")
     }
     "project-run" => {
-      let r = Starter{os: os, home: home, file: or(args.str("setup"), "${home}/.config/xw/projects.json"), beat: args.duration("beat"), server: send.server}
+      let r = Starter{os: os, home: home, file: or(args.str("setup"), "${home}/.config/xw/projects.json"), beat: args.duration("beat"), quiet: args.duration("quiet"), server: send.server}
       r.run(fn(a: List[Str]) -> Str ! Str uses e { (send.run)(who, a) })?
       Ok("")
     }

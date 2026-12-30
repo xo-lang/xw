@@ -103,6 +103,8 @@ struct Starter {
   home: Str
   file: Str
   beat: Duration
+  /// A session that is idle this long though its project is underway has stopped.
+  quiet: Duration
   server: Str
 }
 
@@ -170,6 +172,7 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   // After a failure it is quiet for a while.
   let tell_at: Mutex[Time] = Mutex.new(r.os.clock.now())
   let showing = Atomic.new(false)
+  let looking = Atomic.new(false)
   let shown: Mutex[Shown] = Mutex.new(Shown{again: r.os.clock.now()})
   log.info("starting sessions of projects", {"setup": r.file})
   scope s {
@@ -194,6 +197,14 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
             s.spawn(fn() {
               r.show(setup, shown, call)
               showing.set(false)
+            })
+          }
+          if !looking.get() {
+            looking.set(true)
+            s.spawn(fn() {
+              // A server that is older knows no looks.
+              r.looked(setup, call).ignore_err("whoever asked hears that nobody answered")
+              looking.set(false)
             })
           }
           let busy = held.with(fn(l) { l[..] })

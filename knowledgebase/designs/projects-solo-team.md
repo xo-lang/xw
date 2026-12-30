@@ -115,6 +115,13 @@ done     -> underway, when a machine did it and its owner wants more
   while its tab is open. It refuses, and says why, when nobody would hear it. What the owner
   or the assistant sends is marked as the owner's by the role of their token.
 - `project start --wait` and `project wait` answer when there is something to say.
+- `project look` (MCP: `project_look`) shows the assistant or a lead what a session does right
+  now: its machine is asked (`starts looks`, `starts seen`) and answers from Claude Code's own
+  record and the tab's screen. It is kept in memory for a minute and never stored, because it
+  can hold anything. Outputs of commands are left out and what looks like a key is masked,
+  which can miss one.
+- A session that is idle for 15 minutes while its project is underway has stopped without a
+  word: the project is blocked, so its owner hears of it. Agents it started count as work.
 - The owner is notified when a session began to work, and when a project is blocked or
   done: once for each state, by the project's machine, or by any for one without a machine
   (`notify` in `projects.json`: a program that gets `{project, state, since_ms}`).

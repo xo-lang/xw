@@ -29,6 +29,8 @@ fn starts_command() -> cli.Command {
     cli.command("over", "a session ended", args: [id], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it"), cli.bool_flag("say", "the note says it all")]),
     cli.command("look", "it is still there; answers how the project stands, as JSON", args: [id]),
     cli.command("stuck", "its session cannot go on without the owner", args: [id, cli.rest("why", "why", min: 1)]),
+    cli.command("looks", "the projects whose sessions someone wants to see now, as JSON"),
+    cli.command("seen", "what a session does and shows, for whoever asked", args: [cli.arg("project", "its name"), cli.rest("text", "what was seen", min: 1)]),
     cli.command("closing", "the projects whose tabs this machine shall close, as JSON"),
     cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")]),
     cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
@@ -102,6 +104,22 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       let _ = tx.exec("UPDATE projects SET noticed_ms = max(noticed_ms, min(?1, since_ms)) WHERE id = ?2", [sql.int(since), sql.int(x.id)]).map_err(db_err)?
       Ok("noted\n")
     })
+  }
+  if c.sub == "looks" {
+    return Ok(p.looks.with(fn(var l) {
+      l = l.filter(fn(_n, k) { now - k.asked_ms < LOOK_KEPT_MS })
+      json.encode(l.entries().filter(fn(e) { e.1.machine == c.who && e.1.seen_ms == 0 && now - e.1.asked_ms < LOOK_SECS * 1000 }).map(fn(e) { e.0 })).to_str_lossy() + "\n"
+    }))
+  }
+  if c.sub == "seen" {
+    let name = c.args.arg("project")
+    let text = commands.clip(c.args.rest("text").join(" "), MAX_LOOK)
+    p.looks.with(fn(var l) {
+      if let Some(k) = l.get(name) {
+        if k.machine == c.who { l[name] = Look{machine: k.machine, asked_ms: k.asked_ms, seen_ms: p.store.now_ms(), text: text} }
+      }
+    })
+    return Ok("noted\n")
   }
   if c.sub == "closing" {
     var l: List[Str] = []
