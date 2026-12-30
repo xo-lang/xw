@@ -113,18 +113,66 @@ while True:
     if news: act(news)
     stop()
 P
-chmod +x "$t/bin/claude"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
+# agy: it chooses the conversation's id itself, says it only to its hooks, gives its address
+# only to the commands it runs, and takes messages there.
+cat > "$t/bin/agy" <<P
+#!/usr/bin/env python3
+t = '$t'
+P
+cat >> "$t/bin/agy" <<'P'
+import http.server, json, os, re, subprocess, sys, uuid
+a = sys.argv[1:]; get = lambda f: a[a.index(f) + 1]; home = os.path.expanduser('~/.gemini/antigravity-cli')
+if a[:2] == ['login', '--status']: sys.exit(os.path.exists(t + '/agy.out'))
+json.dump(a, open(t + '/agy.args', 'w')); conf = json.load(open(get('--settings'))); told = get('--prompt-interactive')
+assert '--no-server' in a and '--sandbox' in a and conf['agentMode'] == 'auto' and os.getcwd() == conf['trustedWorkspaces'][0]
+name = re.search(r'^The project is (.*)\. Its goal:$', told, re.M)[1]; me = conf['permissions']['allow'][0][8:-1]; assert me + ' report' in told and 'BypassSandbox' in told
+old = '--conversation' in a; id = get('--conversation') if old else str(uuid.uuid4()); assert old != ('--new-project' in a)
+log = f'{home}/brain/{id}/.system_generated/logs'; os.makedirs(log, exist_ok=True); os.makedirs(home + '/conversations', exist_ok=True); open(f'{home}/conversations/{id}.db', 'w')
+if old: open(f'{t}/{name}.resumed', 'w').write(id)
+hooks = json.load(open(get('--add-dir') + '/.agents/hooks.json'))['xw']
+def hook(event, **more):
+    out = ''
+    for c in hooks[event]: out = subprocess.run(c['command'], shell=True, input=json.dumps({'hookEventName': event, 'conversationId': id, 'rootConversationId': id} | more), capture_output=True, text=True).stdout
+    # A subagent's step: nobody may take it for the session's.
+    subprocess.run(hooks[event][0]['command'], shell=True, input=json.dumps({'hookEventName': event, 'conversationId': 'sub-1', 'rootConversationId': id}), capture_output=True, text=True)
+    return json.loads(out)
+def wrote(**k): open(log + '/transcript.jsonl', 'a').write(json.dumps({'created_at': '2026-01-02T03:04:05Z'} | k) + '\n')
+def run(*w): return subprocess.run([me, *w], check=True, capture_output=True, text=True, env=os.environ | {'ANTIGRAVITY_CONVERSATION_ID': id, 'ANTIGRAVITY_LS_ADDRESS': f'localhost:{s.server_port}', 'ANTIGRAVITY_CSRF_TOKEN': 'secret-agy'}).stdout
+def turn(n=0):
+    news = ''.join(i['systemMessage']['systemMessage'] for i in hook('PreInvocation', invocationNum=n).get('injectSteps', []))
+    if news:
+        open(f'{t}/{name}.heard', 'a').write(news + '\n')
+        for m in re.findall(r'xw msg reply (\d+)', news): run('msg', 'reply', m, 'got it')
+        run('report', name, 'underway', 'heard it'); run('report', name, 'done', 'heard: ' + re.sub(r'\s+', ' ', news.split('):\n', 1)[-1])[:120])
+    out = hook('Stop', executionNum=n)
+    if out.get('decision') == 'continue' and n < 5: open(f'{t}/{name}.heard', 'a').write(out['reason'] + '\n'); turn(n + 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers['Content-Length']))); ok = b['cascadeId'] == id and self.headers.get('x-codeium-csrf-token') == 'secret-agy'
+        self.send_response(200 if ok else 403); self.send_header('Content-Length', '0'); self.end_headers()
+        if ok: turn()
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+if not old: hook('SessionStart')
+hook('PreInvocation'); run('report', name, 'underway', 'reading')
+wrote(type='USER_INPUT', content='<USER_REQUEST>\nmake it\n</USER_REQUEST>')
+wrote(type='PLANNER_RESPONSE', model='gemini-4-neon-high', input_tokens=100, cache_read_tokens=900, output_tokens=50, content='I will make it', tool_calls=[{'name': 'run_command', 'args': {'CommandLine': '"API_TOKEN=abc123 make it"'}}])
+wrote(type='GENERIC', content='SECRET OUTPUT', exit_code=2)
+run('report', name, 'done', 'gemini made it'); hook('Stop', executionNum=0); print('> ', flush=True); s.serve_forever()
+P
+chmod +x "$t/bin/claude" "$t/bin/agy"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
 printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/tell"; chmod +x "$t/tell"; : > "$t/told"
 printf '#!/bin/sh\ncat > "%s/shown.new" && mv "%s/shown.new" "%s/shown"; cat "%s/answers" 2> /dev/null || true\n' "$t" "$t" "$t" "$t" > "$t/show"; chmod +x "$t/show"
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
 cat > "$HOME/.config/xw/projects.json" <<J
 {"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
- "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"}}}
+ "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"},
+  "gemini": {"run": ["$t/bin/agy"], "harness": "agy", "terminal": "crosswalk"}, "odd": {"run": ["$t/bin/agy"], "harness": "agy"}}}
 J
 wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
 "$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!; P+=($run)
 "$xw" --as mac wake-run --beat 200ms 2> "$t/wake.log" & P+=($!)
-new() { phone project add "$1" --model claude --machine mac --folder "$app" "${@:2}" "goal of $1" > /dev/null; phone project start "$1" > /dev/null; }
+new() { phone project add "$1" --model "${MODEL:-claude}" --machine mac --folder "$app" "${@:2}" "goal of $1" > /dev/null; phone project start "$1" > /dev/null; }
 cw() { curl -fs -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/$1"; }
 has() { cw "$1" | grep -q "\"$2\""; }
 
@@ -175,6 +223,16 @@ phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/n
 was=$(phone project list --all | sed -n 's/^good: done [^:]*: //p'); : > "$t/told"; n=$(wc -l < "$t/good.heard"); echo working > "$t/cw/status"; wait_for "work after it was done" "is 'good: underway .*working on it again'"
 echo idle > "$t/cw/status"; wait_for "done as it was" "is 'good: done'"; [ "$(phone project list --all | sed -n 's/^good: done [^:]*: //p')" = "$was" ] || fail "another result"
 sleep 1; ! grep -q '"project":"good"' "$t/told" || fail "told twice that it is done"; [ "$(wc -l < "$t/good.heard")" -eq "$n" ] || fail "the session is bothered with it"
+
+# Gemini, by agy: the same, with the conversation's id from its hook.
+touch "$t/agy.out"; MODEL=gemini new gem; wait_for "agy signed out" "is 'gem: blocked .*Gemini is signed out.*agy login'"; rm "$t/agy.out"; phone project start gem > /dev/null
+wait_for "a session of agy" "is 'gem: done .*gemini made it'"; d=$HOME/.local/state/xw/tabs/gem; id=$(cat "$d/session"); [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] || fail "which conversation it is"
+python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["boxed"] is False and "Gemini, in a Crosswalk tab, NOT in" in q["program"] and "BypassSandbox" in q["text"], q' "$t/asked" || fail "what the owner was told of agy"
+phone project look gem > "$t/look" || fail "a look at agy"; for w in 'was told: make it' 'said: I will make it' 'used run_command: API_TOKEN=\[hidden\] make it' 'exit code 2' 'Gemini 4 Neon high: 1 reply, 50 tokens written, 1k read'; do grep -q -- "$w" "$t/look" || fail "a look at agy lacks: $w"; done; ! grep -q 'abc123\|SECRET OUTPUT' "$t/look" || fail "a look at agy shows too much"
+phone msg send gem "and round" > /dev/null; wait_for "a message to agy" "is 'gem: done .*heard: .*and round'"; wait_for "its answer" "phone project show gem | grep -q 'gem-1: got it'"
+phone project close gem > /dev/null; wait_for "closed agy" "phone project show gem | grep -q 'tabs on mac: closed'"; [ "$(ls "$d")" = tab.json ] || fail "what is left of gem"
+wait_for "a start after the close" 'phone project start gem "once more" > /dev/null 2>&1'; wait_for "agy's conversation goes on" '[ "$(cat "$t/gem.resumed" 2>/dev/null)" = "$id" ]'; wait_for "agy is done again" "is 'gem: done .*gemini made it'"
+MODEL=odd new odd; wait_for "agy without a tab" "is 'odd: planned, its start was refused' && grep -q 'agy with the terminal crosswalk' '$t/run.log'"
 
 # The owner writes from their phone: a done project hears it once, though it is brought at each beat.
 says() { python3 -I -c 'import json,sys; print(json.dumps({"answers": [dict(zip(["id", "project", "text"], sys.argv[2:5]), report=int(sys.argv[5]) if len(sys.argv) > 5 else next(p["report"] for p in json.load(open(sys.argv[1]))["projects"] if p["name"] == sys.argv[3]))]}))' "$t/shown" "$@" > "$t/a.new" && mv "$t/a.new" "$t/answers"; }
@@ -231,8 +289,8 @@ for p in later good; do
   grep -q 'one more verse' "$t/args" && [ "$(cw sessions | grep -o "\"title\": \"$p-1\"" | wc -l)" -eq 1 ] || fail "what $p was told, or a second tab"
   phone project cancel $p enough > /dev/null 2>&1 || is "$p: done"
 done
-# It stops without a word: its owner hears of it, but not while an agent of its is at work.
+# It stops without a word: its owner hears of it (and so does the session, which may go on at once), but not while an agent of its is at work.
 kill -TERM "$run"; wait "$run" || fail "a polite stop"; "$xw" --as mac project-run --beat 100ms --quiet 3s 2>> "$t/run.log" & run=$!; P+=($run)
 echo working > "$t/cw/status"; new still; wait_for "a tab" "is 'still: underway .*reading'"; sleep 4; is 'still: underway' || fail "one at work was called quiet"
-echo idle > "$t/cw/status"; wait_for "a quiet session" "is 'still: blocked .*stopped 3s ago without saying'"
+echo idle > "$t/cw/status"; wait_for "a quiet session" "phone project show still | grep -q 'its session stopped 3s ago without saying'"
 echo "ok: crosswalk_test"

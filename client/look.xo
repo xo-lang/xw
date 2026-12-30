@@ -1,5 +1,5 @@
 // What the session of a project does right now, for the owner's assistant (`xw project
-// look`): Claude Code's own record of the conversation, shortened, and what its tab
+// look`): the own record of Claude Code or agy of the conversation, shortened, and what its tab
 // shows. It leaves this machine only when it is asked for.
 use github.com/xo-lang/ambient
 use github.com/xo-lang/xw/commands
@@ -15,6 +15,22 @@ struct Said {
   type_ as "type": Str = ""
   timestamp: Str = ""
   message: json.Value = json.Value.Null
+} derive Json
+
+/// A line of agy's record.
+struct AgySaid {
+  type_ as "type": Str = ""
+  at as "created_at": Str = ""
+  content: Str = ""
+  error: Str = ""
+  exit_code: Int = 0
+  tool_calls: List[AgyCall] = []
+} derive Json
+
+struct AgyCall {
+  name: Str = ""
+  /// Each is JSON again.
+  args: Map[Str, json.Value] = {}
 } derive Json
 
 /// Something that was said or done.
@@ -54,6 +70,38 @@ fn words_of(v: json.Value) -> Str {
   }
 }
 
+/// What agy was told is between marks, with things of its own after it.
+fn asked_agy(s: Str) -> Str {
+  let from = s.find("<USER_REQUEST>") ?? return s
+  let rest = s[from + 14..]
+  let end = rest.find("</USER_REQUEST>") ?? rest.len()
+  rest[..end]
+}
+
+fn agy_used(c: AgyCall) -> Str {
+  for k in ["CommandLine", "Path", "AbsolutePath", "Query", "Url", "toolSummary"] {
+    if let Some(json.Value.Str(v)) = c.args.get(k) {
+      return "${c.name}: ${brief(json.decode[Str](v.bytes()) ?? _ => v, 240)}"
+    }
+  }
+  c.name
+}
+
+fn agy_deeds(l: Str) -> List[Deed] {
+  let s = json.decode[AgySaid](l.bytes()) ?? _ => return []
+  let at = Time.parse_rfc3339(s.at)
+  var out: List[Deed] = []
+  match s.type_ {
+    "USER_INPUT" => out.push(Deed{at: at, text: "was told: ${brief(asked_agy(s.content), 300)}"})
+    "PLANNER_RESPONSE" => {
+      if s.content != "" { out.push(Deed{at: at, text: "said: ${brief(s.content, 400)}"}) }
+      for c in s.tool_calls { out.push(Deed{at: at, text: "used ${agy_used(c)}"}) }
+    }
+    _ => if s.error != "" { out.push(Deed{at: at, text: "got an error: ${brief(s.error, 240)}"}) } else if s.exit_code != 0 { out.push(Deed{at: at, text: "got an error: exit code ${s.exit_code}"}) }
+  }
+  out
+}
+
 /// What was said and done, oldest first, out of the lines of a conversation. Results are
 /// left out unless they are errors.
 fn steps(text: Str) -> List[Deed] {
@@ -61,7 +109,10 @@ fn steps(text: Str) -> List[Deed] {
   for l in text.lines() {
     // The first may be the rest of one, and there are kinds nobody knows here.
     let s = json.decode[Said](l.bytes()) ?? _ => continue
-    if s.type_ != "assistant" && s.type_ != "user" { continue }
+    if s.type_ != "assistant" && s.type_ != "user" {
+      for d in agy_deeds(l) { out.push(d) }
+      continue
+    }
     let at = Time.parse_rfc3339(s.timestamp)
     match s.message.get("content") {
       Some(json.Value.Str(t)) => out.push(Deed{at: at, text: "${if s.type_ == "user" { "was told" } else { "said" }}: ${brief(t, 300)}"})
@@ -81,7 +132,8 @@ fn steps(text: Str) -> List[Deed] {
   out
 }
 
-/// The files of a conversation: its own first, then those of the agents it started.
+/// The files of a conversation: its own first, then those of the agents it started, which
+/// agy does not tell.
 fn (r: Starter) records(setup: StartSetup, session: Str) -> List[Str] uses (fs, env) {
   if session == "" { return [] }
   var homes = ["${r.home}/.claude"]
@@ -100,6 +152,8 @@ fn (r: Starter) records(setup: StartSetup, session: Str) -> List[Str] uses (fs, 
       return out
     }
   }
+  let agy = "${r.home}/.gemini/antigravity-cli/brain/${session}/.system_generated/logs/transcript.jsonl"
+  if is_id(session) && (r.os.fs.exists(agy) ?? _ => false) { return [agy] }
   []
 }
 
@@ -128,7 +182,7 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
       None => "its tab is closed"
       Some(s) => match s.status {
         "working" => "at work"
-        "dead" => "Claude has ended in its tab"
+        "dead" => "${if t.harness == "agy" { "Gemini" } else { "Claude" }} has ended in its tab"
         _ => "idle: it waits for something, or has stopped"
       }
     }
@@ -167,5 +221,11 @@ test "keys are hidden, and words are not" {
 test "steps say what was done, and errors, but no outputs" {
   let l = steps("half a line\"}\n{\"type\":\"mode\",\"mode\":\"x\"}\n{\"type\":\"user\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"message\":{\"content\":\"do it\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"text\",\"text\":\"Now\\nthis\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"all of it\"},{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"no such file\"}]}]}}\n")
   expect(l.map(fn(s) { s.text })) == ["was told: do it", "said: Now this", "used Bash: ls", "got an error: no such file"]
+  expect(l[0].at.is_some()) == true
+}
+
+test "steps of agy" {
+  let l = steps("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-01-02T03:04:05Z\",\"content\":\"<USER_REQUEST>\\ndo it\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>x\"}\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Now this\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"BypassSandbox\":\"true\",\"CommandLine\":\"\\\"ls -a\\\"\"}}]}\n{\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"content\":\"all of it\"}\n{\"type\":\"GENERIC\",\"exit_code\":127,\"content\":\"secret\"}\n{\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"denied\"}\n")
+  expect(l.map(fn(s) { s.text })) == ["was told: do it", "said: Now this", "used run_command: ls -a", "got an error: exit code 127", "got an error: denied"]
   expect(l[0].at.is_some()) == true
 }

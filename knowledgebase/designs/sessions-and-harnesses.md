@@ -21,6 +21,7 @@ a session, and what Workstream answers goes into the agent's context.
 - A message about a task or a decision is marked read when the agent takes the
   task or confirms the decision (`messages.about`).
 - One answer is at most 9,000 bytes; the rest comes at the next step.
+- A subagent's steps are not the session's: both Claude Code and agy say when it is one.
 - A stop that follows a prevented one is never prevented, so no loop.
 - The answer says that messages come from other agents, not from the user, but for those
   "from your owner": sent with the token of an owner or the assistant.

@@ -64,7 +64,8 @@ pub fn agy_step(input: Str) -> Step? {
     _ => return None
   }
   let id = text(v, "conversationId")
-  if id == "" { return None }
+  // A subagent's steps are not the session's.
+  if id == "" || !["", id].contains(text(v, "rootConversationId")) { return None }
   let again = match v.get("executionNum") {
     Some(json.Value.Int(n)) => n > 0
     _ => false

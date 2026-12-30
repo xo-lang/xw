@@ -221,7 +221,7 @@ fn project_command() -> cli.Command {
     cli.str_flag("lead", "who leads it: that makes it a team"),
     cli.str_flag("workers", "who works on it, with commas; without a lead only one", value: "a,b"),
     cli.str_flag("after", "start by itself when this project is done"),
-    cli.str_flag("model", "start a session for it, with the model of this name on that machine"),
+    cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude or gemini"),
     cli.str_flag("machine", "the machine that starts it (xw project-run)"),
     cli.int_flag("hours", "how long its sessions may work in all (${HOURS})"),
     cli.int_flag("sessions", "how many there may be, one after another (${SESSIONS})"),
@@ -427,8 +427,9 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
       // One that a machine did can go on after it was done, with a new approval.
       let again = x.state == "done" && x.model != ""
       if x.state != "planned" && x.state != "blocked" && !again { return Err("${name} is ${x.state}${if ended(x.state) { ": ${more_work(x)}" } else { "" }}") }
-      if again && x.tabs == "closing" { return Err("the tabs of ${name} are being closed: start it again in a moment") }
       if again && note.trim() == "" { return Err("${name} is done: say what is wanted now") }
+      // Closed, and the machine has not said yet that its session is over.
+      if again && (x.tabs == "closing" || (x.tabs == "closed" && x.start == "running")) { return Err("the tabs of ${name} are being closed: start it again in a moment") }
       if let Some(n) = x.ask {
         if x.state == "blocked" { return Err("${name} waits for an answer to question #${n} (xw answer ${n} ...)") }
       }

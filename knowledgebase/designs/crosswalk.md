@@ -16,6 +16,31 @@ Control). A model in the machine's `projects.json` says so:
 | Model sign-in | a token in `secrets` | the owner's own `claude auth login` |
 | A question | ends the session; the next one reads the reports | the same session waits, and remembers |
 
+## Gemini
+
+agy (Google's Antigravity on the command line) runs in a tab the same way:
+
+    "gemini": {"run": ["/Users/me/.local/bin/agy"], "harness": "agy", "terminal": "crosswalk"}
+
+Its own `--model` in `run` picks another one than its owner's default (`agy models`). What differs:
+
+| | Claude Code | agy (1.6.6, tried 2026-12-30) |
+|---|---|---|
+| Followed from a phone | the Claude app | Antigravity, or its web page (`--remote-control`) |
+| Signed in | `claude auth status` | `agy login --status` |
+| Commands | as its owner set it | `auto` mode: in agy's own sandbox, without a network; it asks before a risky one runs outside. Only this project's `xw` runs outside without asking |
+| Trust in the folder | asked in the tab, once | given with the approval, which says so |
+| The conversation's id | chosen here | chosen by agy; its first hook writes it to `session` in the tab's folder (`hook-run agy --tab`) |
+| Hooks | in `settings.json` | `hooks/.agents/hooks.json` in the tab's folder, added with `--add-dir` |
+| Its helper agents' tokens | counted | not counted: its record does not name them |
+
+- All settings are for the session (`--settings`): nothing in its owner's `~/.gemini` changes, but that
+  each new conversation is an agy project of its own (`--new-project`), a small file in
+  `~/.gemini/config/projects`. The default project may bring other folders, which the session
+  could then write to.
+- `--no-server`, always: agy's server goes on with every interrupted conversation.
+- The session may not write to the tab's folder: hooks run outside the sandbox.
+
 ## What happens
 
 1. The approval is the same. The phone says that the session is not kept to its folder.
@@ -58,8 +83,8 @@ ended in it; the approved hours are over.
 - Claude Code shows "stop hook problem" when news came just as it finished. Nothing is wrong.
 - A restart of `project-run` forgets the approval: the tab stays, and the project is
   blocked, or done, until it is started and approved again.
-- Only Claude Code, and only one tab for a project, until teams start their workers.
-- The words Claude Code shows are how the trust question is known. When a new version
+- Only Claude Code and agy, and only one tab for a project, until teams start their workers.
+- The words on the screen are how a trust or permission question is known. When a new version
   words it differently, the reason is less exact.
 
 ## Alternatives

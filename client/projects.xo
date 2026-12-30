@@ -14,8 +14,10 @@ struct Model {
   env: Map[Str, Str] = {}
   /// Variables whose values are in files: what the program signs in to its model with.
   secrets: Map[Str, Str] = {}
-  /// `crosswalk`: Claude Code in a tab of Crosswalk, which its owner can see and
-  /// write to, also from the Claude app (tab.xo). It is in no box.
+  /// What `run` is, in a tab: `claude` (Claude Code) or `agy` (Google's Antigravity, for Gemini).
+  harness: Str = "claude"
+  /// `crosswalk`: the program in a tab of Crosswalk, which its owner can see and
+  /// write to, also from the Claude app or Antigravity (tab.xo). It is in no box.
   terminal: Str = ""
 } derive Json
 
@@ -317,6 +319,7 @@ fn (r: Starter) unfit(setup: StartSetup, x: projects.Start) -> (Model, Place) ! 
   if !commands.is_agent_name(x.project) || x.goal.len() > 4000 { return Err("that is no project") }
   let m = setup.models.get(x.model) ?? return Err("this machine knows no model '${commands.clip(x.model, 60)}' (it has ${setup.models.keys().join(", ")})")
   if m.terminal != "" && m.terminal != "crosswalk" { return Err("this machine knows no terminal '${m.terminal}' (crosswalk)") }
+  if m.harness != "claude" && (m.harness != "agy" || m.terminal == "") { return Err("the model '${x.model}' has the harness '${m.harness}': it is claude, or agy with the terminal crosswalk") }
   if m.run.is_empty() || !m.run[0].starts_with("/") { return Err("the model '${x.model}' needs a program with its whole path") }
   if x.hours < 1 || x.hours > setup.max_hours { return Err("${x.hours} hours is more than this machine allows (${setup.max_hours})") }
   if x.sessions < 1 || x.sessions > setup.max_sessions { return Err("${x.sessions} sessions are more than this machine allows (${setup.max_sessions})") }
@@ -429,7 +432,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
   var why = ""
   for n in 1..x.sessions + 1 {
     let from = r.os.clock.now()
-    let (code, note) = (if m.terminal == "" { r.session(setup, x, m, folder, turn, told(x, before), left, call) } else { r.tab(setup, x, m, folder, turn, r.told_tab(x, before), left, parked, call) }) ?? e => (-1, e)
+    let (code, note) = (if m.terminal == "" { r.session(setup, x, m, folder, turn, told(x, before), left, call) } else { r.tab(setup, x, m, folder, turn, r.told_tab(x, m, before), left, parked, call) }) ?? e => (-1, e)
     left = left - (r.os.clock.now() - from)
     log.info("a session ended", {"project": x.project, "session": n, "code": code, "note": note})
     var state = r.again(call, ["starts", "over", "--code=${code}", "--note=${commands.clip(note, 150)}"] + (if m.terminal == "" || note == "" { [] } else { ["--say"] }) + ["--", id])?
@@ -454,7 +457,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
 /// Whether the owner says yes to exactly this, and what it would be.
 fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Place, Say) ! Str uses (fs, proc, stdio) {
   let (m, at) = r.unfit(setup, x)?
-  let q = StartQuestion{start: x, folder: at.folder, new: at.new, program: if m.terminal == "" { m.run.join(" ") } else { "${m.run.join(" ")} --remote-control ${projects.session_name(x.project)}\n\nin a Crosswalk tab, NOT in the box: it can do what you can, and asks you as Claude Code does" }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { r.told_tab(x, "") }}
+  let q = StartQuestion{start: x, folder: at.folder, new: at.new, program: if m.terminal == "" { m.run.join(" ") } else { m.in_tab(projects.session_name(x.project)) }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { r.told_tab(x, m, "") }}
   if setup.approve.is_empty() {
     if !r.os.stdio.stdin_is_tty() { return Ok((m, at, Say.Nothing(why: "no approver is set, and nobody is at a terminal"))) }
     r.os.stdio.println(commands.printable("\n${x.by} wants to start project ${x.project} in ${if at.new { "the new folder " } else { "" }}${at.folder}\n${q.program}, up to ${x.sessions} sessions and ${x.hours} hours\n\n${q.text}"))

@@ -22,7 +22,7 @@ const TOOL_EVERY = 15s
 
 pub fn list() -> List[cli.Command] {
   [
-    cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")]),
+    cli.command("hook-run", "what a harness's hooks call (on the agent's machine)", args: [cli.arg("harness", "claude, hxo or agy")], flags: [cli.str_flag("tab", "agy: the folder of the project's tab it runs in, which keeps the conversation's id")]),
     cli.command("hook-config", "the setup that makes a harness call Workstream", args: [cli.arg("harness", "claude, hxo or agy")]),
     cli.command("mcp", "the team's work as MCP tools, on standard input and output (a server has them at /mcp)"),
     cli.command("hxo-panel", "the team's work as a panel of Hxo, which starts this (its stdio_plugins)"),
@@ -124,6 +124,7 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
         let step = agy_step(os.stdio.read_all() ?? e => return Err("${e}")) ?? return Ok("{}\n")
         let name = named(step.session)
         if name == "" { return Ok("{}\n") }
+        if args.str("tab") != "" && who != "" { keep_conversation(os, home, args.str("tab"), step.session, who).ignore_err("the news matters more") }
         let answer = (send.run)(name, step.args())?
         Ok(if answer == "" { "{}\n" } else { answer })
       }

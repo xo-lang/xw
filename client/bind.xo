@@ -64,6 +64,17 @@ fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
   os.fs.rename(new, file).map_err(fn(e) { "${e}" })
 }
 
+/// agy chooses the id of a conversation itself: the first hook in a project's tab notes
+/// it there, to go on with it later, and whose it is, so that it can be woken.
+fn keep_conversation(os: Os, home: Str, tab: Str, id: Str, agent: Str) -> () ! Str uses (env, fs) {
+  if !is_id(id) { return Err("that is no id") }
+  let file = "${tab}/session"
+  if (os.fs.read(file).map(fn(b) { b.to_str_lossy() }) ?? _ => "") != id { os.fs.write(file, id.bytes()).map_err(fn(e) { "${e}" })? }
+  // Noted before, it may have the address by now.
+  if bound(os.fs, home, id).map(fn(b) { b.agent }) == Some(agent) { return Ok(()) }
+  bind(os, home, Session{harness: "agy", id: id}, agent)
+}
+
 /// HOST:PORT on this machine.
 pub fn is_local(address: Str) -> Bool {
   let i = address.find(":") ?? return false

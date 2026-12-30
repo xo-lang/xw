@@ -1,5 +1,5 @@
 // Which models worked on a project, how often they replied and how many tokens that took,
-// from Claude Code's own record. Only this machine knows it: the phone gets it from here,
+// from the own record of Claude Code or agy. Only this machine knows it: the phone gets it from here,
 // and the assistant with a look.
 use github.com/xo-lang/ambient
 use github.com/xo-lang/xw/projects
@@ -10,8 +10,20 @@ struct Reply {
   message: json.Value = json.Value.Null
 } derive Json
 
-/// "claude-opus-5-6" as people say it: "Opus 5.6".
+/// A reply in agy's record: one line, with its numbers beside it.
+struct AgyReply {
+  type_ as "type": Str = ""
+  model: Str = ""
+  input as "input_tokens": Int = 0
+  cached as "cache_read_tokens": Int = 0
+  output as "output_tokens": Int = 0
+} derive Json
+
+/// "claude-opus-5-6" as people say it: "Opus 5.6"; "gemini-4-neon-low": "Gemini 4 Neon low".
 fn model_name(s: Str) -> Str {
+  if s.starts_with("gemini-") {
+    return s.split("-").filter(fn(w) { w != "" }).map(fn(w) { if ["low", "medium", "high", "xhigh"].contains(w) { w } else { "${w[..1].to_upper()}${w[1..]}" } }).join(" ")
+  }
   let l = s.trim_prefix("claude-").split("[")[0].split("-").filter(fn(w) { w != "" && w.len() < 8 })
   if !s.starts_with("claude-") || l.is_empty() { return s }
   let version = l[1..].join(".")
@@ -22,7 +34,16 @@ fn model_name(s: Str) -> Str {
 /// parts that each give its usage so far, so the last part of each counts.
 fn add_used(sum: List[projects.Used], text: Str, helper: Bool) -> List[projects.Used] {
   var last: Map[Str, projects.Used] = {}
+  var lines = 0
   for l in text.lines() {
+    if l.contains("\"PLANNER_RESPONSE\"") {
+      let r = json.decode[AgyReply](l.bytes()) ?? _ => continue
+      if r.type_ == "PLANNER_RESPONSE" && r.model != "" {
+        lines += 1
+        last["agy ${lines}"] = projects.Used{model: model_name(r.model), helper: helper, replies: 1, written: r.output, read: r.input + r.cached}
+        continue
+      }
+    }
     // Most of a long conversation is something else, and need not be parsed.
     if !l.contains("\"usage\"") || !l.contains("\"assistant\"") { continue }
     let r = json.decode[Reply](l.bytes()) ?? _ => continue
@@ -77,7 +98,12 @@ test "a reply counts once, with its last numbers" {
   expect(both.map(used_line)) == ["Opus 5.6: 2 replies, 100 tokens written, 2k read", "Haiku 5.5 (its helper agents): 1 reply, 1 tokens written, 1k read"]
 }
 
+test "replies of agy" {
+  let line = fn(out: Int) -> Str { "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-helium-low\",\"input_tokens\":10,\"cache_read_tokens\":90,\"output_tokens\":${out}}\n" }
+  expect(add_used([], line(5) + "{\"type\":\"USER_INPUT\",\"content\":\"PLANNER_RESPONSE\"}\n" + line(7), false)) == [projects.Used{model: "Gemini Helium low", helper: false, replies: 2, written: 12, read: 200}]
+}
+
 test "models and numbers as people say them" {
-  expect(["claude-opus-5-6", "claude-haiku-4-5-20251001", "claude-opus-5-6[1m]", "gemini-3"].map(model_name)) == ["Opus 5.6", "Haiku 4.5", "Opus 5.6", "gemini-3"]
+  expect(["claude-opus-5-6", "claude-haiku-4-5-20251001", "claude-opus-5-6[1m]", "gemini-3", "gemini-helium-low", "gemini-4-neon-high", "other-1"].map(model_name)) == ["Opus 5.6", "Haiku 4.5", "Opus 5.6", "Gemini 3", "Gemini Helium low", "Gemini 4 Neon high", "other-1"]
   expect([950, 16663, 999_600, 1_710_643].map(short)) == ["950", "17k", "1000k", "1.7M"]
 }
