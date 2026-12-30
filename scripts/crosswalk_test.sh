@@ -167,6 +167,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         b = json.loads(self.rfile.read(int(self.headers['Content-Length']))); m = self.path.split('/')[-1]; ok = self.headers.get('x-codeium-csrf-token') == KEY; out = b''; go = None
         if ok and m == 'new': out = str(uuid.uuid4()).encode(); go = lambda: Conv(out.decode(), b['told'], folders(b['project'])[1]).work(True)
+        elif ok and m == 'UpdateConversationAnnotations': assert b['mergeAnnotations']; open(t + '/agy.archived', 'a').write(f"{b['cascadeId']} {b['annotations']['archived']}\n")
         elif ok and m == 'CancelCascadeInvocation': open(t + '/agy.cancelled', 'a').write(b['cascadeId'] + '\n')
         elif ok and m == 'SendUserCascadeMessage':
             text = b['items'][0]['text']; c = C.get(b['cascadeId'])
@@ -272,8 +273,8 @@ i=$(cat "$HOME/.local/state/xw/tabs/inn/session"); phone project look inn > "$t/
 # Another conversation in that project is a person's own.
 c=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["xw"]["Stop"][0]["command"])' "$HOME/.local/state/xw/tabs/inn/hooks/.agents/hooks.json"); [ "$(echo '{"hookEventName":"PreInvocation","conversationId":"mine"}' | sh -c "$c")" = "{}" ] && [ "$(cat "$HOME/.local/state/xw/tabs/inn/session")" = "$i" ] || fail "it took a person's conversation"
 phone msg send inn "and round" > /dev/null; wait_for "a message into the open agy" "is 'inn: done .*heard: .*and round'"
-phone project close inn > /dev/null; wait_for "left the open agy" "phone project show inn | grep -q 'closed (its conversation stays in your agy)'"; kill -0 "$win" || fail "the window went with it"
-wait_for "a start after it" 'phone project start inn "once more" > /dev/null 2>&1'; wait_for "the same conversation there" '[ "$(cat "$t/inn.resumed" 2>/dev/null)" = "$i" ]'; wait_for "done again" "is 'inn: done .*gemini made it'"
+phone project close inn > /dev/null; wait_for "left the open agy" "phone project show inn | grep -q 'closed (its conversation is archived in your agy)'"; grep -qx "$i True" "$t/agy.archived" && [ ! -e "$HOME/.gemini/config/projects/xw-inn.json" ] || fail "it is still in the list"; kill -0 "$win" || fail "the window went with it"
+wait_for "a start after it" 'phone project start inn "once more" > /dev/null 2>&1'; wait_for "the same conversation there" '[ "$(cat "$t/inn.resumed" 2>/dev/null)" = "$i" ]'; wait_for "back in the list" '[ "$(tail -1 "$t/agy.archived")" = "$i False" ]'; wait_for "done again" "is 'inn: done .*gemini made it'"
 MODEL=gemini new slow; wait_for "a slow one" "is 'slow: underway .*reading'"; phone project cancel slow enough > /dev/null; wait_for "stopped in the open agy" 'grep -qx "$(cat "$HOME/.local/state/xw/tabs/slow/session")" "$t/agy.cancelled" 2>/dev/null'
 # The window is closed: the project says so, and goes on in a tab.
 MODEL=gemini new slower; wait_for "another" "is 'slower: underway .*reading'"; i=$(cat "$HOME/.local/state/xw/tabs/slower/session"); kill "$win"; wait_for "a closed window" "is 'slower: blocked .*agy window it worked in was closed'"

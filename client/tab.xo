@@ -510,14 +510,18 @@ fn (r: Starter) close_tabs[e: Effects](setup: StartSetup, var tries: Map[Str, Ti
   }
 }
 
-/// Forgets a session in its owner's agy. The conversation stays there: it is theirs to delete.
+/// Forgets a session in its owner's agy and archives the conversation: it is theirs to delete.
 fn (r: Starter) leave(setup: StartSetup, project: Str, t: Tab) -> Str ! Str uses (fs, net.dial, clock) {
   if r.standing(setup, project, t)? == Some("working") { return Err("not closed: its session is still working") }
   if t.group != "" && !r.cw_tabs(setup)?.any(fn(s) { s.group_id == t.group }) { r.cw(setup, "DELETE", "/groups/${t.group}").ignore_err("it may be gone") }
+  let away = r.holder(t).map(fn(b) { agy_archive(r.os, b, t.session, true).is_ok() }) ?? false
+  // Ours, and written anew at a start: without it agy lists no empty project.
+  let entry = "${r.home}/.gemini/config/projects/xw-${project}.json"
+  if r.os.fs.exists(entry) ?? _ => false { r.os.fs.remove(entry).map_err(said_fs)? }
   r.os.fs.remove_all(r.tab_dir(project)).map_err(said_fs)?
   r.os.fs.create_dir_all(r.tab_dir(project)).map_err(said_fs)?
   r.keep_tab(project, t with {group: "", id: ""})?
-  Ok("its conversation stays in your agy")
+  Ok(if away { "its conversation is archived in your agy" } else { "its conversation stays in your agy: that window is closed" })
 }
 
 fn (r: Starter) close_tab(setup: StartSetup, project: Str) -> Str ! Str uses (fs, net.dial, clock) {

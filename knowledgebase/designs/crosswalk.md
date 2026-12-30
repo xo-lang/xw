@@ -63,7 +63,8 @@ always opens a tab.
   project is theirs: the hooks ignore it (`joined` has the id of ours).
 - The window closed: the project is blocked, and started again it goes on in a tab, or in
   another open agy. Cancelled: `CancelCascadeInvocation`, and the window stays. `project close`
-  leaves the conversation there.
+  archives the conversation (`UpdateConversationAnnotations`; nothing is deleted) and removes our
+  agy project; a new start brings both back.
 - agy's id for a model is needed: `--model` in `run`, else the one its owner chose in agy.
 
 ## What happens

@@ -115,6 +115,8 @@ fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: S
     note(r.os, r.home, t.session, b)?
     r.keep_tab(x.project, t)?
     agy_call(r.os, b, "SendUserCascadeMessage", agy_body(t.session, told))?
+    // It was archived when the project was closed, and a message alone leaves it so.
+    agy_archive(r.os, b, t.session, false).ignore_err("it works all the same")
     return Ok(t)
   }
   let model = r.agy_model(m)?
@@ -127,6 +129,11 @@ fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: S
   note(r.os, r.home, id, b)?
   r.keep_tab(x.project, t)?
   Ok(t)
+}
+
+/// Puts the conversation away in its owner's list, or back in it. Nothing is deleted.
+fn agy_archive(os: Os, b: Bound, id: Str, away: Bool) -> () ! Str uses net.dial {
+  agy_call(os, b, "UpdateConversationAnnotations", "{\"cascadeId\":${json.encode_str(id)},\"annotations\":{\"archived\":${away}},\"mergeAnnotations\":true}")
 }
 
 /// A path as agy writes it.
