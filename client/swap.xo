@@ -83,9 +83,10 @@ fn (r: Starter) swap(setup: StartSetup, x: projects.Start, m: Model, name: Str, 
 fn (r: Starter) make_way(setup: StartSetup, project: Str, t: Tab) -> () ! Str uses (fs, net.dial, clock) {
   r.interrupt(setup, t)
   var why = ""
-  for _ in 0..10 {
+  for i in 0..10 {
     r.os.clock.sleep(1s)
-    match r.close_tab(setup, project) {
+    // One that was stopped may look busy on: its last hook never came. It is to go in any case.
+    match r.close_tab(setup, project, stopped: i >= 3) {
       Ok(_) => return Ok(())
       Err(e) => why = e
     }

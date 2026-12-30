@@ -611,8 +611,8 @@ fn (r: Starter) close_tabs[e: Effects](setup: StartSetup, var tries: Map[Str, Ti
 }
 
 /// Forgets a session in its owner's agy and archives the conversation: it is theirs to delete.
-fn (r: Starter) leave(setup: StartSetup, project: Str, t: Tab) -> Str ! Str uses (fs, net.dial, clock) {
-  if r.standing(setup, project, t)? == Some("working") { return Err("not closed: its session is still working") }
+fn (r: Starter) leave(setup: StartSetup, project: Str, t: Tab, stopped: Bool) -> Str ! Str uses (fs, net.dial, clock) {
+  if !stopped && r.standing(setup, project, t)? == Some("working") { return Err("not closed: its session is still working") }
   if t.group != "" && !r.cw_tabs(setup)?.any(fn(s) { s.group_id == t.group }) { r.cw(setup, "DELETE", "/groups/${t.group}").ignore_err("it may be gone") }
   let away = r.holder(t).map(fn(b) { agy_archive(r.os, b, t.session, true).is_ok() }) ?? false
   // Ours, and written anew at a start: without it agy lists no empty project.
@@ -624,12 +624,12 @@ fn (r: Starter) leave(setup: StartSetup, project: Str, t: Tab) -> Str ! Str uses
   Ok(if away { "its conversation is archived in your agy" } else { "its conversation stays in your agy: that window is closed" })
 }
 
-fn (r: Starter) close_tab(setup: StartSetup, project: Str) -> Str ! Str uses (fs, net.dial, clock) {
+fn (r: Starter) close_tab(setup: StartSetup, project: Str, stopped: Bool = false) -> Str ! Str uses (fs, net.dial, clock) {
   let t = r.read_tab(project)
-  if t.joined != "" { return r.leave(setup, project, t) }
+  if t.joined != "" { return r.leave(setup, project, t, stopped) }
   if t.group == "" && t.id == "" { return Ok("nothing was open") }
   let l = r.cw_tabs(setup).map_err(fn(e) { "not closed: ${e}" })?
-  if l.any(fn(s) { s.id == t.id && s.status == "working" }) { return Err("not closed: its session is still working") }
+  if !stopped && l.any(fn(s) { s.id == t.id && s.status == "working" }) { return Err("not closed: its session is still working") }
   if l.any(fn(s) { s.id == t.id }) { let _ = r.cw(setup, "DELETE", "/sessions/${t.id}").map_err(fn(e) { "not closed: ${e}" })? }
   let others = l.filter(fn(s) { s.group_id == t.group && s.id != t.id }).len()
   if others == 0 && r.cw_groups(setup)?.any(fn(g) { g.id == t.group }) { let _ = r.cw(setup, "DELETE", "/groups/${t.group}").map_err(fn(e) { "the group is still there: ${e}" })? }
