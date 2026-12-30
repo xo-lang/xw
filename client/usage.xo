@@ -1,0 +1,83 @@
+// Which models worked on a project, how often they replied and how many tokens that took,
+// from Claude Code's own record. Only this machine knows it: the phone gets it from here,
+// and the assistant with a look.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/projects
+use std/json
+
+struct Reply {
+  type_ as "type": Str = ""
+  message: json.Value = json.Value.Null
+} derive Json
+
+/// "claude-opus-5-6" as people say it: "Opus 5.6".
+fn model_name(s: Str) -> Str {
+  let l = s.trim_prefix("claude-").split("[")[0].split("-").filter(fn(w) { w != "" && w.len() < 8 })
+  if !s.starts_with("claude-") || l.is_empty() { return s }
+  let version = l[1..].join(".")
+  "${l[0][..1].to_upper()}${l[0][1..]}${if version == "" { "" } else { " ${version}" }}"
+}
+
+/// Adds the replies in the lines of a conversation to `sum`. A reply is written down in
+/// parts that each give its usage so far, so the last part of each counts.
+fn add_used(sum: List[projects.Used], text: Str, helper: Bool) -> List[projects.Used] {
+  var last: Map[Str, projects.Used] = {}
+  for l in text.lines() {
+    // Most of a long conversation is something else, and need not be parsed.
+    if !l.contains("\"usage\"") || !l.contains("\"assistant\"") { continue }
+    let r = json.decode[Reply](l.bytes()) ?? _ => continue
+    let id = ambient.get_str(r.message, "id")
+    let model = ambient.get_str(r.message, "model")
+    if r.type_ != "assistant" || id == "" || model == "" || model.starts_with("<") { continue }
+    let u = r.message.get("usage") ?? continue
+    let n = fn(k: Str) -> Int { ambient.get_int(u, k, 0) }
+    last[id] = projects.Used{model: model_name(model), helper: helper, replies: 1, written: n("output_tokens"), read: n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")}
+  }
+  var out = sum
+  for u in last.values() {
+    if out.any(fn(o) { o.model == u.model && o.helper == helper }) {
+      out = out.map(fn(o) { if o.model == u.model && o.helper == helper { o with {replies: o.replies + 1, written: o.written + u.written, read: o.read + u.read} } else { o } })
+    } else { out.push(u) }
+  }
+  out
+}
+
+/// What was worked out before, while the files stay as they are.
+struct Counted {
+  at: Time
+  files: Int
+  used: List[projects.Used]
+}
+
+fn (r: Starter) used(setup: StartSetup, project: Str, before: Counted?) -> Counted? uses (fs, env) {
+  let files = r.records(setup, r.read_tab(project).session)
+  let at = r.active(files)?
+  if let Some(b) = before {
+    if b.at == at && b.files == files.len() { return before }
+  }
+  var sum: List[projects.Used] = []
+  for (i, f) in files.indexed() { sum = add_used(sum, r.os.fs.read(f).map(fn(b) { b.to_str_lossy() }) ?? _ => "", i > 0) }
+  Some(Counted{at: at, files: files.len(), used: sum})
+}
+
+/// 950, 17k, 1.7M
+fn short(n: Int) -> Str {
+  if n < 1000 { "${n}" } else if n < 1_000_000 { "${(n + 500) / 1000}k" } else { "${n / 1_000_000}.${n % 1_000_000 / 100_000}M" }
+}
+
+fn used_line(u: projects.Used) -> Str {
+  "${u.model}${if u.helper { " (its helper agents)" } else { "" }}: ${u.replies} ${if u.replies == 1 { "reply" } else { "replies" }}, ${short(u.written)} tokens written, ${short(u.read)} read"
+}
+
+test "a reply counts once, with its last numbers" {
+  let line = fn(id: Str, out: Int, model: Str) -> Str { "{\"type\":\"assistant\",\"message\":{\"id\":\"${id}\",\"model\":\"${model}\",\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":1000,\"output_tokens\":${out}}}}\n" }
+  let l = add_used([], "x \"usage\" \"assistant\"\n" + line("a", 5, "claude-opus-5-6") + line("a", 70, "claude-opus-5-6") + line("b", 30, "claude-opus-5-6") + line("c", 9, "<synthetic>"), false)
+  expect(l) == [projects.Used{model: "Opus 5.6", helper: false, replies: 2, written: 100, read: 2002}]
+  let both = add_used(l, line("d", 1, "claude-haiku-5-5"), true)
+  expect(both.map(used_line)) == ["Opus 5.6: 2 replies, 100 tokens written, 2k read", "Haiku 5.5 (its helper agents): 1 reply, 1 tokens written, 1k read"]
+}
+
+test "models and numbers as people say them" {
+  expect(["claude-opus-5-6", "claude-haiku-4-5-20251001", "claude-opus-5-6[1m]", "gemini-3"].map(model_name)) == ["Opus 5.6", "Haiku 4.5", "Opus 5.6", "gemini-3"]
+  expect([950, 16663, 999_600, 1_710_643].map(short)) == ["950", "17k", "1000k", "1.7M"]
+}

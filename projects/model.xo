@@ -144,6 +144,18 @@ pub struct Overview {
   pub ask: Question? = None
   /// What was written to its session and back, the newest first.
   pub talk: List[Word] = []
+  /// Which models worked on it. Its machine fills this in; Workstream does not know it.
+  pub used: List[Used] = []
+} derive Json
+
+pub struct Used {
+  pub model: Str
+  /// By agents that its session started.
+  pub helper: Bool
+  pub replies: Int
+  /// Tokens it wrote, and those it read, most of them again and from a cache.
+  pub written: Int
+  pub read: Int
 } derive Json
 
 pub struct Word {

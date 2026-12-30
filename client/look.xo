@@ -134,6 +134,7 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
     }
   }
   var out = "Its session: ${tab}. It last wrote something down ${since(r.active(files))}${if files.len() > 1 { ", and has started ${files.len() - 1} agents of its own" } else { "" }}.\n"
+  if let Some(c) = r.used(setup, project, None) { out += c.used.map(fn(u) { "${used_line(u)}.\n" }).join("") }
   if let Some(f) = files.first() {
     let text = r.os.proc.cmd("/usr/bin/tail", ["-c", TAIL, f]).output().map(fn(o) { o.stdout.to_str_lossy() }) ?? _ => ""
     let l = steps(text)

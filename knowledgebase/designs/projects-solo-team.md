@@ -128,6 +128,8 @@ done     -> underway, when a machine did it and its owner wants more
 - The owner's phone can show how all projects stand and what was said of them: `show` in
   `projects.json` is a program that gets `{projects: [...]}` (`xw starts all`) when it
   changes and once a minute.
+- Models, replies and tokens (`client/usage.xo`) come from Claude Code's record on the
+  project's machine, for the phone and in `project look`. Workstream does not store them.
 - The owner can look at a project's files on their phone (`files` in `projects.json`,
   `client/files.xo`): a program brings what the phone wants and takes the file back. They
   never pass through Workstream's server. Only folders in which projects may work are open,

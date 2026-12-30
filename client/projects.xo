@@ -81,6 +81,8 @@ struct Shown {
   /// Whether someone may be answering now.
   open: Bool = false
   took: List[Took] = []
+  /// By project.
+  counted: Map[Str, Counted] = {}
 }
 
 struct StartQuestion {
@@ -249,25 +251,31 @@ fn (r: Starter) tell[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str !
 
 /// Shows the owner how projects stand, and passes on what they answered. After a failure
 /// it is quiet for a while.
-fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[Shown], call: fn(List[Str]) -> Str ! Str uses e) uses (proc, clock, sync, log, e) {
+fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[Shown], call: fn(List[Str]) -> Str ! Str uses e) uses (fs, env, proc, clock, sync, log, e) {
   let now = r.os.clock.now()
   let last = shown.with(fn(x) { x })
   if last.text == "" && now < last.again { return }
   let send = fn() -> Shown ! Str {
     let text = call(["starts", "all"])?
     if text == last.text && now < last.again && !last.open && last.took.is_empty() { return Ok(last) }
-    let l = json.decode[List[projects.Overview]](text.bytes()) ?? e => return Err("${e}")
+    var counted: Map[Str, Counted] = {}
+    var l: List[projects.Overview] = []
+    for p in json.decode[List[projects.Overview]](text.bytes()) ?? e => return Err("${e}") {
+      let c = if commands.is_agent_name(p.name) { r.used(setup, p.name, last.counted.get(p.name)) } else { None }
+      if let Some(c) = c { counted[p.name] = c }
+      l.push(p with {used: c.map(fn(c) { c.used }) ?? []})
+    }
     let o = r.os.proc.cmd(setup.show[0], setup.show[1..]).stdin(json.encode(AllProjects{projects: l, took: last.took})).output() ?? e => return Err("${e}")
     if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
     // A program that only shows prints something else, or nothing.
     let got = json.decode[Answers](o.stdout) ?? _ => Answers{}
-    Ok(Shown{text: text, again: now + 1m, open: l.any(fn(p) { p.report > 0 }), took: r.pass_on(got.answers, last.took, call)})
+    Ok(Shown{text: text, again: now + 1m, open: l.any(fn(p) { p.report > 0 }), took: r.pass_on(got.answers, last.took, call), counted: counted})
   }
   let next = match send() {
     Ok(x) => x
     Err(e) => {
       log.error("the owner's phone does not get how projects stand", {"error": e})
-      Shown{again: now + (if r.beat < 1s { 1s } else { 5m }), took: last.took}
+      Shown{again: now + (if r.beat < 1s { 1s } else { 5m }), took: last.took, counted: last.counted}
     }
   }
   // xo:allow XO0804 only one of these runs at a time

@@ -149,8 +149,8 @@ phone project show good | grep -q ', in a tab' || fail "how it runs"
 f=$HOME/.claude/projects/x/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["session"])' "$HOME/.local/state/xw/tabs/good/tab.json").jsonl
 python3 -I -c 'import json,sys,datetime
 n=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"); b=lambda t,c: print(json.dumps({"type":t,"timestamp":n,"message":{"role":t,"content":c}}))
-b("assistant",[{"type":"text","text":"I will make it"},{"type":"tool_use","name":"Bash","input":{"command":"API_TOKEN=abc123 make it"}}]); b("user",[{"type":"tool_result","content":"SECRET OUTPUT"},{"type":"tool_result","is_error":True,"content":"no rule to make it"}])' >> "$f"
-phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idle: it waits' 'said: I will make it' 'used Bash: API_TOKEN=\[hidden\] make it' 'got an error: no rule' 'On its screen now' '❯'; do grep -q -- "$w" "$t/look" || fail "a look lacks: $w"; done
+b("assistant",[{"type":"text","text":"I will make it"},{"type":"tool_use","name":"Bash","input":{"command":"API_TOKEN=abc123 make it"}}]); print(json.dumps({"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","content":[],"usage":{"input_tokens":3,"output_tokens":1200,"cache_read_input_tokens":2000000}}})); b("user",[{"type":"tool_result","content":"SECRET OUTPUT"},{"type":"tool_result","is_error":True,"content":"no rule to make it"}])' >> "$f"
+phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idle: it waits' 'said: I will make it' 'used Bash: API_TOKEN=\[hidden\] make it' 'got an error: no rule' 'On its screen now' '❯' 'Opus 5.6: 1 reply, 1k tokens written, 2.0M read'; do grep -q -- "$w" "$t/look" || fail "a look lacks: $w"; done
 ! grep -q 'abc123\|SECRET OUTPUT' "$t/look" || fail "a look shows too much"
 { "$xw" --as mac project look good 2>&1 || true; } | grep -q 'only a lead' || fail "anyone may look"; ! grep -aq 'I will make it' "$t"/xw.db* || fail "a look is kept"
 
@@ -162,6 +162,7 @@ phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to
 # Whoever wrote sees that it was read, and the answer; it writes to nobody else.
 wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (read)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
 wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"read\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
+grep -q '"used":\[{"model":"Opus 5.6","helper":false,"replies":1,"written":1200,"read":2000003}\]' "$t/shown" || fail "its model and tokens, for the phone"
 me=$HOME/.local/state/xw/tabs/good/xw; ! "$me" msg reply 99 hi 2> /dev/null && ! "$me" msg send phone hi 2> /dev/null || fail "it writes to anyone"; ! "$xw" --as mac project show good | grep -q 'and round (read)' || fail "anyone reads the conversation"
 wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
 # The owner's phone gets how all stand, and what was said.
