@@ -174,9 +174,11 @@ pub struct Used {
   /// By agents that its session started.
   pub helper: Bool
   pub replies: Int
-  /// Tokens it wrote, and those it read, most of them again and from a cache.
+  /// Tokens it wrote, and those it read: each reply reads the whole conversation again.
   pub written: Int
   pub read: Int
+  /// Those of `read` that came from the model's cache, which cost much less.
+  pub cached: Int = 0
 } derive Json
 
 pub struct Word {
