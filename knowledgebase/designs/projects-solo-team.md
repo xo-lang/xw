@@ -146,6 +146,10 @@ done     -> underway, when a machine did it and its owner wants more
   like one from the assistant, also when the project is done. Its `id` is its key, so that one
   brought twice counts once. `hears` says whether a session would hear one now; while one
   would, the program is called at each beat.
+- A done project whose session rested and then works for 10 seconds is `underway` again, though
+  the session has not said so (`starts again`): one thought for a minute before it reported.
+  If it stops without a report, the project is done as it was (`starts rest`), and nobody is
+  notified again.
 - Whoever starts a project hears why its machine refused, or why the owner could not be
   asked (`starts held`): "waits for approval" alone once hid that the phone never got it.
 - A start notes whether its sessions run in a tab or in the background, for the phone.

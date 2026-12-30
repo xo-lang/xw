@@ -10,6 +10,10 @@ use std/json
 use std/log
 use std/task
 
+/// So long a session works, or does not, before a done project is underway again or done again:
+/// an answer to a greeting is no work.
+const SURE = 10s
+
 /// A session that has said nothing by then is held up by something on its screen.
 const FIRST_WORD = 2m
 const LOGIN_EVERY = 5m
@@ -74,7 +78,7 @@ Its state is what your owner hears:
   end with a question to them, that is blocked, with XW ask, and not only words in this tab. What
   they may want to know but need not decide goes in --more.
 - When another project or agent has to finish first: XW report NAME waiting --on-project OTHER "for what" (or --on-agent). Then wait.
-- When your owner wants more after it is done: XW report NAME underway "what you change", and done again after it.
+- When your owner wants more after it is done: first of all, before you think it through, XW report NAME underway "what you change", and done again after it.
 
 Workstream tells you what is new while you work, and wakes you when you wait: that your
 project may go on and why, an answer to your question, a message. Those, and messages it
@@ -272,6 +276,12 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
   var loose_at = now()
   // Since when it has been doing nothing; None while it works.
   var idle: Time? = None
+  // After it was done: whether it has rested since, and since when it works again.
+  var rested = false
+  var busy: Time? = None
+  let sure = if r.beat < 1s { 1s } else { SURE }
+  // It is underway only because this program saw it at work.
+  var noticed = false
   while true {
     pause(r.os.clock, r.beat)
     if task.stop_requested() { return Ok((0, "the program that starts sessions was stopped; the tab is still open")) }
@@ -281,7 +291,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
       Ok(s) => if let Ok(l) = json.decode[projects.Stand](s.bytes()) {
         if l.report != seen {
           // Someone else let it go on: it should say so soon.
-          due = if l.by != me && l.state == "underway" { Some(now() + FIRST_WORD) } else { None }
+          noticed = l.state == "underway" && l.headline == projects.WORKS_AGAIN
+          due = if l.by != me && l.state == "underway" && !noticed { Some(now() + FIRST_WORD) } else { None }
           seen = l.report
         }
         state = l.state
@@ -305,6 +316,9 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
           None => return Ok((0, if projects.ended(state) { "" } else { "its tab was closed" }))
           Some(s) => {
             dead = if s.status == "dead" { dead + 1 } else { 0 }
+            busy = if s.status == "working" && state == "done" && rested { Some(busy ?? now()) } else { None }
+            // What it says after its report is no new work.
+            rested = state == "done" && (rested || s.status != "working")
             idle = if s.status == "working" || state != "underway" { None } else { Some(idle ?? now()) }
           }
         }
@@ -313,6 +327,13 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
     if dead >= 3 { return Ok((0, if projects.ended(state) { "" } else { "Claude ended in its tab" })) }
     if state == "done" {
       parked.with(fn(var l) { if !l.contains(x.id) { l.push(x.id) } })
+      if let Some(since) = busy {
+        if now() - since >= sure {
+          // Refused while its tab is to be closed: tried again, as it may stay.
+          busy = None
+          rested = call(["starts", "again", "--", "${x.id}"]).is_err()
+        }
+      }
       if now() >= loose_at {
         loose_at = now() + 1m
         let left = r.loose(folder)
@@ -331,7 +352,11 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
     if let Some(since) = idle {
       // An agent that it started may be at work while its screen stands still.
       let last = r.active(r.records(setup, t.session)) ?? since
-      if now() - (if last > since { last } else { since }) >= r.quiet {
+      let still = now() - (if last > since { last } else { since })
+      if noticed && still >= sure {
+        idle = None
+        call(["starts", "rest", "--", "${x.id}"]).ignore_err("it may just have said something")
+      } else if still >= r.quiet {
         idle = None
         call(["starts", "stuck", "--", "${x.id}", "its session stopped ${commands.ago(r.quiet.millis())} ago without saying how this stands: ask the assistant to look at it, or look at its tab"]).ignore_err("it may just have said something")
       }

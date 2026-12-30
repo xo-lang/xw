@@ -171,6 +171,11 @@ wait_for "how projects stand, for the phone" stands
 new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
 
+# A done project is underway while its session is at work, and done as it was if that says nothing.
+was=$(phone project list --all | sed -n 's/^good: done [^:]*: //p'); : > "$t/told"; n=$(wc -l < "$t/good.heard"); echo working > "$t/cw/status"; wait_for "work after it was done" "is 'good: underway .*working on it again'"
+echo idle > "$t/cw/status"; wait_for "done as it was" "is 'good: done'"; [ "$(phone project list --all | sed -n 's/^good: done [^:]*: //p')" = "$was" ] || fail "another result"
+sleep 1; ! grep -q '"project":"good"' "$t/told" || fail "told twice that it is done"; [ "$(wc -l < "$t/good.heard")" -eq "$n" ] || fail "the session is bothered with it"
+
 # The owner writes from their phone: a done project hears it once, though it is brought at each beat.
 says() { python3 -I -c 'import json,sys; print(json.dumps({"answers": [dict(zip(["id", "project", "text"], sys.argv[2:5]), report=int(sys.argv[5]) if len(sys.argv) > 5 else next(p["report"] for p in json.load(open(sys.argv[1]))["projects"] if p["name"] == sys.argv[3]))]}))' "$t/shown" "$@" > "$t/a.new" && mv "$t/a.new" "$t/answers"; }
 sees() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); p={x["name"]: x for x in d["projects"]}; assert eval(sys.argv[2])' "$t/shown" "$1" 2> /dev/null; }
@@ -192,7 +197,8 @@ says a3 asks "it is plugged in"; wait_for "word of a repair" "is 'asks: done .*h
 
 # Closing: not while it works, not what someone else opened, and no file.
 echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "phone project show good | grep -q 'open (not closed: its session is still working)'"; has sessions good-1 || fail "closed while it worked"
-echo idle > "$t/cw/status"; phone project close good > /dev/null; wait_for "closed" "phone project show good | grep -q 'tabs on mac: closed'"
+wait_for "which is underway then" "is 'good: underway'"; ! phone project close good 2> /dev/null || fail "closed at work"
+echo idle > "$t/cw/status"; wait_for "and done again" "is 'good: done'"; phone project close good > /dev/null; wait_for "closed" "phone project show good | grep -q 'tabs on mac: closed'"
 ! has sessions good-1 && ! has groups good && [ -e "$app/made" ] && [ "$(ls "$HOME/.local/state/xw/tabs/good")" = tab.json ] || fail "what is left of good"
 g=$(cw groups | python3 -c 'import json,sys; print(next(g["id"] for g in json.load(sys.stdin) if g["name"]=="asks"))')
 curl -fs -H 'X-Crosswalk-Token: key' -d "{\"title\":\"mine\",\"command\":\"exec sleep 60\",\"work_dir\":\"/\",\"group_id\":\"$g\"}" "http://127.0.0.1:$((port + 1))/api/v1/sessions" > /dev/null

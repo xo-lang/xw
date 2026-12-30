@@ -691,7 +691,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) show(x: Project, now: Int, as_j
 
 /// What someone else said about the projects of `agent`, and those that are new.
 fn (p: Projects[fx]) news(agent: Str) -> List[commands.Item] ! Str uses (net.dial, fs, clock) {
-  let mine = read_all(p.store.query("${SELECT} WHERE r.by <> ?1 AND (p.lead = ?1 OR EXISTS (SELECT 1 FROM json_each(p.workers) WHERE value = ?1)) AND (p.state NOT IN ('planned', 'done', 'cancelled') OR (p.state = 'cancelled' AND p.since_ms > ?2)) ORDER BY p.id", [sql.str(agent), sql.int(p.store.now_ms() - DAY_MS)])?)?
+  let mine = read_all(p.store.query("${SELECT} WHERE r.by <> ?1 AND r.headline <> '${WORKS_AGAIN}' AND (p.lead = ?1 OR EXISTS (SELECT 1 FROM json_each(p.workers) WHERE value = ?1)) AND (p.state NOT IN ('planned', 'done', 'cancelled') OR (p.state = 'cancelled' AND p.since_ms > ?2)) ORDER BY p.id", [sql.str(agent), sql.int(p.store.now_ms() - DAY_MS)])?)?
   Ok(mine.map(fn(x) {
     let how = if x.runner() == agent { "you run it; say how it stands with: xw report ${x.name} STATE HEADLINE" } else { "${x.lead} leads it" }
     commands.Item{key: "p${x.report}", text: if ended(x.state) { "project ${x.name} is cancelled, stop working on it: ${x.headline}" } else { "project ${x.name} is ${x.state}: ${x.headline}\n  goal: ${x.goal}${if x.folder == "" { "" } else { "\n  folder: ${x.folder}" }}\n  (${how})" }}

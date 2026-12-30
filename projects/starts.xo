@@ -12,6 +12,9 @@ const SHOWN_MS = 30 * DAY_MS
 const MAX_SHOWN = 40
 const MAX_REMARKS = 15
 
+/// What a machine says of a done project whose session is at work. The session need not hear it.
+pub const WORKS_AGAIN = "its session is working on it again"
+
 /// The name an answer from the owner's phone goes by.
 const OWNER = "owner"
 
@@ -37,6 +40,8 @@ fn starts_command() -> cli.Command {
     cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
     cli.command("answer", "what the owner answered on their phone to a blocked project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the answer", min: 1)], flags: [cli.int_flag("report", "the report they answered", required: true)]),
     cli.command("tell", "what the owner wrote on their phone to a project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true)]),
+    cli.command("again", "its session works though the project is done: it is underway again", args: [id]),
+    cli.command("rest", "that session stopped without a report: the project is done, as it was", args: [id]),
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
@@ -189,6 +194,23 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     "stuck" => {
       if x.state != "underway" { return Err("${x.name} is ${x.state}") }
       p.block(x.name, c.args.rest("why").join(" "))?
+      Ok("noted\n")
+    }
+    "again" => {
+      if x.state != "done" { return Err("${x.name} is ${x.state}") }
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: WORKS_AGAIN}) })?
+      Ok("noted\n")
+    }
+    "rest" => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+        let y = locked(tx, x.name)?
+        if y.state != "underway" || y.headline != WORKS_AGAIN { return Err("${y.name} has said more since") }
+        let r = tx.query("SELECT by, headline, more FROM projects_reports WHERE project = ? AND state = 'done' ORDER BY id DESC LIMIT 1", [sql.int(y.id)]).map_err(db_err)?.first() ?? return Err("${y.name} was never done")
+        enter(tx, now, y, Report{by: r.str("by").map_err(db_err)?, state: "done", headline: r.str("headline").map_err(db_err)?, more: r.str("more").map_err(db_err)?})?
+        // Its owner has heard this one.
+        let _ = tx.exec("UPDATE projects SET noticed_ms = since_ms WHERE id = ?", [sql.int(y.id)]).map_err(db_err)?
+        Ok(())
+      })?
       Ok("noted\n")
     }
     "over" => {

@@ -310,7 +310,7 @@ fn item(x: Message) -> commands.Item {
     Some(("task", id)) => "take it: xw task ack ${id}"
     Some(("decision", id)) => "confirm it: xw ack ${id}"
     // Whoever runs it may write only to who wrote to it.
-    Some(("project", p)) => "answer it now, even a greeting, for the sender sees only this: xw msg reply ${x.id} \"your answer\". When it changes what you do, say so too: xw report ${p} STATE HEADLINE"
+    Some(("project", p)) => "answer it now, even a greeting, for the sender sees only this: xw msg reply ${x.id} \"your answer\". When it asks for work, say so next, before you think it through or start: xw report ${p} underway \"what you do now\"; and done again after it"
     _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
   }
   let from = if x.of_owner && x.sender == "owner" { "your owner" } else if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }
