@@ -66,6 +66,12 @@ python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["text"]==ope
 ! grep -rq 'SECRET-KEY\|xw_' "$t/run.log" "$t/asked" "$HOME/.local/state/xw/projects" || fail "a key was written down"
 [ -z "$(ls -d "$HOME"/.local/state/xw/projects/*/ 2>/dev/null)" ] || fail "something is left of a session"
 
+
+# What was said with a first start is in what its owner reads, or their approver refuses it.
+phone project add noted --model strong --machine mac --folder "$app" "goal of noted" > /dev/null; phone project start noted "please start now" > /dev/null; wait_for "a first start with a note" "is 'noted: blocked'"
+python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); s=q["start"]; assert s["note"]=="please start now" and s["note"] in q["text"] and s["again"] is False, q' "$t/asked" || fail "what was said with a first start"
+phone project cancel noted enough > /dev/null
+
 # A question ends the session, and its answer starts the next without another approval.
 n=$(wc -l < "$t/count"); new asks; wait_for "a question" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer" "is 'asks: done .*took two'"
@@ -96,7 +102,7 @@ s=$HOME/space/fresh; phone project add fresh --model strong --machine mac --fold
 wait_for "a no to a new folder" "is 'fresh: planned, its start was refused'"; [ ! -e "$s" ] || fail "a folder without a yes"
 python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["new"] is True and q["folder"]==sys.argv[2], q' "$t/asked" "$s" || fail "its owner did not see that it is new"
 echo 0 > "$t/say"; sed -i '' 's/  mute)/  fresh|fresh2)/;s/^  fresh|fresh2) exit 4 ;;/  fresh|fresh2) echo x > here; xw report "$name" done "made here" ;;/' "$t/bin/model"
-phone project start fresh > /dev/null; wait_for "a session in a new folder" "is 'fresh: done .*made here'"; [ -s "$s/here" ] || fail "it worked elsewhere"
+phone project start fresh "please start now" > /dev/null; wait_for "a session in a new folder" "is 'fresh: done .*made here'"; [ -s "$s/here" ] || fail "it worked elsewhere"
 phone project add fresh2 --model strong --machine mac --folder "$s" "goal of fresh2" > /dev/null; phone project start fresh2 > /dev/null; wait_for "the same folder again" "is 'fresh2: done'"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["new"] is False' "$t/asked" || fail "new twice"
 rm -rf "$s"; ln -s "$HOME/closed" "$s"; new swapped --folder "$s"; wait_for "a link in its place" "is 'swapped: planned, its start was refused'"
