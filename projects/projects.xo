@@ -400,7 +400,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   if c.sub == "show" {
     let x = p.get(name)?
     let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who) { [] } else { p.talk(x)? }
-    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { "not delivered yet: it reads it after the step it is in" } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
+    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { if w.by == "" { "not delivered yet: it reads it after the step it is in" } else { "not read yet" } } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
     return Ok(p.show(x, now, c.args.bool("json"))? + (if said.is_empty() { "" } else { "messages, newest first:\n${said.join("")}" }))
   }
   if c.sub == "wait" {

@@ -172,8 +172,12 @@ fn (r: Starter) break_in(setup: StartSetup, project: Str, t: Tab) -> () ! Str us
   let b = bound(r.os.fs, r.home, id) ?? return Err("where its agy listens is not known")
   agy_call(r.os, b, "CancelCascadeInvocation", "{\"cascadeId\":${json.encode_str(id)}}")?
   if t.joined != "" { r.os.fs.write("${r.tab_dir(project)}/state", b"idle").ignore_err("its next step says more") }
-  r.os.clock.sleep(1s)
-  agy_post(r.os, b, id, text)
+  // It answers 500 until the step has ended.
+  for _ in 0..8 {
+    r.os.clock.sleep(1s)
+    if agy_post(r.os, b, id, text).is_ok() { return Ok(()) }
+  }
+  Err("agy does not take the message")
 }
 
 /// Stops what a session does now, and leaves it open.
