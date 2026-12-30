@@ -25,6 +25,7 @@ scripts/security_test.sh    # a server that lies, and a name without a token; ab
 scripts/skills_test.sh      # what a machine takes from the server, and what not; about 5 s
 scripts/projects_test.sh    # sessions started for projects, and what they cannot reach; macOS, about 10 s
 scripts/crosswalk_test.sh   # sessions in tabs, with a pretend Crosswalk, Claude and agy; macOS, about 40 s
+scripts/windows_test.sh     # the owner's own sessions, seen and connected; macOS, about 10 s
 scripts/leakcheck.sh        # before every commit and push
 ```
 

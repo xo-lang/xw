@@ -1,0 +1,323 @@
+// Sessions that the owner opened themself in a window: what is seen of them, and messages to
+// those they connected (designs/own-sessions.md). Nothing is set up in such a session. A message goes in
+// the way another program's does, and the answer is read from the session's own record.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/projects
+use std/json
+use std/log
+use std/url
+
+/// How often it is looked which there are.
+const WINDOWS_EVERY = 5s
+/// A conversation in agy counts as open for this long after its owner last wrote in it: agy
+/// does not tell which are on a screen.
+const AGY_OPEN = 48h
+/// An answer is waited for this long.
+const ANSWER_MS = 86_400_000
+
+/// What Claude Code notes of a session that runs.
+struct ClaudeSession {
+  pid: Int = 0
+  id as "sessionId": Str = ""
+  cwd: Str = ""
+  name: Str = ""
+  /// user or auto: its owner or Claude named it for what it is about. Another is made up.
+  named as "nameSource": Str = ""
+  kind: Str = ""
+  status: Str = ""
+  peer as "peerProtocol": Int = 0
+  sock as "messagingSocketPath": Str = ""
+} derive Json
+
+struct AgyPlace {
+  uri as "workspaceFolderAbsoluteUri": Str = ""
+} derive Json
+
+struct AgyNotes {
+  title: Str = ""
+  archived: Bool = false
+} derive Json
+
+struct AgyTalk {
+  summary: Str = ""
+  status: Str = ""
+  asked as "lastUserInputTime": Str = ""
+  workspaces: List[AgyPlace] = []
+  notes as "annotations": AgyNotes = AgyNotes{}
+} derive Json
+
+struct AgyTalks {
+  all as "trajectorySummaries": Map[Str, AgyTalk] = {}
+} derive Json
+
+/// A message whose answer is waited for.
+struct Awaited {
+  id: Int
+  name: Str
+  session: Str
+  at_ms: Int
+  /// What Workstream knows of it: "", delivered or read.
+  told: Str = ""
+} derive Json
+
+struct Linked {
+  name: Str
+  session: Str
+} derive Json
+
+/// What this machine keeps: which sessions their owner connected, and what they were told. Whoever can write
+/// this file can write to those sessions without it.
+struct Windows {
+  connected: List[Linked] = []
+  awaited: List[Awaited] = []
+} derive Json
+
+struct ConnectQuestion {
+  name: Str
+  title: Str
+  folder: Str
+  /// Claude or Gemini
+  program: Str
+  by: Str
+} derive Json
+
+fn (r: Starter) windows_file() -> Str { "${r.home}/.local/state/xw/windows.json" }
+
+fn (r: Starter) kept_windows() -> Windows uses fs { json.decode[Windows](r.os.fs.read(r.windows_file()) ?? _ => return Windows{}) ?? _ => Windows{} }
+
+fn (r: Starter) keep_windows(w: Windows) -> () ! Str uses fs {
+  r.os.fs.write("${r.windows_file()}.new", json.encode(w)).map_err(said_fs)?
+  r.os.fs.set_mode("${r.windows_file()}.new", 0o600).map_err(said_fs)?
+  r.os.fs.rename("${r.windows_file()}.new", r.windows_file()).map_err(said_fs)
+}
+
+/// The conversations that projects have open: those are not their owner's own.
+fn (r: Starter) of_projects() -> List[Str] uses fs {
+  var out: List[Str] = []
+  for d in r.os.fs.read_dir("${r.home}/.local/state/xw/tabs") ?? _ => [] {
+    let t = r.read_tab(d.name)
+    if t.session != "" && (t.id != "" || (r.os.fs.exists("${r.tab_dir(d.name)}/joined") ?? _ => false)) { out.push(t.session) }
+  }
+  out
+}
+
+/// The folder as people say it: from where the projects are, else from home.
+fn (r: Starter) short_folder(setup: StartSetup, dir: Str) -> Str {
+  for b in setup.new_in + [r.home] {
+    let base = b.trim_suffix("/")
+    if dir == base { return if base == r.home { "~" } else { base.split("/").last() ?? base } }
+    if let Some(rest) = dir.cut_prefix("${base}/") { return if base == r.home { "~/${rest}" } else { rest } }
+  }
+  dir
+}
+
+fn (r: Starter) open_windows(setup: StartSetup) -> List[projects.Window] uses (fs, net.dial, proc, clock) {
+  let taken = r.of_projects()
+  var out: List[projects.Window] = []
+  // One that was killed leaves its file behind, and the same conversation may be open again.
+  let alive = r.os.proc.cmd("/bin/ps", ["-ax", "-o", "pid="]).output().map(fn(o) { o.stdout.to_str_lossy().fields() }) ?? _ => []
+  for f in r.os.fs.read_dir("${r.home}/.claude/sessions") ?? _ => [] {
+    if f.is_dir || !f.name.ends_with(".json") { continue }
+    let s = json.decode[ClaudeSession](r.os.fs.read(f.path) ?? _ => continue) ?? _ => continue
+    if s.kind != "interactive" || s.peer != 1 || s.sock == "" || !is_id(s.id) || taken.contains(s.id) || !alive.contains("${s.pid}") || out.any(fn(o) { o.session == s.id }) { continue }
+    let folder = r.short_folder(setup, s.cwd)
+    out.push(projects.Window{session: s.id, harness: "claude", title: if s.name != "" && ["user", "auto"].contains(s.named) { s.name } else { folder.split("/").last() ?? "session" }, folder: folder, state: if s.status == "idle" { "idle" } else if s.status == "waiting" { "waiting" } else { "working" }})
+  }
+  if let Some(b) = r.open_agy() {
+    let all = json.decode[AgyTalks](agy_get(r.os, b, "GetAllCascadeTrajectories", "{}") ?? _ => return out) ?? _ => return out
+    let since = r.os.clock.now() - AGY_OPEN
+    for (id, t) in all.all.entries() {
+      let title = if t.notes.title != "" { t.notes.title } else { t.summary }
+      if !is_id(id) || t.notes.archived || title == "" || taken.contains(id) || !(Time.parse_rfc3339(t.asked).map(fn(a) { a > since }) ?? false) { continue }
+      let dir = t.workspaces.first().map(fn(w) { w.uri.trim_prefix("file://") }) ?? ""
+      out.push(projects.Window{session: id, harness: "agy", title: title, folder: r.short_folder(setup, url.path_unescape(dir) ?? _ => dir), state: if t.status == "CASCADE_RUN_STATUS_IDLE" { "idle" } else { "working" }})
+    }
+  }
+  out
+}
+
+/// What a session is told, with a mark to find it by in its record.
+fn window_text(id: Int, words: Str) -> Str {
+  "${window_mark(id)}from the owner of this Mac, who connected this session to Workstream and wrote this on their phone or had their assistant pass it on:\n\n${words}\n\nAnswer in your normal reply here: the last thing you say is passed back to them. You need no tool or command to answer."
+}
+
+const MARK = "Workstream message #"
+
+fn window_mark(id: Int) -> Str { "${MARK}${id} " }
+
+/// How far a session is with the message `id`, from the lines of its record: "" while that does not
+/// show it, then `delivered`, `read` once it has gone on, `answered` with what it said last, or `lost`
+/// when it was stopped or its owner wrote something else before it was done. agy goes on by itself after
+/// it said something, when a command it started ends: all that it said counts, once it is `idle`.
+fn answer_in(text: Str, id: Int, idle: Bool) -> (Str, Str) {
+  var state = ""
+  var said_agy: List[Str] = []
+  for l in text.lines() {
+    if state == "" {
+      // It is in Claude Code's queue before it is in the conversation.
+      if l.contains(window_mark(id)) && !l.contains("\"type\":\"queue-operation\"") { state = "delivered" }
+      continue
+    }
+    if l.contains("\"PLANNER_RESPONSE\"") || l.contains("\"USER_INPUT\"") {
+      let a = json.decode[AgySaid](l.bytes()) ?? _ => continue
+      if a.type_ == "USER_INPUT" && !a.content.contains(MARK) { return if said_agy.is_empty() { ("lost", "") } else { ("answered", said_agy.join("\n\n")) } }
+      if a.type_ == "PLANNER_RESPONSE" {
+        if a.content.trim() != "" && a.tool_calls.is_empty() { said_agy.push(a.content.trim()) }
+        state = "read"
+      }
+      continue
+    }
+    if !l.contains("\"assistant\"") && !l.contains("\"user\"") { continue }
+    let v = json.parse_value(l) ?? _ => continue
+    let m = v.get("message") ?? continue
+    match ambient.get_str(v, "type") {
+      "assistant" => {
+        // Helpers write in files of their own, or beside it.
+        if ambient.get_bool(v, "isSidechain", false) { continue }
+        state = "read"
+        let said = words_of(m.get("content") ?? json.Value.Null).trim()
+        if said != "" && ambient.get_str(m, "stop_reason") == "end_turn" { return ("answered", said) }
+      }
+      "user" => {
+        if ambient.get_bool(v, "isMeta", false) || ambient.get_bool(v, "isSidechain", false) || l.contains("\"tool_result\"") { continue }
+        let kind = v.get("origin").map(fn(o) { ambient.get_str(o, "kind") }) ?? ""
+        if kind != "" && kind != "human" { continue }
+        if words_of(m.get("content") ?? json.Value.Null).trim() != "" { return ("lost", "") }
+      }
+      _ => {}
+    }
+  }
+  if idle && !said_agy.is_empty() { ("answered", said_agy.join("\n\n")) } else { (state, "") }
+}
+
+/// The end of a session's record.
+fn (r: Starter) tail_of(setup: StartSetup, session: Str) -> Str uses (fs, env, proc) {
+  let f = r.records(setup, session).first() ?? return ""
+  r.os.proc.cmd("/usr/bin/tail", ["-c", TAIL, f]).output().map(fn(o) { o.stdout.to_str_lossy() }) ?? _ => ""
+}
+
+fn (r: Starter) give(w: projects.WindowMessage, harness: Str) -> () ! Str uses (fs, net.dial, clock) {
+  let text = window_text(w.id, w.text)
+  if harness == "agy" {
+    let b = r.open_agy() ?? return Err("no agy is open")
+    // As that conversation has it: with none named, agy takes the one it began with.
+    return agy_post(r.os, b, w.session, text)
+  }
+  var last: Result[(), Str] = Err("its window is closed")
+  for sock in claude_sockets(r.os.fs, r.home, w.session) {
+    last = post(r.os, sock, claude_line("xw-window-${w.id}", text))
+    if last == Ok(()) { break }
+  }
+  last
+}
+
+/// Says which sessions are open, brings messages to the connected ones, and their answers back. Returns
+/// the one its owner is to be asked about.
+fn (r: Starter) windows[e: Effects](setup: StartSetup, mine: Mutex[Windows], call: fn(List[Str]) -> Str ! Str uses e) -> projects.WindowAsk? ! Str uses (fs, env, net.dial, clock, proc, sync, log, e) {
+  let kept = mine.with(fn(w) { w })
+  let l = r.open_windows(setup).map(fn(w) { w with {connected: kept.connected.any(fn(c) { c.session == w.session })} })
+  let work = json.decode[projects.WindowWork](call(["starts", "windows", "--", json.encode(l).to_str_lossy()])?.bytes()) ?? e => return Err("${e}")
+  // Under the lock, for a yes of the owner may come at any time.
+  let change = fn(f: fn(Windows) -> Windows) -> () ! Str uses (sync, fs) {
+    let done = mine.with(fn(var w) -> Result[(), Str] {
+      let next = f(w)
+      if json.encode(next) == json.encode(w) { return Ok(()) }
+      let wrote = r.keep_windows(next)
+      if wrote.is_ok() { w = next }
+      wrote
+    })
+    done
+  }
+  if !work.leave.is_empty() { change(fn(w) { Windows{connected: w.connected.filter(fn(s) { !work.leave.contains(s.session) }), awaited: w.awaited.filter(fn(a) { !work.leave.contains(a.session) })} })? }
+  for m in work.send {
+    let w = l.find(fn(w) { w.session == m.session }) ?? continue
+    // Whatever a server says.
+    if !w.connected || work.leave.contains(m.session) || kept.awaited.any(fn(a) { a.id == m.id }) { continue }
+    // Noted first: told twice is worse than not at all, which its owner sees.
+    let new = Awaited{id: m.id, name: m.name, session: m.session, at_ms: r.os.clock.now().unix_millis()}
+    // xo:allow XO0804 only `connect` runs beside this, and it only adds
+    change(fn(k) { k with {awaited: k.awaited + [new]} })?
+    if let Err(e) = r.give(m, w.harness) {
+      log.warn("a message did not reach a session of the owner", {"window": m.name, "error": e})
+      // xo:allow XO0804 only `connect` runs beside this, and it only adds
+      change(fn(k) { k with {awaited: k.awaited.filter(fn(a) { a.id != m.id })} })?
+      continue
+    }
+    log.info("told a session of the owner", {"window": m.name})
+  }
+  // The newest first: what answers several at once is passed back as the answer to the last.
+  var given: List[(Str, Str, Int)] = []
+  // xo:allow XO0804 only `connect` runs beside this, and it only adds
+  for a in mine.with(fn(w) { w.awaited }).reverse() {
+    let idle = l.any(fn(w) { w.session == a.session && w.state == "idle" })
+    let (seen, text) = answer_in(r.tail_of(setup, a.session), a.id, idle)
+    let late = r.os.clock.now().unix_millis() - a.at_ms > ANSWER_MS
+    let state = if seen == "answered" || seen == "lost" { seen } else if late { "lost" } else if seen == "" { "delivered" } else { seen }
+    // A record's end may no longer show it.
+    if state == a.told || (state == "delivered" && a.told == "read") { continue }
+    let same = given.find(fn(g) { g.0 == a.session && g.1 == text })
+    if text != "" { given.push((a.session, text, a.id)) }
+    let words = same.map(fn(g) { "(answered together with your message #${g.2})" }) ?? commands.clip(mask(text), 7900)
+    let _ = call(["starts", "window-said", "--", a.name, "${a.id}", state] + (if text == "" { [] } else { [words] }))?
+    change(fn(w) { w with {awaited: if state == "answered" || state == "lost" { w.awaited.filter(fn(o) { o.id != a.id }) } else { w.awaited.map(fn(o) { if o.id == a.id { o with {told: state} } else { o } }) }} })?
+  }
+  Ok(work.ask.first())
+}
+
+/// Asks the owner whether a session of theirs is connected.
+fn (r: Starter) connect[e: Effects](setup: StartSetup, w: projects.WindowAsk, mine: Mutex[Windows], call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, proc, sync, log, e) {
+  let answer = if setup.connect.is_empty() { Ok(Say.Nothing(why: "no program asks the owner about this (connect, in projects.json)")) } else { ask_program(r.os, setup.connect, json.encode(ConnectQuestion{name: w.name, title: w.title, folder: w.folder, program: if w.harness == "agy" { "Gemini" } else { "Claude" }, by: w.by})) }
+  let (said, why) = match answer {
+    Ok(Say.Yes) => ("yes", "")
+    Ok(Say.No) => ("no", "")
+    Ok(Say.Nothing(why)) => ("held", why)
+    Err(e) => ("held", e)
+  }
+  log.info("asked about a session of the owner", {"window": w.name, "answer": said, "why": why})
+  // It may not be wanted any more: then nothing is connected.
+  let _ = call(["starts", "window-asked", "--", w.name, said] + (if why == "" { [] } else { [why] }))?
+  if said != "yes" { return Ok(()) }
+  let done = mine.with(fn(var k) -> Result[(), Str] {
+    let next = k with {connected: k.connected.filter(fn(s) { s.session != w.session }) + [Linked{name: w.name, session: w.session}]}
+    let wrote = r.keep_windows(next)
+    if wrote.is_ok() { k = next }
+    wrote
+  })
+  done
+}
+
+/// What a connected session did last.
+fn (r: Starter) look_window(setup: StartSetup, session: Str) -> Str uses (fs, env, proc, clock) {
+  let files = r.records(setup, session)
+  if files.is_empty() { return "It has written nothing down yet." }
+  "It last wrote something down ${r.since(r.active(files))}.\n${r.deeds_of(files[0])}"
+}
+
+test "how far a session is with a message" {
+  let told = "{\"type\":\"user\",\"isMeta\":true,\"origin\":{\"kind\":\"peer\"},\"message\":{\"content\":\"x Workstream message #7 from\"}}\n"
+  let says = fn(why: Str, t: Str) -> Str { "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"${why}\",\"content\":[{\"type\":\"text\",\"text\":\"${t}\"}]}}\n" }
+  let queued = "{\"type\":\"queue-operation\",\"content\":\"Workstream message #7 from\"}\n"
+  expect(answer_in(says("end_turn", "before") + queued, 7, true)) == ("", "")
+  expect(answer_in(told, 7, true)) == ("delivered", "")
+  // Another number that begins the same.
+  expect(answer_in(told, 70, true)) == ("", "")
+  expect(answer_in(told + says("tool_use", "I look"), 7, true)) == ("read", "")
+  let result = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}}\n"
+  expect(answer_in(told + says("tool_use", "I look") + result + says("end_turn", "It is 51."), 7, true)) == ("answered", "It is 51.")
+  // Its owner stopped it, or went on with something else: what it says then is not the answer.
+  expect(answer_in(told + says("tool_use", "I look") + "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}\n" + says("end_turn", "no"), 7, true)) == ("lost", "")
+}
+
+test "how far agy is with a message" {
+  let told = "{\"type\":\"USER_INPUT\",\"content\":\"Workstream message #7 from\"}\n"
+  let step = "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"I look\",\"tool_calls\":[{\"name\":\"x\"}]}\n"
+  expect(answer_in(told + step, 7, true)) == ("read", "")
+  expect(answer_in(told + step + "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"It is 51.\"}\n", 7, true)) == ("answered", "It is 51.")
+  // Told again meanwhile, it answers both at the end; its owner's own word is the end of it.
+  let blue = "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"blue\"}\n"
+  let both = told + step + told.replace("#7", "#8") + blue.replace("blue", "51")
+  expect([answer_in(both, 7, false), answer_in(both + blue, 7, true), answer_in(both + blue, 8, true)]) == [("read", ""), ("answered", "51\n\nblue"), ("answered", "51\n\nblue")]
+  let own = "{\"type\":\"USER_INPUT\",\"content\":\"now this\"}\n"
+  expect([answer_in(told + step + own + blue, 7, true), answer_in(told + blue + own + step, 7, false)]) == [("lost", ""), ("answered", "blue")]
+}

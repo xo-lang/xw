@@ -1,0 +1,308 @@
+// Sessions that the owner opened themself in a window of their own (designs/own-sessions.md).
+// Their machine says which there are: name, folder and whether they are busy, and no more. One takes
+// messages only after its owner connected it: they approve that on their phone, and the machine
+// keeps the answer, so that nothing here can reach a session they did not connect.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/cli
+use std/json
+use std/sql
+
+const WINDOWS = """
+-- +goose Up
+CREATE TABLE projects_windows (
+  name TEXT PRIMARY KEY,
+  machine TEXT NOT NULL,
+  session TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  title TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  -- idle, working, waiting (for its owner, at its screen) or closed
+  state TEXT NOT NULL,
+  since_ms INTEGER NOT NULL,
+  -- '', wanted, refused, connected or leaving
+  link TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  by TEXT NOT NULL DEFAULT '',
+  UNIQUE (machine, session)
+);
+"""
+
+/// What the name of each starts with, so that none is taken for a project.
+pub const OWN = "my-"
+/// What a message to one is about: `project:window:NAME`.
+const ABOUT_WINDOW = "window:"
+const MAX_WINDOWS = 40
+
+/// An open session, as its machine sees it.
+pub struct Window {
+  pub session: Str
+  /// claude or agy
+  pub harness: Str
+  pub title: Str
+  pub folder: Str
+  pub state: Str
+  /// Its owner connected it: only the machine knows.
+  pub connected: Bool = false
+} derive Json
+
+/// What the machine shall do.
+pub struct WindowWork {
+  /// Ask the owner whether this one is connected.
+  pub ask: List[WindowAsk] = []
+  /// No longer connected.
+  pub leave: List[Str] = []
+  pub send: List[WindowMessage] = []
+} derive Json
+
+pub struct WindowAsk {
+  pub name: Str
+  pub session: Str
+  pub harness: Str
+  pub title: Str
+  pub folder: Str
+  /// Who wants it.
+  pub by: Str
+} derive Json
+
+pub struct WindowMessage {
+  pub id: Int
+  pub name: Str
+  pub session: Str
+  pub text: Str
+} derive Json
+
+struct WindowRow {
+  name: Str
+  machine: Str
+  session: Str
+  harness: Str
+  title: Str
+  folder: Str
+  state: Str
+  since_ms: Int
+  link: Str
+  note: Str
+  by: Str
+}
+
+struct Waits {
+  id: Int
+  body: Str
+  delivered_ms: Int?
+} derive Json
+
+fn window_command() -> cli.Command {
+  let name = cli.arg("name", "its name, like my-crosswalk")
+  cli.command("window", "the sessions that the owner opened themself on their machines", commands: [
+    cli.command("list", "which there are, in which folder, and whether they are busy"),
+    cli.command("connect", "let the assistant see what it does and write to it: its owner approves that on their phone (leads, the assistant)", args: [name]),
+    cli.command("show", "what it does now, and what was written to it and back (leads, the assistant)", args: [name]),
+    cli.command("disconnect", "take that back (leads, the assistant)", args: [name]),
+  ])
+}
+
+/// What `xw project-run` calls about them.
+fn window_starts() -> List[cli.Command] {
+  let name = cli.arg("name", "the window's name")
+  [
+    cli.command("windows", "the sessions its owner has open; answers what to do about them, as JSON", args: [cli.arg("list", "as JSON")]),
+    cli.command("window-asked", "what the owner said to connecting one", args: [name, cli.arg("answer", "yes, no or held"), cli.rest("why", "why")]),
+    cli.command("window-said", "what became of a message to one", args: [name, cli.arg("message", "its number"), cli.arg("state", "delivered, read, answered or lost"), cli.rest("text", "the answer")]),
+    cli.command("window-tell", "what the owner wrote on their phone to one", args: [name, cli.rest("text", "the message", min: 1)], flags: [cli.str_flag("key", "its own, so that it counts once", required: true)]),
+    cli.command("window-all", "how they stand, for the owner's phone, as JSON"),
+  ]
+}
+
+/// `Visor bugs & more` as `my-visor-bugs-more`.
+fn window_name(title: Str) -> Str {
+  var out = ""
+  for c in title.to_lower().runes() {
+    let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+    if plain { out += "${c}" } else if out != "" && !out.ends_with("-") { out += "-" }
+    if out.len() >= 36 { break }
+  }
+  out = out.trim_suffix("-")
+  "${OWN}${if out == "" { "session" } else { out }}"
+}
+
+fn windows_of(rows: List[sql.Row]) -> List[WindowRow] ! Str {
+  var out: List[WindowRow] = []
+  for r in rows {
+    let s = fn(k: Str) -> Str ! Str { r.str(k).map_err(db_err) }
+    out.push(WindowRow{name: s("name")?, machine: s("machine")?, session: s("session")?, harness: s("harness")?, title: s("title")?, folder: s("folder")?, state: s("state")?, since_ms: r.int("since_ms").map_err(db_err)?, link: s("link")?, note: s("note")?, by: s("by")?})
+  }
+  Ok(out)
+}
+
+fn (w: WindowRow) line(now: Int) -> Str {
+  let program = if w.harness == "agy" { "Gemini" } else { "Claude" }
+  let how = match w.state {
+    "working" => "at work"
+    "waiting" => "waits for its owner at its screen"
+    "closed" => "its window is closed"
+    _ => "idle for ${commands.ago((now - w.since_ms).max(0))}"
+  }
+  let link = match w.link {
+    "connected" => "connected"
+    "wanted" => "waits for its owner to approve connecting it on their phone${if w.note == "" { "" } else { " (${w.note})" }}"
+    "refused" => "its owner did not want it connected"
+    _ => "not connected"
+  }
+  "${w.name}: \"${w.title}\", ${program} in ${w.folder}, ${how}; ${link}"
+}
+
+fn (p: Projects[fx]) window(name: Str) -> WindowRow ! Str uses (net.dial, fs) {
+  windows_of(p.store.query("SELECT * FROM projects_windows WHERE name = ?", [sql.str(name)])?)?.first().or_err("no open session '${name}' (xw window list has them)")
+}
+
+fn (p: Projects[fx]) windows() -> List[WindowRow] ! Str uses (net.dial, fs) {
+  windows_of(p.store.query("SELECT * FROM projects_windows ORDER BY state = 'closed', link <> 'connected', since_ms DESC", [])?)
+}
+
+/// Why nobody hears a message to it now.
+fn (w: WindowRow) deaf() -> Str? {
+  if w.link != "connected" { return Some("${w.name} is not connected, so it hears nothing: xw window connect ${w.name} asks its owner on their phone") }
+  if w.state == "closed" { return Some("the window of ${w.name} is closed: it hears nothing until its owner opens that conversation again") }
+  None
+}
+
+fn (p: Projects[fx]) window_talk(name: Str) -> List[Word] ! Str uses (sync, fx) { p.words(ABOUT_WINDOW + name) }
+
+fn (p: Projects[fx]) window_run(c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  let now = p.store.now_ms()
+  if !c.lead && !c.assistant && !c.owner { return Err("only a lead or the owner's assistant sees the owner's own sessions") }
+  if c.sub == "list" {
+    let l = p.windows()?
+    if l.is_empty() { return Ok("no open sessions are known: xw project-run says which there are on its machine\n") }
+    return Ok(l.map(fn(w) { w.line(now) + "\n" }).join(""))
+  }
+  let w = p.window(c.args.arg("name"))?
+  let link = fn(to: Str) -> () ! Str uses (net.dial, fs, sync) {
+    p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE projects_windows SET link = ?1, note = '', by = ?2 WHERE name = ?3", [sql.str(to), sql.str(c.who), sql.str(w.name)]).map_err(db_err)?
+      Ok(())
+    })
+  }
+  match c.sub {
+    "connect" => {
+      if w.link == "connected" { return Ok("${w.name} is connected already\n") }
+      if w.state == "closed" { return Err("the window of ${w.name} is closed") }
+      link("wanted")?
+      Ok("the owner is asked on their phone; once they approve, write to it like to a project (xw msg send ${w.name} ...)\n")
+    }
+    "disconnect" => {
+      if w.link == "" { return Ok("${w.name} is not connected\n") }
+      link(if w.link == "connected" { "leaving" } else { "" })?
+      Ok("${w.name} gets no more messages, and nobody sees what it does\n")
+    }
+    _ => {
+      var out = w.line(now) + "\n"
+      let l = p.window_talk(w.name)?
+      if !l.is_empty() { out += "What was written, the newest first:\n" + l.map(fn(m) { "  ${commands.ago((now - m.at_ms).max(0))} ago, ${if m.by == "" { "the owner" } else { m.by }}: ${commands.indent(m.text)}${if m.by == "" { " (${if m.state == "answered" || m.state == "delivered" { m.state } else if m.state == "read" { "read, not answered yet" } else { "not delivered yet" }})" } else { "" }}\n" }).join("") }
+      if w.link != "connected" { return Ok(out + "What it does is seen only once it is connected.\n") }
+      Ok("${out}${p.glance(w.name, w.machine)?}\n")
+    }
+  }
+}
+
+/// What a machine sees, and what it shall do.
+fn (p: Projects[fx]) windows_here(machine: Str, text: Str) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  let l = json.decode[List[Window]](text.bytes()) ?? e => return Err("${e}")
+  let now = p.store.now_ms()
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let was = windows_of(tx.query("SELECT * FROM projects_windows WHERE machine = ?", [sql.str(machine)]).map_err(db_err)?)?
+    for w in l[..l.len().min(MAX_WINDOWS)] {
+      let title = commands.clip(commands.one_line(w.title), 120)
+      let folder = commands.clip(commands.one_line(w.folder), 300)
+      match was.find(fn(o) { o.session == w.session }) {
+        Some(o) => {
+          let link = if w.connected { if o.link == "leaving" { "leaving" } else { "connected" } } else if o.link == "connected" || o.link == "leaving" { "" } else { o.link }
+          if o.title == title && o.folder == folder && o.state == w.state && o.link == link { continue }
+          let _ = tx.exec("UPDATE projects_windows SET title = ?1, folder = ?2, since_ms = CASE WHEN state = ?3 THEN since_ms ELSE ?4 END, state = ?3, link = ?5 WHERE name = ?6", [sql.str(title), sql.str(folder), sql.str(w.state), sql.int(now), sql.str(link), sql.str(o.name)]).map_err(db_err)?
+        }
+        None => {
+          // It keeps this name, also when its title changes.
+          let base = window_name(title)
+          var name = base
+          var n = 2
+          while !tx.query("SELECT 1 FROM projects_windows WHERE name = ?1 UNION SELECT 1 FROM projects WHERE name = ?1", [sql.str(name)]).map_err(db_err)?.is_empty() {
+            name = "${base}-${n}"
+            n += 1
+          }
+          let _ = tx.exec("INSERT INTO projects_windows (name, machine, session, harness, title, folder, state, since_ms, link) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [sql.str(name), sql.str(machine), sql.str(w.session), sql.str(w.harness), sql.str(title), sql.str(folder), sql.str(w.state), sql.int(now), sql.str(if w.connected { "connected" } else { "" })]).map_err(db_err)?
+        }
+      }
+    }
+    for o in was {
+      if o.state == "closed" || l.any(fn(w) { w.session == o.session }) { continue }
+      // The same conversation may be opened again, and is connected then as it was.
+      let _ = if o.link == "connected" { tx.exec("UPDATE projects_windows SET state = 'closed', since_ms = ? WHERE name = ?", [sql.int(now), sql.str(o.name)]) } else { tx.exec("DELETE FROM projects_windows WHERE name = ?", [sql.str(o.name)]) }.map_err(db_err)?
+    }
+    Ok(())
+  })?
+  var work = WindowWork{}
+  for w in p.windows()? {
+    if w.machine != machine { continue }
+    if w.link == "wanted" { work.ask.push(WindowAsk{name: w.name, session: w.session, harness: w.harness, title: w.title, folder: w.folder, by: w.by}) }
+    if w.link == "leaving" { work.leave.push(w.session) }
+    if w.deaf().is_some() || !p.ctx.has_service("messages:inbox") { continue }
+    let mine = json.from_value[List[Waits]](p.ctx.call_service("messages:inbox", ambient.jobj([("agent", ambient.jstr(w.name))]))?).map_err(fn(e) { "messages:inbox: ${e}" })?
+    for m in mine {
+      if m.delivered_ms.is_none() { work.send.push(WindowMessage{id: m.id, name: w.name, session: w.session, text: m.body}) }
+    }
+  }
+  Ok(json.encode(work).to_str_lossy() + "\n")
+}
+
+fn (p: Projects[fx]) window_starts_run(c: commands.Call) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  if c.sub == "windows" { return p.windows_here(c.who, c.args.arg("list")) }
+  if c.sub == "window-all" {
+    var l: List[Overview] = []
+    for w in p.windows()? {
+      if w.machine != c.who || (w.state == "closed" && p.store.now_ms() - w.since_ms > DAY_MS) { continue }
+      l.push(Overview{name: w.name, goal: w.title, state: if w.state == "working" { "underway" } else { "waiting" }, since_ms: w.since_ms, folder: w.folder, reports: [], runs: "window", held: if w.state == "closed" { "closed" } else if w.link == "leaving" { "" } else { w.link }, hears: w.deaf().is_none(), talk: p.window_talk(w.name)?, model: w.harness})
+    }
+    return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  let w = p.window(c.args.arg("name"))?
+  if w.machine != c.who { return Err("${w.name} is not on ${c.who}") }
+  if c.sub == "window-tell" {
+    let words = c.args.rest("text").join(" ")
+    let key = c.args.str("key")
+    // So that the machine can tell a no from a server that is not there.
+    if words.trim() == "" || words.len() > MAX_MORE { return Err("answer: a message has 1 to ${MAX_MORE} bytes") }
+    if key.len() < 16 || key.len() > 64 { return Err("answer: that is no key") }
+    if let Some(why) = w.deaf() { return Err("answer: ${why}") }
+    let _ = p.ctx.call_service("messages:owner", ambient.jobj([("from", ambient.jstr(OWNER)), ("to", ambient.jstr(w.name)), ("project", ambient.jstr(ABOUT_WINDOW + w.name)), ("body", ambient.jstr(words)), ("key", ambient.jstr(key))])).map_err(fn(e) { "answer: ${e}" })?
+    return Ok("sent\n")
+  }
+  if c.sub == "window-asked" {
+    if w.link != "wanted" { return Err("nobody wants ${w.name} connected any more") }
+    let link = match c.args.arg("answer") {
+      "yes" => "connected"
+      "no" => "refused"
+      _ => "wanted"
+    }
+    p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let _ = tx.exec("UPDATE projects_windows SET link = ?, note = ? WHERE name = ?", [sql.str(link), sql.str(commands.clip(commands.one_line(c.args.rest("why").join(" ")), MAX_HEADLINE)), sql.str(w.name)]).map_err(db_err)?
+      Ok(())
+    })?
+    return Ok("noted\n")
+  }
+  let id = Int.parse(c.args.arg("message")) ?? return Err("'${c.args.arg("message")}' is not a message number")
+  let state = c.args.arg("state")
+  if !["delivered", "read", "answered", "lost"].contains(state) { return Err("a message is delivered, read, answered or lost") }
+  let text = c.args.rest("text").join(" ").trim()
+  let to = ambient.get_str(p.ctx.call_service("messages:seen", ambient.jobj([("agent", ambient.jstr(w.name)), ("keys", ambient.jlist([ambient.jstr("m${id}")])), ("how", ambient.jstr(state))]))?, "from")
+  if to == "" { return Err("no message #${id} to ${w.name}") }
+  if state == "answered" && text != "" {
+    let _ = p.ctx.call_service("messages:send", ambient.jobj([("from", ambient.jstr(w.name)), ("to", ambient.jstr(to)), ("body", ambient.jstr(commands.clip(text, 7900))), ("reply", ambient.jint(id)), ("about", ambient.jstr("reply:${ABOUT_WINDOW}${w.name}"))]))?
+  }
+  Ok("noted\n")
+}
+
+test "a window has a name that no project is taken for" {
+  expect(["Visor bugs & improvements", "crosswalk", "!!", "Über uns"].map(window_name)) == ["my-visor-bugs-improvements", "my-crosswalk", "my-session", "my-ber-uns"]
+  expect(window_name("a very long title of a session that goes on and on").len() <= 39) == true
+}

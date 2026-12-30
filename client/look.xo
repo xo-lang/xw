@@ -168,13 +168,21 @@ fn (r: Starter) active(files: List[Str]) -> Time? uses fs {
   last
 }
 
+fn (r: Starter) since(at: Time?) -> Str uses clock { at.map(fn(a) { "${commands.ago((r.os.clock.now() - a).millis().max(0))} ago" }) ?? "some time ago" }
+
+/// The last steps in a conversation's record.
+fn (r: Starter) deeds_of(f: Str) -> Str uses (proc, clock) {
+  let text = r.os.proc.cmd("/usr/bin/tail", ["-c", TAIL, f]).output().map(fn(o) { o.stdout.to_str_lossy() }) ?? _ => ""
+  let l = steps(text)
+  let last = l[(l.len() - STEPS).max(0)..]
+  if last.is_empty() { "" } else { "What it did last, newest at the end (outputs are left out):\n" + last.map(fn(s) { "  ${r.since(s.at)}: ${s.text}\n" }).join("") }
+}
+
 /// What the assistant is told of the session of `project`.
 fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.dial, clock, proc) {
   if !commands.is_agent_name(project) { return "that is no project" }
   let t = r.read_tab(project)
   if t.session == "" { return "It has no session in a tab on this machine, so only its reports are known." }
-  let now = r.os.clock.now()
-  let since = fn(at: Time?) -> Str { at.map(fn(a) { "${commands.ago((now - a).millis().max(0))} ago" }) ?? "some time ago" }
   let files = r.records(setup, t.session)
   let tab = match r.standing(setup, project, t) {
     Err(e) => e
@@ -183,14 +191,9 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
     Ok(Some("dead")) => if t.joined != "" { "the agy window it worked in is closed" } else { "${if t.harness == "agy" { "Gemini" } else { "Claude" }} has ended in its tab" }
     Ok(Some(_)) => "idle: it waits for something, or has stopped"
   }
-  var out = "Its session: ${tab}. It last wrote something down ${since(r.active(files))}${if files.len() > 1 { ", and has started ${files.len() - 1} agents of its own" } else { "" }}.\n"
+  var out = "Its session: ${tab}. It last wrote something down ${r.since(r.active(files))}${if files.len() > 1 { ", and has started ${files.len() - 1} agents of its own" } else { "" }}.\n"
   if let Some(c) = r.used(setup, project, None) { out += c.used.map(fn(u) { "${used_line(u)}.\n" }).join("") }
-  if let Some(f) = files.first() {
-    let text = r.os.proc.cmd("/usr/bin/tail", ["-c", TAIL, f]).output().map(fn(o) { o.stdout.to_str_lossy() }) ?? _ => ""
-    let l = steps(text)
-    let last = l[(l.len() - STEPS).max(0)..]
-    if !last.is_empty() { out += "What it did last, newest at the end (outputs are left out):\n" + last.map(fn(s) { "  ${since(s.at)}: ${s.text}\n" }).join("") }
-  }
+  if let Some(f) = files.first() { out += r.deeds_of(f) }
   if t.joined != "" { return out + "It is a conversation in the agy window its owner has open, so there is no screen of its own.\n" }
   let rows = mask(r.screen(setup, t)).lines().filter(fn(l) { l.trim() != "" })
   if !rows.is_empty() { out += "On its screen now:\n" + rows[(rows.len() - SCREEN_LINES).max(0)..].map(fn(l) { "  | ${commands.clip(l, 160)}\n" }).join("") }
@@ -200,7 +203,9 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
 /// Answers whoever asked for a look.
 fn (r: Starter) looked[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str ! Str uses e) -> () ! Str uses (fs, env, net.dial, clock, proc, e) {
   for p in json.decode[List[Str]](call(["starts", "looks"])?.bytes()) ?? e => return Err("${e}") {
-    let _ = call(["starts", "seen", "--", p, r.look(setup, p)])?
+    // One of the owner's own, only if they connected it.
+    let own = r.kept_windows().connected.find(fn(w) { w.name == p })
+    let _ = call(["starts", "seen", "--", p, own.map(fn(w) { r.look_window(setup, w.session) }) ?? r.look(setup, p)])?
   }
   Ok(())
 }

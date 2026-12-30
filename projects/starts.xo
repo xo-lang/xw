@@ -57,7 +57,7 @@ fn starts_command() -> cli.Command {
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
-  ])
+  ] + window_starts())
 }
 
 fn want(tx: sql.Tx[fs], now: Int, x: Project, by: Str, wish: Str = "") -> () ! Str uses (net.dial, fs) {
@@ -82,6 +82,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     })
   }
   let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, s.by, s.wish, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS lead, EXISTS (SELECT 1 FROM projects_starts b WHERE b.project = p.id AND b.id < s.id AND b.token > 0) AS again FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
+  if c.sub.starts_with("window") { return p.window_starts_run(c) }
   if c.sub == "next" {
     var l: List[Start] = []
     for r in p.store.query("${wanted} ORDER BY s.id", [sql.str(c.who)])? { l.push(as_start(r)?) }

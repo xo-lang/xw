@@ -169,11 +169,17 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       // then settled; what waits for an answer or an ack stays in its inbox.
       let _ = ctx.provide_fn("messages:seen", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let ids = (json.from_value[List[Str]](v.get("keys") ?? json.Value.List([])) ?? _ => []).filter_map(fn(k) { if k.starts_with("m") { Int.parse(k[1..]) } else { None } })
-        m.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
-          let _ = tx.exec("UPDATE messages SET seen_ms = coalesce(seen_ms, ?1), read_ms = CASE WHEN about LIKE 'team:%' OR (of_owner AND sender = 'workstream') THEN coalesce(read_ms, ?1) ELSE read_ms END WHERE recipient = ?2 AND id IN (SELECT value FROM json_each(?3))", [sql.int(m.store.now_ms()), sql.str(ambient.get_str(v, "agent")), sql.json(ids)]) ?? e => return Err("messages: ${e}")
-          Ok(())
+        let set = match ambient.get_str(v, "how") {
+          "delivered" => "delivered_ms = coalesce(delivered_ms, ?1)"
+          // Whoever brought it saw the answer, or that none will come.
+          "answered" | "lost" => "delivered_ms = coalesce(delivered_ms, ?1), seen_ms = coalesce(seen_ms, ?1), read_ms = coalesce(read_ms, ?1)"
+          _ => "seen_ms = coalesce(seen_ms, ?1), read_ms = CASE WHEN about LIKE 'team:%' OR (of_owner AND sender = 'workstream') THEN coalesce(read_ms, ?1) ELSE read_ms END"
+        }
+        let from = m.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+          let r = tx.query("UPDATE messages SET ${set} WHERE recipient = ?2 AND id IN (SELECT value FROM json_each(?3)) RETURNING sender", [sql.int(m.store.now_ms()), sql.str(ambient.get_str(v, "agent")), sql.json(ids)]) ?? e => return Err("messages: ${e}")
+          Ok(r.first().and_then(fn(x) { x.str("sender").ok() }) ?? "")
         })?
-        Ok(ambient.jobj([]))
+        Ok(ambient.jobj([("from", ambient.jstr(from))]))
       })
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -186,6 +192,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         if c.sub != "send" { return m.command(c) }
         let (to, note, about, stops) = reach(ctx, c.args.arg("to"))?
         let now = c.args.bool("now")
+        if about.starts_with("project:window:") && !c.assistant && !c.owner { return Err("only the owner, or their assistant for them, writes to a session of their own") }
         // It reaches the session as its owner's own word.
         if now && !c.assistant && !c.owner { return Err("only the owner, or their assistant for them, stops what a session does") }
         if now && !stops { return Err("only the session of a project can be stopped, and ${to} is none: leave out --now") }

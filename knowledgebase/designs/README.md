@@ -8,6 +8,7 @@ Superseded by `<file>`. A reversed design is never deleted.
 - [auth-and-server.md](auth-and-server.md): tokens, roles, and why the command line is the API (Built).
 - [team-plugins.md](team-plugins.md): `agents`, `decisions`, `asks`, how plugins cooperate, and the import (Built).
 - [crosswalk.md](crosswalk.md): a project's session (Claude or Gemini) in a tab that its owner can follow and steer, and what closes it (Built).
+- [own-sessions.md](own-sessions.md): the sessions that the owner opened themself: which are seen, and how one is connected and written to (Built).
 - [sessions-and-harnesses.md](sessions-and-harnesses.md): how Claude Code and Hxo tell an agent what is new (Built).
 - [schedule-alerts-status.md](schedule-alerts-status.md): repeated jobs, what is wrong now, and the overview (Built).
 - [panel.md](panel.md): the team's work on a screen, inside Hxo and on its hub (Built).

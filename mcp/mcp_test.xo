@@ -14,6 +14,7 @@ test "the MCP tools are xw words, and an error stays in its answer" {
   expect(call("report", "{\"project\":\"site\",\"state\":\"blocked\",\"headline\":\"which one?\",\"ask\":\"#4\"}").contains("report|--ask=4|--|site|blocked|which one?")) == true
   expect(call("report", "{\"project\":\"site\",\"state\":\"cancelled\",\"headline\":\"x\"}").contains("'state' is one of underway")) == true
   expect(ask("{\"id\":\"a\",\"method\":\"tools/list\"}").contains("\"name\":\"thread\"")) == true
+  expect(call("own_session_connect", "{\"name\":\"my-shop\"}").contains("window|connect|--|my-shop")) == true
   let hello = "{\"id\":1,\"method\":\"initialize\",\"params\":{}}"
   expect(ask(hello).contains("icons")) == false
   expect((answer(hello, fn(_) { Ok("") }, icon: "https://x.test/i.png") ?? "").contains("\"title\":\"Workstream\",\"icons\":[{\"src\":\"https://x.test/i.png\",\"mimeType\":\"image/png\"}]")) == true
