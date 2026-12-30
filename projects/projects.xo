@@ -221,7 +221,7 @@ fn project_command() -> cli.Command {
     cli.str_flag("lead", "who leads it: that makes it a team"),
     cli.str_flag("workers", "who works on it, with commas; without a lead only one", value: "a,b"),
     cli.str_flag("after", "start by itself when this project is done"),
-    cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude, gemini or gemini-fast (Gemini Fast)"),
+    cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude, gemini-neon or gemini-helium; a wrong one is answered with those it has"),
     cli.str_flag("machine", "the machine that starts it (xw project-run)"),
     cli.int_flag("hours", "how long its sessions may work in all (${HOURS})"),
     cli.int_flag("sessions", "how many there may be, one after another (${SESSIONS})"),
