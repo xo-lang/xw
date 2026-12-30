@@ -108,7 +108,13 @@ blocked  -> underway, cancelled
   someone else said about it, and that it is cancelled.
 - Briefs less than an hour apart tell the same, so one that got lost on its way is not
   missed. Each caller has their own.
-- Nothing notifies the phone yet: the state is there, the way to the phone is not.
+- `xw msg send PROJECT TEXT` (MCP: `send`) reaches whoever runs it, also after it is done
+  while its tab is open. It refuses, and says why, when nobody would hear it. What the owner
+  or the assistant sends is marked as the owner's by the role of their token.
+- `project start --wait` and `project wait` answer when there is something to say.
+- The owner is notified when a session began to work, and when a project is blocked or
+  done: once for each state, by the project's machine, or by any for one without a machine
+  (`notify` in `projects.json`: a program that gets `{project, state, since_ms}`).
 
 ## Reports
 
@@ -230,7 +236,7 @@ request keeps its answer, and whether the project was then `done` or `cancelled`
 - **What runs later outside is closed too:** git's hooks and configuration, and the
   folders that tell editors and agents what to run. The files it writes are still
   to be read before they are run.
-- **Its token** speaks as `NAME-1`, for that project, with seven commands, and to nobody:
+- **Its token** speaks as `NAME-1`, for that project, with eight commands and `msg ack`, and to nobody:
   what it has to say is a report or a question.
 - The instructions are part of the program, not a skill on the server: nobody
   can change them from there.
@@ -240,7 +246,7 @@ What this does not stop: a session can send what is in its folder to any server,
 can whatever misleads it. It holds the key of its own model. Allow no folder that has
 secrets in it. A program of the owner's that is not in a box can do all that it could before.
 
-Not built: notifying the phone when a project is `blocked` or `done`; approving a
+Not built: approving a
 project that starts after another one ahead of time (it asks when its turn comes);
 machines other than macOS.
 

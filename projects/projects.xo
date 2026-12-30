@@ -8,6 +8,7 @@ use github.com/xo-lang/xw/commands
 use std/cli
 use std/json
 use std/sql
+use std/task
 
 const SCHEMA = """
 -- +goose Up
@@ -76,6 +77,13 @@ ALTER TABLE projects ADD COLUMN tabs_note TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN tabs_told_ms INTEGER NOT NULL DEFAULT 0;
 """
 
+const NOTICES = """
+-- +goose Up
+-- Until which state its owner was notified: a since_ms. What ended before is no news.
+ALTER TABLE projects ADD COLUMN noticed_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE projects SET noticed_ms = since_ms WHERE state <> 'planned';
+"""
+
 const MAX_GOAL = 2000
 /// A headline is read aloud.
 const MAX_HEADLINE = 200
@@ -83,6 +91,8 @@ const MAX_MORE = 1000
 const MAX_WORKERS = 20
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
+/// Whoever waits holds a connection open, and programs in between end long ones.
+const MAX_WAIT = 50
 /// How long a project may wait, unless it says otherwise.
 const WAIT_HOURS = 24
 const HOURS = 4
@@ -93,6 +103,7 @@ const SAME_BRIEF_MS = 3_600_000
 const LOOK_BACK_MS = 604_800_000
 
 struct Projects[fx: Effects] {
+  clock: Clock[clock]
   store: store.Store
   ctx: ambient.Context[fx]
 }
@@ -101,12 +112,13 @@ fn db_err(e: sql.SqlErr) -> Str { "projects: ${e}" }
 
 /// The `projects` plugin. `projects:get` takes `{name}`. It uses `asks` and `tasks`
 /// when they are there.
-pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
+pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bus[(net.dial, fs, clock, log, fx)], cmds: commands.Commands[(net.dial, fs, clock, log, fx)]) -> ambient.PluginSpec[(net.dial, fs, clock, log, fx)] {
   ambient.PluginSpec{
     name: "projects",
     contract: Some(ambient.PluginContract{
       provides: [
         ambient.ServiceContract{name: "projects:get", input: ambient.Shape.Fields(fields: [("name", "str")])},
+        ambient.ServiceContract{name: "projects:reach", input: ambient.Shape.Fields(fields: [("name", "str")]), output: ambient.Shape.Fields(fields: [("to", "str"), ("note", "str"), ("project", "str")])},
         ambient.ServiceContract{name: "inbox:projects", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "status:projects"},
         ambient.ServiceContract{name: "search:projects"},
@@ -125,9 +137,14 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS)])?
-      let p = Projects{store: st, ctx: ctx}
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES)])?
+      let p = Projects{clock: clock_, store: st, ctx: ctx}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
+      let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        p.look()?
+        let (to, note, project) = p.reach(ambient.get_str(v, "name"))?
+        Ok(ambient.jobj([("to", ambient.jstr(to)), ("note", ambient.jstr(note)), ("project", ambient.jstr(project))]))
+      })
       let _ = ctx.provide_fn("inbox:projects", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         p.look()?
         Ok(json.to_value(p.news(ambient.get_str(v, "agent"))?))
@@ -185,7 +202,8 @@ fn project_command() -> cli.Command {
     cli.command("show", "one project with its reports", args: [name], flags: [cli.bool_flag("json", "as JSON")]),
     cli.command("add", "plan a project (leads, the assistant)", args: [name, cli.rest("goal", "what is true when it is done", min: 1)], flags: flags),
     cli.command("set", "change a project (leads, the assistant); \"-\" empties --lead, --workers and --after", args: [name], flags: [cli.str_flag("goal", "another goal")] + flags),
-    cli.command("start", "start a planned project, or let a blocked one go on (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")]),
+    cli.command("start", "start a planned project, or let a blocked one go on (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")], flags: [cli.int_flag("wait", "answer when its session has said something, or after this many seconds (at most ${MAX_WAIT})")]),
+    cli.command("wait", "answer when a project is done, blocked or cancelled", args: [name], flags: [cli.int_flag("seconds", "or after this long (at most ${MAX_WAIT})", default: MAX_WAIT)]),
     cli.command("cancel", "end it without reaching its goal (leads, the assistant)", args: [name, cli.rest("why", "why", min: 1)]),
     cli.command("close", "close the tabs that the sessions of an ended project left open (leads, the assistant)", args: [name]),
   ])
@@ -200,7 +218,7 @@ fn report_command() -> cli.Command {
   ])
 }
 
-const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
+const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
 /// What needs the owner first.
 const ORDER = "ORDER BY CASE p.state WHEN 'blocked' THEN 0 WHEN 'underway' THEN 1 WHEN 'waiting' THEN 2 WHEN 'planned' THEN 3 ELSE 4 END, p.id"
 
@@ -231,6 +249,7 @@ fn read_all(rows: List[sql.Row]) -> List[Project] ! Str {
       tabs_note: r.str("tabs_note").map_err(db_err)?,
       report: r.int("report").map_err(db_err)?,
       headline: r.str("headline").map_err(db_err)?,
+      said_by: r.str("said_by").map_err(db_err)?,
     })
   }
   Ok(out)
@@ -339,6 +358,10 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   }
   let name = c.args.arg("name")
   if c.sub == "show" { return p.show(p.get(name)?, now, c.args.bool("json")) }
+  if c.sub == "wait" {
+    let x = p.wait(name, c.args.int("seconds"), fn(x) { !going(x) })?
+    return Ok("${x.line(now)}\n" + (if going(x) { "it still goes on\n" } else { "" }))
+  }
   if !c.lead && !c.assistant { return Err("only a lead or the owner's assistant changes projects") }
   match c.sub {
     "add" => {
@@ -361,25 +384,78 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
       if x.model != "" && x.start != "running" {
         if x.start == "wanted" { return Err("${name} waits for its start to be approved already") }
         p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { want(tx, now, locked(tx, name)?, c.who) })?
-        return Ok("${p.get(name)?.line(now)}\n")
+        return p.started(name, x.report, c.args.int("wait"))
       }
       if x.runner() == "" { return Err("nobody works on ${name}: xw project set ${name} --workers AGENT") }
       let said = if note.trim() != "" { sentence(note, "note", MAX_HEADLINE)? } else if x.state == "planned" { "started" } else { "it can go on" }
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, name)?, Report{by: c.who, state: "underway", headline: said}) })?
+      if x.model != "" { return p.started(name, x.report, c.args.int("wait")) }
     }
-    "close" => p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
-      let x = locked(tx, name)?
-      if !ended(x.state) { return Err("${name} is ${x.state}: its session is still needed (xw project cancel ends it)") }
-      if x.tabs != "open" { return Err(if x.tabs == "" { "${name} has no tabs" } else { "the tabs of ${name} are ${x.tabs} already" }) }
-      let _ = tx.exec("UPDATE projects SET tabs = 'closing' WHERE id = ?", [sql.int(x.id)]).map_err(db_err)?
-      Ok(())
-    })?
+    "close" => {
+      let nothing = p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+        let x = locked(tx, name)?
+        if !ended(x.state) { return Err("${name} is ${x.state}: its session is still needed (xw project cancel ends it)") }
+        if x.tabs == "closing" { return Ok("the tabs of ${name} are being closed already\n") }
+        if x.tabs != "open" { return Ok("${name} has no open tabs, so there is nothing to close\n") }
+        let _ = tx.exec("UPDATE projects SET tabs = 'closing' WHERE id = ?", [sql.int(x.id)]).map_err(db_err)?
+        Ok("")
+      })?
+      if nothing != "" { return Ok(nothing) }
+    }
     _ => {
       let why = sentence(c.args.rest("why").join(" "), "reason", MAX_HEADLINE)?
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, now, locked(tx, name)?, Report{by: c.who, state: "cancelled", headline: why}) })?
     }
   }
   Ok("${p.get(name)?.line(now)}\n")
+}
+
+/// Whether it may come to its end, or to a question, without anyone's help.
+fn going(x: Project) -> Bool { x.state == "underway" || x.state == "waiting" || x.start == "wanted" }
+
+/// How the project stands once `until` holds, or after `seconds`.
+fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -> Project ! Str uses (net.dial, fs, clock, sync, fx) {
+  if seconds < 0 || seconds > MAX_WAIT { return Err("wait at most ${MAX_WAIT} seconds") }
+  let end = p.store.now_ms() + seconds * 1000
+  while true {
+    p.look()?
+    let x = p.get(name)?
+    if until(x) || p.store.now_ms() >= end || task.stop_requested() { return Ok(x) }
+    p.clock.sleep(300ms)
+  }
+  Err("")
+}
+
+/// What to tell whoever started a session: with `seconds`, what it says first.
+fn (p: Projects[fx]) started(name: Str, before: Int, seconds: Int) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
+  let heard = fn(x: Project) -> Bool { x.start != "wanted" && (x.start != "running" || x.state != "underway" || (x.report > before && x.said_by == x.runner())) }
+  let x = p.wait(name, seconds, heard)?
+  let more = if seconds == 0 { "" } else if x.start == "wanted" { "nobody has approved it yet: it starts as soon as the owner says yes on their phone\n" } else if x.start == "refused" { "its start was refused\n" } else if !heard(x) { "its session has not said anything yet\n" } else { "" }
+  Ok("${x.line(p.store.now_ms())}\n${more}")
+}
+
+/// Who hears a message to a project, what its sender should know, and its name; or why nobody
+/// would. Also for the name of a session it started. Any other name is an agent's.
+fn (p: Projects[fx]) reach(name: Str) -> (Str, Str, Str) ! Str uses (net.dial, fs) {
+  let find = fn(n: Str) -> Project? ! Str uses (net.dial, fs, sync) { Ok(read_all(p.store.query("${SELECT} WHERE p.name = ?", [sql.str(n)])?)?.first()) }
+  let x = match find(name)? {
+    Some(x) => x
+    None => match find(name.trim_suffix("-1"))? {
+      Some(x) if x.model != "" && session_name(x.name) == name => x
+      _ => return Ok((name, "", ""))
+    }
+  }
+  if ended(x.state) && !x.can_reopen() { return Err("${x.name} is ${x.state}, and nobody works on it any more: more work is a new project") }
+  if x.model != "" {
+    if x.start == "wanted" { return Err("${x.name} waits for its start to be approved: write when it is underway") }
+    if x.start != "running" { return Err(if x.state == "planned" { "${x.name} has not started: change its goal instead (xw project set ${x.name} --goal)" } else { "no session works on ${x.name} now: start it again first (xw project start ${x.name})" }) }
+    if x.tabs != "open" { return Err("the session of ${x.name} works in its box and hears nothing until it ends: wait for it, or cancel it") }
+  }
+  if x.runner() == "" { return Err("nobody works on ${x.name} yet") }
+  Ok((x.runner(), match x.ask {
+    Some(n) if x.state == "blocked" => "it still waits for the answer to question #${n}: if this was the answer, give it there too (xw answer ${n} ...)"
+    _ => if x.state == "done" { "it is done: its session takes this up and reports again" } else { "" }
+  }, x.name))
 }
 
 /// Sets what the flags say and leaves the rest.

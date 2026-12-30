@@ -232,6 +232,7 @@ fn answer[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock, lo
     let _ = bus.publish(ctx, tx, "asks.answered", ambient.jobj([
       ("id", ambient.jint(a.id)), ("by", ambient.jstr(c.who)), ("text", ambient.jstr(a.text)), ("answer", ambient.jstr(said)),
       ("agents", ambient.jlist(to.map(fn(x) { ambient.jstr(x) }))),
+      ("of_owner", ambient.jbool(relayed || c.owner)),
     ]))?
     Ok(())
   })?

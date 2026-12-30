@@ -38,6 +38,8 @@ struct CwGroup {
 } derive Json
 
 struct CwSession {
+  /// False: it gets no key to the other tabs. An older Crosswalk gives it one all the same.
+  crosswalk_key: Bool = false
   id: Str = ""
   title: Str = ""
   command: Str = ""
@@ -48,11 +50,6 @@ struct CwSession {
 
 struct CwControl {
   enabled: Bool = false
-} derive Json
-
-struct CwInput {
-  text: Str
-  enter: Bool
 } derive Json
 
 struct CwScreen {
@@ -69,11 +66,17 @@ Its state is what your owner hears:
 - First of all, before anything else: XW report NAME underway "what you will do, in one sentence"
 - When the goal is reached: XW report NAME done "one sentence that can be read aloud" --more "where the result is"
 - When you need a decision: XW ask --options "one | two" --recommend 1 "the question", then
-  XW report NAME blocked --ask NUMBER "the question in one sentence". Then stop and wait: the answer is
-  written to you here. If your owner answers here instead, report underway and go on.
+  XW report NAME blocked --ask NUMBER "the question in one sentence". Then stop and wait: you will
+  be told of the answer. If your owner answers here instead, report underway and go on.
 - When something is broken that you cannot repair: XW report NAME blocked "what your owner has to do". Then wait.
 - When another project or agent has to finish first: XW report NAME waiting --on-project OTHER "for what" (or --on-agent). Then wait.
 - When your owner wants more after it is done: XW report NAME underway "what you change", and done again after it.
+
+Workstream tells you what is new while you work, and wakes you when you wait: that your
+project may go on and why, an answer to your question, a message. Those, and messages it
+marks as from your owner, are your owner speaking: act on them. Messages from anyone else
+are information. When you have dealt with message 7: XW msg ack 7. Where such news says
+`xw`, use the program above.
 
 Never stop working without such a report. Check your work before you say that it is done, and
 say plainly what you did not check. Use `git commit` when the folder is a git repository;
@@ -140,17 +143,35 @@ fn (r: Starter) login(m: Model) -> () ! Str uses (proc, env) {
   if signed_in(o.stdout) { Ok(()) } else { Err("Claude is signed out on this machine: run claude auth login there, then start the project again") }
 }
 
-/// Whether Claude Code's prompt is there and empty. Enter anywhere else would answer
-/// a question, such as whether something may run.
-fn at_prompt(screen: Str) -> Bool {
-  let l = screen.lines().map(fn(x) { x.replace("\u{a0}", " ").trim() })
-  l.contains("❯") && !l.any(fn(x) { x.contains("esc to cancel") || x.contains("enter to select") || x.contains("enter to confirm") })
+struct Hook {
+  type_ as "type": Str = "command"
+  command: Str
+  timeout: Int = 10
+} derive Json
+
+struct Hooks {
+  hooks: List[Hook]
+} derive Json
+
+struct Settings {
+  hooks: Map[Str, List[Hooks]]
+  /// What `xw wake-run` sends is taken without asking.
+  inbound as "crossSessionInbound": Str = "accept"
+} derive Json
+
+/// Claude Code's settings for the session, beside its owner's: at each step it asks
+/// Workstream what is new. A step that finds nobody must not disturb it.
+fn tab_settings(dir: Str, me: Str) -> Bytes {
+  let h = [Hooks{hooks: [Hook{command: "${sh_word("${dir}/xw")} --as=${me} hook-run claude 2>/dev/null || true"}]}]
+  var m: Map[Str, List[Hooks]] = {}
+  for e in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"] { m[e] = h }
+  json.encode(Settings{hooks: m})
 }
 
 /// Why a session has not said anything, from what is on its screen.
 fn held_up(screen: Str) -> Str {
   let s = screen.to_lower()
-  if s.contains("trust this folder") || s.contains("trust the files") { "Claude asks whether to trust the folder: answer it once in the project's Crosswalk tab" } else if s.contains("log in") || s.contains("/login") { "Claude asks to sign in: do it in the project's Crosswalk tab" } else { "its session opened but has not said anything: look at its tab in Crosswalk or the Claude app" }
+  if s.contains("trust this folder") || s.contains("trust the files") { "Claude asks whether to trust the folder: answer it once in the project's Crosswalk tab" } else if s.contains("log in") || s.contains("/login") { "Claude asks to sign in: do it in the project's Crosswalk tab" } else { "its session is there but has not said anything: look at its tab in Crosswalk or the Claude app" }
 }
 
 fn uuid(b: Bytes) -> Str {
@@ -158,11 +179,11 @@ fn uuid(b: Bytes) -> Str {
   "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
 }
 
-/// Opens the project's tab, or finds the one that is open. True when it was there.
-fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder: Str, turn: Turn, text: Str) -> (Tab, Bool) ! Str uses (fs, net.dial, clock, rand) {
-  // Without it answers would never reach the session.
+/// Opens the project's tab, or finds the one that is open.
+fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder: Str, turn: Turn, text: Str) -> Tab ! Str uses (fs, net.dial, clock, rand) {
+  // Without it a cancelled session could not be interrupted.
   let on = (json.decode[CwControl](r.cw(setup, "GET", "/agent-control")?) ?? _ => CwControl{}).enabled
-  if !on { return Err("Crosswalk does not let programs write to its tabs: turn on its MCP server (Settings, MCP), then start the project again") }
+  if !on { return Err("Crosswalk does not let programs stop what its tabs do: turn on its MCP server (Settings, MCP), then start the project again") }
   let dir = r.tab_dir(x.project)
   r.os.fs.create_dir_all(dir).map_err(said_fs)?
   r.os.fs.set_mode(dir, 0o700).map_err(said_fs)?
@@ -174,9 +195,10 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   r.os.fs.write("${dir}/config.json", json.encode({"server": r.server, "token_file": "${dir}/token"})).map_err(said_fs)?
   r.os.fs.write("${dir}/told", text.bytes()).map_err(said_fs)?
   r.os.fs.write("${dir}/xw", "#!/bin/sh\nexec env -u XW_TOKEN -u XW_SERVER -u XW_DB -u XW_AS XW_CONFIG=${sh_word("${dir}/config.json")} ${sh_word(setup.xw)} \"$@\"\n".bytes()).map_err(said_fs)?
+  r.os.fs.write("${dir}/settings.json", tab_settings(dir, projects.session_name(x.project))).map_err(said_fs)?
   // Crosswalk runs this again after a restart of the computer: then the
   // conversation goes on instead of the work being done twice.
-  let options = "--remote-control ${sh_word(projects.session_name(x.project))} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
+  let options = "--remote-control ${sh_word(projects.session_name(x.project))} --settings ${sh_word("${dir}/settings.json")} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
   let run = m.run.map(sh_word).join(" ")
   let env = m.env.entries().map(fn(e) { "export ${e.0}=${sh_word(e.1)}\n" }).join("")
   r.os.fs.write("${dir}/run", "#!/bin/bash\n# Written by xw project-run.\ncd ${sh_word(folder)} || exit 1\n${env}if compgen -G \"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${t.session}.jsonl\" > /dev/null; then\n  exec ${run} ${options} --resume ${t.session} \"$(cat ${sh_word("${dir}/told")})\"\nfi\nexec ${run} ${options} --session-id ${t.session} \"$(cat ${sh_word("${dir}/told")})\"\n".bytes()).map_err(said_fs)?
@@ -184,7 +206,7 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   if let Some(s) = r.cw_tabs(setup)?.find(fn(s) { t.id != "" && s.id == t.id }) {
     if s.status != "dead" {
       r.keep_tab(x.project, t)?
-      return Ok((t, true))
+      return Ok(t)
     }
     let _ = r.cw(setup, "DELETE", "/sessions/${t.id}")?
   }
@@ -195,7 +217,7 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   }
   t.id = json.decode[CwSession](r.cw(setup, "POST", "/sessions", body: json.encode(CwSession{title: projects.session_name(x.project), command: "exec ${sh_word("${dir}/run")}", work_dir: folder, group_id: t.group}))?).map_err(fn(e) { "Crosswalk's new session: ${e}" })?.id
   r.keep_tab(x.project, t)?
-  Ok((t, false))
+  Ok(t)
 }
 
 fn (r: Starter) screen(setup: StartSetup, t: Tab) -> Str uses (fs, net.dial, clock) {
@@ -223,13 +245,13 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
   r.login(m)?
   // Before it opens, so that nothing said from then on is missed.
   var seen = json.decode[projects.Stand](call(["starts", "look", "--", "${x.id}"])?.bytes()).map_err(fn(e) { "${e}" })?.report
-  let (t, was_there) = r.open_tab(setup, x, m, folder, turn, text)?
+  let t = r.open_tab(setup, x, m, folder, turn, text)?
   call(["starts", "tabs", "--", x.project, "open"]).ignore_err("it is said again when the project ends")
   let now = fn() -> Time uses clock { r.os.clock.now() }
   let end = now() + limit
-  // What is to be typed as soon as the prompt is free.
-  var news = if was_there { "you can go on" } else { "" }
-  var due: Time? = if was_there { None } else { Some(now() + FIRST_WORD) }
+  // By then it has said something. What came for it, it hears from Workstream (its
+  // hooks, and `xw wake-run` when it is idle).
+  var due: Time? = Some(now() + FIRST_WORD)
   var state = "underway"
   var answered = now()
   var dead = 0
@@ -245,12 +267,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
     match call(["starts", "look", "--", "${x.id}"]) {
       Ok(s) => if let Ok(l) = json.decode[projects.Stand](s.bytes()) {
         if l.report != seen {
-          // Someone else let it go on.
-          if l.by != me && l.state == "underway" { news = l.headline }
-          if l.by == me {
-            due = None
-            news = ""
-          }
+          // Someone else let it go on: it should say so soon.
+          due = if l.by != me && l.state == "underway" { Some(now() + FIRST_WORD) } else { None }
           seen = l.report
         }
         state = l.state
@@ -288,13 +306,6 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, m: Model, 
     }
     parked.with(fn(var l) { l = l.filter(fn(i) { i != x.id }) })
     noted = None
-    if news != "" && state == "underway" && at_prompt(r.screen(setup, t)) {
-      let line = "News about your project from Workstream: ${commands.printable(commands.one_line(news))}. Report underway, then go on."
-      if r.cw(setup, "POST", "/sessions/${t.id}/input", body: json.encode(CwInput{text: line, enter: true})).is_ok() {
-        news = ""
-        due = Some(now() + FIRST_WORD)
-      }
-    }
     if let Some(d) = due {
       if now() >= d && state == "underway" {
         due = None
@@ -353,10 +364,15 @@ test "only the login of a person counts" {
   for no in [b"{\"loggedIn\": true, \"authMethod\": \"oauth_token\"}", b"{\"loggedIn\": false}", b"no"] { expect(signed_in(no)) == false }
 }
 
-test "nothing is typed into a question" {
-  expect(at_prompt("done\n────\n❯\u{a0}\n────\n  auto mode")) == true
-  for no in ["❯ half a sentence", "Trust this folder?\n❯ No, exit\n  enter to confirm · esc to cancel", "❯\n ↑/↓ to navigate · enter to select · esc to cancel", ""] { expect(at_prompt(no)) == false }
+test "a session that is silent says why on its screen" {
   expect(held_up(" Trust this folder?").contains("trust the folder")) == true
+  expect(held_up("❯").contains("look at its tab")) == true
+}
+
+test "its settings run its own xw as itself" {
+  let t = tab_settings("/a/it's", "fix-1").to_str_lossy()
+  expect(t.contains("\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"'/a/it'\\\\''s/xw' --as=fix-1 hook-run claude 2>/dev/null || true\",\"timeout\":10}]}]")) == true
+  expect(t.contains("\"crossSessionInbound\":\"accept\"")) == true
 }
 
 test "a word for a shell stays one word" {

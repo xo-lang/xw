@@ -62,6 +62,7 @@ P
 python3 "$t/stand-ins.py" "$t" & pids+=($!)
 wait_for "the stand-ins" '[ -s "$t/port" ]'
 echo '{"sessionId":"c1","peerProtocol":1,"messagingSocketPath":"'"$t"'/c.sock"}' > "$HOME/.claude/sessions/1.json"
+sed 's/c.sock/killed.sock/' "$HOME/.claude/sessions/1.json" > "$HOME/.claude/sessions/0.json"
 echo '{"tag":"1","kind":"terminal","ms":1}' > "$HOME/.hxo/active/h1.host"
 
 for a in ann hal gem; do lead msg send $a SECRET-NEWS > /dev/null; done

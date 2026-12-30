@@ -1,21 +1,22 @@
 #!/bin/bash
 # Projects whose sessions are tabs of Crosswalk, with a real server, a pretend
 # Crosswalk and a pretend Claude Code: what is opened, what makes a project
-# blocked, that an answer reaches the session, and what closing takes away.
+# blocked, that messages and answers reach the session, what the owner is notified of,
+# and what closing takes away.
 #
 #   scripts/crosswalk_test.sh [XW]     (default bin/xw; needs python3 and git)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 xw=$PWD/${1:-bin/xw}
 [ -x /usr/bin/sandbox-exec ] || { echo "ok: crosswalk_test (skipped: project-run needs macOS)"; exit 0; }
-t=$(cd "$(mktemp -d)" && pwd -P); P=()
-trap 'kill "${P[@]}" 2>/dev/null || true; sleep 0.3; kill -9 "${P[@]}" 2>/dev/null || true; rm -rf "${t:?}"' EXIT
+t=$(cd "$(mktemp -d)" && pwd -P); P=(); socks=$(mktemp -d /tmp/xwcw.XXXXXX)
+trap 'kill "${P[@]}" 2>/dev/null || true; sleep 0.3; kill -9 "${P[@]}" 2>/dev/null || true; rm -rf "${t:?}" "${socks:?}"' EXIT
 port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
 export HOME="$t/it's home" XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB CLAUDE_CONFIG_DIR || true
 mkdir -p "$HOME/.config/xw/tokens" "$HOME/work/app" "$t/bin"; app=$HOME/work/app
 echo '{"owners":["own"]}' > "$XW_CONFIG"
-fail() { echo "FAIL: $*"; tail -5 "$t/run.log" 2>/dev/null || true; phone project list --all || true; cat "$t/cw/log" 2>/dev/null | tail -15; exit 1; }
-wait_for() { for _ in $(seq 200); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
+fail() { echo "FAIL: $*"; tail -5 "$t/run.log" "$t/wake.log" 2>/dev/null || true; tail -5 "$t"/*.heard "$t"/cw/*.screen 2>/dev/null || true; phone project list --all || true; cat "$t/cw/log" 2>/dev/null | tail -15; exit 1; }
+wait_for() { for _ in $(seq 400); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
 own() { XW_DB=$t/xw.db "$xw" --as own "$@"; }
 own token add mac > "$HOME/.config/xw/tokens/mac"; own token add phone --role assistant > "$HOME/.config/xw/tokens/phone"
 XW_DB=$t/xw.db "$xw" --as own serve --per-minute 0 --addr "127.0.0.1:$port" 2> "$t/server.log" & P+=($!)
@@ -52,7 +53,6 @@ class H(http.server.BaseHTTPRequestHandler):
                 s = S.pop(p[1]); code = 204
                 if s['p'].poll() is None: os.killpg(s['p'].pid, signal.SIGKILL); s['p'].wait()
             elif p[2] == 'interrupt': open(d + '/interrupted', 'a').write(S[p[1]]['title'] + '\n'); code = 204
-            elif p[2] == 'input': i = S[p[1]]['p'].stdin; i.write((b['text'] + '\n').encode()); i.flush(); code = 204
             else: out = {'text': open(f"{d}/{S[p[1]]['title']}.screen").read()[-2000:]}
         self.say(code, out)
     def say(self, code, out):
@@ -67,32 +67,59 @@ echo idle > "$t/cw/status"
 # Claude Code: signed in or not, and a session that does what its project is called.
 cat > "$t/bin/claude" <<P
 #!/bin/bash
-t='$t'
+t='$t'; socks='$socks'
 P
 cat >> "$t/bin/claude" <<'P'
 if [ "$1 $2" = "auth status" ]; then cat "$t/login"; grep -q true "$t/login"; exit; fi
 printf '%s\n' "$@" > "$t/args"; for a in "$@"; do told=$a; done
-name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); pwd > "$t/$name.pwd"
+all=("$@"); name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); pwd > "$t/$name.pwd"
 while [ $# -gt 0 ]; do case $1 in --session-id) mkdir -p "$HOME/.claude/projects/x"; echo > "$HOME/.claude/projects/x/$2.jsonl" ;; --resume) echo "$2" > "$t/$name.resumed" ;; esac; shift; done
 [ "$name" != trust ] || { echo 'Trust this folder?'; echo '❯ No, exit'; echo 'enter to confirm · esc to cancel'; read -r _; }
+ears() { python3 "$t/ears.py" "$t" "$socks" "$name" "$me" "${all[@]}"; }; ONLY=start ears
 "$me" report "$name" underway "reading"; echo '❯'
 case $name in
   good) echo made > made; "$me" report good done "it is made" ;;
   asks) n=$("$me" ask --options 'one | two' "which one?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$me" report asks blocked --ask "$n" "which one?" ;;
 esac
 echo '❯'
-while read -r line; do
-  echo "$line" >> "$t/$name.heard"; "$me" report "$name" underway "heard it"; "$me" report "$name" done "heard: ${line:0:90}"; echo '❯'
-done
+ears
+P
+# Idle: it runs its hooks and takes messages on a socket, as Claude Code does.
+cat > "$t/ears.py" <<'P'
+import json, os, re, socket, subprocess, sys
+t, socks, name, me = sys.argv[1:5]; a = sys.argv[5:]; get = lambda f: a[a.index(f) + 1]
+id = get('--resume') if '--resume' in a else get('--session-id'); conf = json.load(open(get('--settings'))); assert conf['crossSessionInbound'] == 'accept'
+def hook(event):
+    out = ''
+    for h in conf['hooks'][event]:
+        for c in h['hooks']: out += subprocess.run(c['command'], shell=True, input=json.dumps({'hook_event_name': event, 'session_id': id}), capture_output=True, text=True).stdout
+    return out
+if os.environ.get('ONLY') == 'start': hook('SessionStart'); sys.exit()
+def act(news):
+    open(f'{t}/{name}.heard', 'a').write(news + '\n'); said = re.sub(r'\s+', ' ', news.split('):\n', 1)[-1])[:120]
+    for m in re.findall(r'xw msg ack (\d+)', news): subprocess.run([me, 'msg', 'ack', m], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([me, 'report', name, 'underway', 'heard it']); subprocess.run([me, 'report', name, 'done', 'heard: ' + said])
+def stop():
+    out = hook('Stop')
+    if out: act(json.loads(out)['reason'])
+path = f'{socks}/{os.getpid()}'; s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(5); d = os.path.expanduser('~/.claude/sessions'); os.makedirs(d, exist_ok=True)
+json.dump({'sessionId': id, 'peerProtocol': 1, 'messagingSocketPath': path}, open(f'{d}/{os.getpid()}.json', 'w'))
+stop()
+while True:
+    c, _ = s.accept(); b''.join(iter(lambda: c.recv(4096), b'')); news = hook('UserPromptSubmit')
+    if news: act(news)
+    stop()
 P
 chmod +x "$t/bin/claude"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
+printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/tell"; chmod +x "$t/tell"; : > "$t/told"
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
 cat > "$HOME/.config/xw/projects.json" <<J
-{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
+{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
  "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"}}}
 J
 wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
 "$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!; P+=($run)
+"$xw" --as mac wake-run --beat 200ms 2> "$t/wake.log" & P+=($!)
 new() { phone project add "$1" --model claude --machine mac --folder "$app" "${@:2}" "goal of $1" > /dev/null; phone project start "$1" > /dev/null; }
 cw() { curl -fs -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/$1"; }
 has() { cw "$1" | grep -q "\"$2\""; }
@@ -114,7 +141,10 @@ has groups good && has sessions good-1 || fail "no group or tab"
 
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
-phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: News about your project from Workstream: make it blue'"
+phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"
+phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (say what you do about it with xw report good'"
+! grep -q /input "$t/cw/log" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
+wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
 new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
 

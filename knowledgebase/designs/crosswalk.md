@@ -25,13 +25,16 @@ Control). A model in the machine's `projects.json` says so:
    Crosswalk never sees the token. If Crosswalk runs it again (after a restart of the Mac),
    it resumes the conversation.
 4. The session reports with the `xw` in that folder, first of all that it is underway.
-5. An answer, or `project start NAME NOTE`, is typed into the tab once its prompt is empty.
-   Never into a question: Enter there would allow something.
+5. Nothing is typed into the tab. Its settings (`settings.json` in that folder, beside its
+   owner's own) make it run `xw hook-run claude` at each step, so it hears answers, notes
+   and messages as every agent does, and `xw wake-run` wakes it when it is idle
+   ([sessions-and-harnesses.md](sessions-and-harnesses.md)). That service must run on
+   the machine. With a real session it took 4 to 10 seconds, also in auto mode (2026-12-29).
 
 ## Blocked, and why
 
-Each says what to do: Crosswalk is not running, or lets no program write to its tabs;
-Claude is signed out (looked at every 5 minutes); no first report in 2 minutes, for
+Each says what to do: Crosswalk is not running, or lets no program interrupt its tabs;
+Claude is signed out (looked at every 5 minutes); no report in 2 minutes, for
 instance because Claude asks whether to trust the folder; the tab was closed, or Claude
 ended in it; the approved hours are over.
 
@@ -48,16 +51,20 @@ ended in it; the approved hours are over.
 
 ## Limits
 
-- Crosswalk gives every tab a key to its API, with which a session can type into the
-  others. A choice for each session is being made in Crosswalk.
+- The tab gets no key to Crosswalk's API, with which it could type into the others
+  (`crosswalk_key: false`). A Crosswalk from before 2026-12-29 gives it one all the same. Without it,
+  hooks of the owner's that call Crosswalk do nothing in these tabs.
+- Claude Code shows "stop hook problem" when news came just as it finished. Nothing is wrong.
 - A restart of `project-run` forgets the approval: the tab stays, and the project is
   blocked until it is started and approved again.
 - Only Claude Code, and only one tab for a project, until teams start their workers.
-- The words Claude Code shows are how a free prompt and the trust question are known.
-  When a new version words them differently, an answer waits, or the reason is less exact.
+- The words Claude Code shows are how the trust question is known. When a new version
+  words it differently, the reason is less exact.
 
 ## Alternatives
 
+- Typing answers into the tab, as it was for a day: a second way to do what messages do, and
+  it depended on what the screen looked like.
 - `claude -p` only: no way to follow or steer it from the Claude app.
 - A plugin inside Crosswalk: it would tie Workstream to one terminal. Another one is
   another `terminal` here.

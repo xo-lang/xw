@@ -42,6 +42,8 @@ pub struct Project {
   /// The newest report's number and headline: 0 before there is one.
   pub report: Int
   pub headline: Str
+  /// Who reported it: "" for Workstream itself.
+  pub said_by: Str
 } derive Json
 
 pub fn ended(state: Str) -> Bool { state == "done" || state == "cancelled" }
@@ -107,6 +109,14 @@ pub struct Stand {
   pub by: Str
   pub report: Int
   pub headline: Str
+} derive Json
+
+/// Something that the owner is notified of: that a session began to work, or that its
+/// project is blocked or done.
+pub struct Notice {
+  pub project: Str
+  pub state: Str
+  pub since_ms: Int
 } derive Json
 
 /// The agent that a started solo is.

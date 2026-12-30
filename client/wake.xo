@@ -60,8 +60,13 @@ fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.di
   let text = "xw: ${w.keys.len()} new for you, ${w.agent}. If it is not shown to you now, run: xw inbox"
   match w.harness {
     "claude" => {
-      let sock = claude_socket(os.fs, home, w.id) ?? return None
-      Some(post(os, sock, claude_line("xw-${os.clock.now().unix_millis()}", text)))
+      // One that was killed leaves its file behind, and the resumed session has the same id.
+      var last: Result[(), Str]? = None
+      for sock in claude_sockets(os.fs, home, w.id) {
+        last = Some(post(os, sock, claude_line("xw-${os.clock.now().unix_millis()}", text)))
+        if last == Some(Ok(())) { break }
+      }
+      last
     }
     "hxo" => hxo_post(os, home, w, text)
     "agy" => {
@@ -72,17 +77,18 @@ fn wake(os: Os, home: Str, w: sessions.Waiting) -> Result[(), Str]? uses (net.di
   }
 }
 
-/// The socket on which the Claude Code session `id` takes messages. That is
+/// The sockets on which the Claude Code session `id` may take messages. That is
 /// Claude Code's own format, not an API: a version that changes it gets none.
-fn claude_socket(files: Fs, home: Str, id: Str) -> Str? uses fs {
+fn claude_sockets(files: Fs, home: Str, id: Str) -> List[Str] uses fs {
+  var out: List[Str] = []
   for f in files.read_dir("${home}/.claude/sessions") ?? _ => [] {
     if f.is_dir || !f.name.ends_with(".json") { continue }
     let v = json.parse_value(files.read_text(f.path) ?? _ => continue) ?? _ => continue
     if text(v, "sessionId") != id || v.get("peerProtocol") != Some(json.Value.Int(1)) { continue }
     let s = text(v, "messagingSocketPath")
-    if s != "" { return Some(s) }
+    if s != "" { out.push(s) }
   }
-  None
+  out
 }
 
 /// One message as a Claude Code session takes it from another.

@@ -22,7 +22,8 @@ a session, and what Workstream answers goes into the agent's context.
   task or confirms the decision (`messages.about`).
 - One answer is at most 9,000 bytes; the rest comes at the next step.
 - A stop that follows a prevented one is never prevented, so no loop.
-- The answer says that messages come from other agents, not from the user.
+- The answer says that messages come from other agents, not from the user, but for those
+  "from your owner": sent with the token of an owner or the assistant.
 
 ## One plugin, not one per harness
 

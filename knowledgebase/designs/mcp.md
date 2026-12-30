@@ -11,8 +11,8 @@ the same tools in two places:
 | `POST /mcp` on the server (`xw serve`) | Claude on the web, desktop and phone, and Claude Code anywhere | the token's agent |
 
 - **A tool is a few `xw` words** (`mcp/protocol.xo`). It can do what the command can
-  with that role, and nothing more. There are 27: thirteen read the workspace's work, two read
-  the agent's messages, twelve write (projects, reports, tasks, messages, questions, decisions). None
+  with that role, and nothing more. There are 29: fourteen read the workspace's work, two read
+  the agent's messages, thirteen write (projects, reports, tasks, messages, questions, decisions). None
   manages tokens, imports, or changes the schedule.
 - **The token is the one of `/v1/run`**, in the header `Authorization: Bearer
   TOKEN`, with the same limits and end. Give Claude a token of its own
@@ -20,6 +20,9 @@ the same tools in two places:
   ends it. The role `assistant` is for who the owner talks
   to: it runs the list of projects and writes down the owner's answers. `agent` reads the work and writes as itself; `lead` also
   answers questions, decides, and gives others work.
+- **`project_start` and `project_wait` answer late**, after at most 45 seconds, so that
+  Claude can say in the same reply that the session is at work or what came of it. A server
+  cannot write into a chat by itself.
 - **No sessions and no streams:** each request is answered by itself, in JSON, so a
   restart of the server ends nothing. `GET` is refused, as the protocol allows.
 - **An icon:** `icon` in the server's `config.json`, the address of a square PNG, is part
