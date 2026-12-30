@@ -34,6 +34,10 @@ pub struct Project {
   pub sessions: Int
   /// The state of its newest start: "", `wanted`, `running`, `refused` or `ended`.
   pub start: Str
+  /// Why its machine has no answer to a wanted start, or why one was refused or ended.
+  pub start_note: Str
+  /// How its newest session runs: `tab`, `background`, or "" when none did.
+  pub runs: Str
   pub by: Str
   /// The tabs its sessions have on their machine: "" for none, `open`, `closing`
   /// or `closed`, and what there is to know before they are closed.
@@ -80,7 +84,7 @@ fn (p: Project) line(now: Int) -> Str {
     "planned" => if p.start == "refused" { "planned, its start was refused" } else if p.after == "" { "planned" } else { "planned, after ${p.after}" }
     s => s
   }
-  let how = if p.start == "wanted" { "${p.state}, its start waits for approval" } else { stands }
+  let how = if p.start == "wanted" { "${p.state}, its start waits for approval${if p.start_note == "" { "" } else { ", but the owner could not be asked (${p.start_note})" }}" } else { stands }
   let said = if p.headline == "" { p.goal } else { p.headline }
   let ask = match p.ask {
     Some(n) => " (question #${n})"
@@ -130,6 +134,10 @@ pub struct Overview {
   pub since_ms: Int
   pub folder: Str
   pub reports: List[Remark]
+  /// How its session runs or ran (Project.runs).
+  pub runs: Str = ""
+  /// Why its start waits though nobody was asked, or was refused.
+  pub held: Str = ""
   /// When the owner's answer can let it go on: the number of the report it answers, and
   /// the question if there is one. Otherwise 0.
   pub report: Int = 0

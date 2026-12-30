@@ -90,6 +90,12 @@ const AGAIN = """
 ALTER TABLE projects_starts ADD COLUMN wish TEXT NOT NULL DEFAULT '';
 """
 
+const RUNS = """
+-- +goose Up
+-- How its sessions run: 'tab' or 'background'; '' before one did, or when nobody knows.
+ALTER TABLE projects_starts ADD COLUMN runs TEXT NOT NULL DEFAULT '';
+"""
+
 const MAX_GOAL = 2000
 /// A headline is read aloud.
 const MAX_HEADLINE = 200
@@ -144,7 +150,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN)])?
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS)])?
       let p = Projects{clock: clock_, store: st, ctx: ctx}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -225,7 +231,7 @@ fn report_command() -> cli.Command {
   ])
 }
 
-const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
+const SELECT = "SELECT p.id, p.name, p.goal, p.folder, p.state, p.since_ms, p.lead, p.workers, coalesce(a.name, '') AS after, coalesce(o.name, '') AS on_project, p.on_agent, p.ask, p.wait_hours, p.model, p.machine, p.hours, p.sessions, coalesce((SELECT state FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start, coalesce((SELECT note FROM projects_starts WHERE project = p.id ORDER BY id DESC LIMIT 1), '') AS start_note, coalesce((SELECT runs FROM projects_starts WHERE project = p.id AND runs <> '' ORDER BY id DESC LIMIT 1), CASE WHEN p.tabs <> '' THEN 'tab' ELSE '' END) AS runs, p.by, p.tabs, p.tabs_note, coalesce(r.id, 0) AS report, coalesce(r.headline, '') AS headline, coalesce(r.by, '') AS said_by FROM projects p LEFT JOIN projects a ON a.id = p.after LEFT JOIN projects o ON o.id = p.on_project LEFT JOIN projects_reports r ON r.id = (SELECT max(id) FROM projects_reports WHERE project = p.id)"
 /// What needs the owner first.
 const ORDER = "ORDER BY CASE p.state WHEN 'blocked' THEN 0 WHEN 'underway' THEN 1 WHEN 'waiting' THEN 2 WHEN 'planned' THEN 3 ELSE 4 END, p.id"
 
@@ -251,6 +257,8 @@ fn read_all(rows: List[sql.Row]) -> List[Project] ! Str {
       hours: r.int("hours").map_err(db_err)?,
       sessions: r.int("sessions").map_err(db_err)?,
       start: r.str("start").map_err(db_err)?,
+      start_note: r.str("start_note").map_err(db_err)?,
+      runs: r.str("runs").map_err(db_err)?,
       by: r.str("by").map_err(db_err)?,
       tabs: r.str("tabs").map_err(db_err)?,
       tabs_note: r.str("tabs_note").map_err(db_err)?,
@@ -444,18 +452,10 @@ fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -
 
 /// What to tell whoever started a session: with `seconds`, what it says first.
 fn (p: Projects[fx]) started(name: Str, before: Int, seconds: Int) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
-  let heard = fn(x: Project) -> Bool { x.start != "wanted" && (x.start != "running" || x.state != "underway" || (x.report > before && x.said_by == x.runner())) }
+  let heard = fn(x: Project) -> Bool { if x.start == "wanted" { x.start_note != "" } else { (x.start != "running" || x.state != "underway" || (x.report > before && x.said_by == x.runner())) } }
   let x = p.wait(name, seconds, heard)?
-  let more = if seconds == 0 { "" } else if x.start == "wanted" { "nobody has approved it yet: it starts as soon as the owner says yes on their phone\n" } else if x.start == "refused" { "its start was refused: ${p.refusal(x)?}\n" } else if !heard(x) { "its session has not said anything yet\n" } else { "" }
+  let more = if seconds == 0 { "" } else if x.start == "wanted" && x.start_note != "" { "the owner was not asked: ${x.start_note}. Its machine tries again each minute\n" } else if x.start == "wanted" { "nobody has approved it yet: it starts as soon as the owner says yes on their phone\n" } else if x.start == "refused" { "its start was refused: ${x.start_note}\n" } else if !heard(x) { "its session has not said anything yet\n" } else { "" }
   Ok("${x.line(p.store.now_ms())}\n${more}")
-}
-
-/// Why its machine did not start it, so that whoever asked can say so.
-fn (p: Projects[fx]) refusal(x: Project) -> Str ! Str uses (net.dial, fs) {
-  match p.store.query("SELECT note FROM projects_starts WHERE project = ? ORDER BY id DESC LIMIT 1", [sql.int(x.id)])?.first() {
-    Some(r) => r.str("note").map_err(db_err)
-    None => Ok("")
-  }
 }
 
 /// Who hears a message to a project, what its sender should know, and its name; or why nobody
@@ -620,7 +620,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) show(x: Project, now: Int, as_j
   }
   if let Some(r) = p.store.query("SELECT state, machine, note FROM projects_starts WHERE project = ? ORDER BY id DESC LIMIT 1", [sql.int(x.id)])?.first() {
     let note = r.str("note").map_err(db_err)?
-    out = "${out}  newest start, on ${r.str("machine").map_err(db_err)?}: ${r.str("state").map_err(db_err)?}${if note == "" { "" } else { " (${note})" }}, up to ${x.sessions} sessions and ${x.hours}h\n"
+    out = "${out}  newest start, on ${r.str("machine").map_err(db_err)?}: ${r.str("state").map_err(db_err)?}${if note == "" { "" } else { " (${note})" }}, up to ${x.sessions} sessions and ${x.hours}h${if x.runs == "tab" { ", in a tab" } else if x.runs == "" { "" } else { ", in the background" }}\n"
   }
   if x.tabs != "" { out = "${out}  tabs on ${x.machine}: ${x.tabs}${if x.tabs_note == "" { "" } else { " (${x.tabs_note})" }}\n" }
   for r in l {

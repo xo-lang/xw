@@ -365,6 +365,9 @@ fn (r: Starter) real(dir: Str) -> Str ! Str uses proc {
 /// One start, from the question to its last session: how it ended.
 fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: Atomic[Bool], parked: Mutex[List[Int]], call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, env, clock, proc, stdio, sync, log, e, net.dial, rand) {
   let id = "${x.id}"
+  // What was wrong before is over while they are asked. A server that does not know the
+  // command changes nothing.
+  call(["starts", "held", "--", id]).ignore_err("only told")
   let approved = r.approved(setup, x)
   let (m, at, say) = match approved {
     Ok(a) => a
@@ -382,6 +385,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
       return Ok("refused")
     }
     Say.Nothing(why) => {
+      call(["starts", "held", "--", id, why]).ignore_err("it is in the log")
       // Asked again later, and nobody else meanwhile: they would meet the same silence.
       pause(r.os.clock, if r.beat < 1s { r.beat } else { 1m })
       asking.set(false)
@@ -395,7 +399,7 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
       return Ok("not started: ${why}")
     }
   }
-  var turn = json.decode[Turn](call(["starts", "begin", "--start=${json.encode(x).to_str_lossy()}", "--", id])?.bytes()) ?? e => return Err("${e}")
+  var turn = json.decode[Turn](call(["starts", "begin", "--runs=${if m.terminal == "" { "background" } else { "tab" }}", "--start=${json.encode(x).to_str_lossy()}", "--", id])?.bytes()) ?? e => return Err("${e}")
   var left = Duration.from_secs_int(x.hours * 3600)
   var before = ""
   var why = ""

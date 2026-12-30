@@ -143,6 +143,8 @@ python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["boxed"
 has groups good && has sessions good-1 || fail "no group or tab"
 ! grep -q 'xw_' "$t/cw/log" "$t/run.log" || fail "a token was given to Crosswalk"
 
+phone project show good | grep -q ', in a tab' || fail "how it runs"
+
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
 phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"

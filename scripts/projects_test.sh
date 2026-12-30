@@ -58,9 +58,11 @@ app=$HOME/work/app
 new() { local n=$1; shift; phone project add "$n" --model strong --machine mac --folder "$app" "$@" "goal of $n" > /dev/null; phone project start "$n" > /dev/null; }
 
 # Without a yes nothing starts, and it is asked again.
-new good; wait_for "a second question" '[ "$(wc -l < "$t/count")" -ge 2 ]'; is 'good: planned, its start waits' || fail "started without an answer"; [ ! -e "$app/told" ] || fail "a session without a yes"
+new good; wait_for "a second question" '[ "$(wc -l < "$t/count")" -ge 2 ]'; is 'good: planned, its start waits' || fail "started without an answer"; wait_for "why nobody was asked" "is 'good: .*could not be asked (the approver ended with 1)'"
+"$xw" --as mac starts all | grep -q '"held":"[^"]*ended with 1' || fail "why, on the phone"; [ ! -e "$app/told" ] || fail "a session without a yes"
 python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); s=q["start"]; assert (s["project"],s["goal"],s["by"],s["hours"],s["sessions"],q["folder"])==("good","goal of good","phone",4,3,sys.argv[2]); assert "goal of good" in q["text"] and "xw report" in q["text"] and "model" in q["program"]' "$t/asked" "$app" || fail "what the owner was told"
 echo 0 > "$t/say"; wait_for "a good session" "is 'good: done .*it is made'"
+phone project show good | grep -q 'in the background' && "$xw" --as mac starts all | grep -q '"runs":"background","held":""' || fail "how it ran"
 [ "$(git -C "$app" log --format=%s -1)" = made ] || fail "no commit"; [ "$(cat "$app/key")" = SECRET-KEY ] || fail "the model's key"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["text"]==open(sys.argv[2]).read()' "$t/asked" "$app/told" || fail "the session was told another text than its owner saw"
 ! grep -rq 'SECRET-KEY\|xw_' "$t/run.log" "$t/asked" "$HOME/.local/state/xw/projects" || fail "a key was written down"
@@ -68,7 +70,7 @@ python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["text"]==ope
 
 
 # What was said with a first start is in what its owner reads, or their approver refuses it.
-phone project add noted --model strong --machine mac --folder "$app" "goal of noted" > /dev/null; phone project start noted "please start now" > /dev/null; wait_for "a first start with a note" "is 'noted: blocked'"
+phone project add noted --model strong --machine mac --folder "$app" "goal of noted" > /dev/null; echo 1 > "$t/say"; phone project start noted "please start now" --wait 20 | grep -q 'the owner was not asked: ' || fail "whoever starts it does not hear why"; echo 0 > "$t/say"; wait_for "a first start with a note" "is 'noted: blocked'"
 python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); s=q["start"]; assert s["note"]=="please start now" and s["note"] in q["text"] and s["again"] is False, q' "$t/asked" || fail "what was said with a first start"
 phone project cancel noted enough > /dev/null
 

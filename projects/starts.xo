@@ -22,7 +22,8 @@ fn starts_command() -> cli.Command {
   let id = cli.arg("id", "the start's number")
   cli.command("starts", "what xw project-run calls: sessions to start for projects", commands: [
     cli.command("next", "what this machine shall start, as JSON"),
-    cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true)]),
+    cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true), cli.choice_flag("runs", "how its sessions run", ["tab", "background"])]),
+    cli.command("held", "its owner could not be asked, or, without a reason, is being asked now", args: [id, cli.rest("why", "why")]),
     cli.command("session", "the token of one more session", args: [id]),
     cli.command("beat", "it is still there; answers the project's state", args: [id]),
     cli.command("over", "a session ended", args: [id], flags: [cli.int_flag("code", "its exit code", required: true), cli.str_flag("note", "more about it"), cli.bool_flag("say", "the note says it all")]),
@@ -85,7 +86,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       }
       // Only its own machine brings the answer.
       let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }})
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }
@@ -122,7 +123,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
   let id = Int.parse(c.args.arg("id")) ?? return Err("'${c.args.arg("id")}' is not a start's number")
   let r = p.store.query("SELECT s.state, s.token, p.name FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.id = ? AND s.machine = ?", [sql.int(id), sql.str(c.who)])?.first() ?? return Err("no start #${id} of ${c.who}")
   let row = Row{state: r.str("state").map_err(db_err)?, token: r.int("token").map_err(db_err)?, name: r.str("name").map_err(db_err)?}
-  let must = if c.sub == "begin" || c.sub == "refuse" { "wanted" } else { "running" }
+  let must = if ["begin", "refuse", "held"].contains(c.sub) { "wanted" } else { "running" }
   if row.state != must { return Err("start #${id} is ${row.state}") }
   let x = p.get(row.name)?
   let agent = session_name(x.name)
@@ -138,10 +139,15 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         // Nobody approved what it says now.
         if json.encode(as_start(r)?) != json.encode(asked) { return Err("project ${x.name} was changed since it was approved") }
         mark(tx, "running", "")?
+        let _ = tx.exec("UPDATE projects_starts SET runs = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.int(id)]).map_err(db_err)?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
         enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
       p.token(id, x, agent, c.who)
+    }
+    "held" => {
+      p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { mark(tx, "wanted", c.args.rest("why").join(" ")) })?
+      Ok("noted\n")
     }
     "session" => {
       if x.state != "underway" { return Err("${x.name} is ${x.state}") }

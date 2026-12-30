@@ -154,7 +154,11 @@ fn ask_program(os: Os, prog: List[Str], question: Bytes) -> Say ! Str uses proc 
   match r.code {
     0 => Ok(Say.Yes)
     10 => Ok(Say.No)
-    n => Ok(Say.Nothing(why: commands.clip(commands.one_line("${r.stderr.to_str_lossy()} (the approver ended with ${n})".trim()), 300)))
+    // Its owner may read this: the number only when there is nothing better.
+    n => {
+      let said = commands.one_line(r.stderr.to_str_lossy().trim())
+      Ok(Say.Nothing(why: if said == "" { "the approver ended with ${n}" } else { commands.clip(said, 300) }))
+    }
   }
 }
 

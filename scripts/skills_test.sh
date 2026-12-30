@@ -28,7 +28,7 @@ mkdir "$t/pay"; printf -- '---\ndescription: Pays.\n---\nPay "é" \\n.\n' > "$t/
 printf '#!/bin/sh\necho hi\n' > "$t/pay/check"; chmod +x "$t/pay/check"; touch "$t/pay/.DS_Store"
 
 "$xw" skill-save pay "$t/pay/" --note first | grep -q 'saved pay' || fail "save"
-say 1; "$xw" skill-sync | grep -q 'pay .* waits: is it on? (the approver ended with 1)' || fail "no answer is no yes"
+say 1; "$xw" skill-sync | grep -q 'pay .* waits: is it on?$' || fail "no answer is no yes"
 [ ! -e "$in/pay" ] || fail "used without a yes"; asked 1 "no answer"
 say 0; "$xw" skill-sync | grep -q 'pay .* is in use' || fail "approve"; asked 2 "again"
 diff -r -x .DS_Store "$t/pay" "$in/pay" || fail "another skill arrived"; [ -x "$in/pay/check" ] && [ ! -x "$in/pay/SKILL.md" ] || fail "modes"

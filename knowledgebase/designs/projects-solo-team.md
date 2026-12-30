@@ -127,7 +127,9 @@ done     -> underway, when a machine did it and its owner wants more
   (`took: [{id, why}]`). Only the project's own machine can bring one, and only for the newest
   report. It answers the open question; without one the project goes on with those words, or
   asks for a new start when its approval has ended.
-- Whoever starts a project hears why its machine refused.
+- Whoever starts a project hears why its machine refused, or why the owner could not be
+  asked (`starts held`): "waits for approval" alone once hid that the phone never got it.
+- A start notes whether its sessions run in a tab or in the background, for the phone.
 - Done means that the owner is asked nothing, since they look no further. A session that would
   end with a question is told to ask it (`xw ask`) and report blocked: one asked only in its
   tab was missed.
