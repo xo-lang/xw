@@ -75,6 +75,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
           output: ambient.Shape.Fields(fields: [("id", "int")]),
         },
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "panel:messages", input: ambient.Shape.Fields(fields: [("who", "str"), ("id", "str")])},
@@ -122,8 +123,14 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       let _ = ctx.provide_fn("messages:inbox", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         Ok(json.to_value(m.inbox(ambient.get_str(v, "agent"), mark: ambient.get_bool(v, "mark", false))?))
       })
+      // The last ones to and from whoever runs a project, the newest first.
+      let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let p = ambient.get_str(v, "project")
+        Ok(json.to_value(read_all(m.store.query("SELECT ${COLS} FROM messages WHERE about IN (?, ?) ORDER BY id DESC LIMIT 10", [sql.str("project:${p}"), sql.str("reply:${p}")])?)?))
+      })
       let _ = ctx.provide_fn("panel:messages", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(m.page(ambient.get_str(v, "who"), ambient.get_str(v, "id"))?)) })
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        if c.sub == "reply" { return m.answer(c.who, c.args.arg("id"), c.args.rest("text").join(" ")) }
         if c.sub != "send" { return m.command(c) }
         let (to, note, about) = reach(ctx, c.args.arg("to"))?
         let id = m.send(c.who, to, c.args.rest("text").join(" "), reply: c.args.int("reply"), of_owner: c.assistant || c.owner, about: about)?
@@ -177,6 +184,7 @@ fn msg_command() -> cli.Command {
     cli.command("inbox", "your unread messages, oldest first", flags: [as_json, cli.bool_flag("mark", "note that they were delivered")]),
     cli.command("send", "send a message", args: [cli.arg("to", "an agent, or a project: then whoever runs it"), cli.rest("text", "the message", min: 1)], flags: [cli.int_flag("reply", "the message this answers")]),
     cli.command("ack", "mark a message read", args: [id]),
+    cli.command("reply", "answer a message you got, and mark it read", args: [id, cli.rest("text", "the answer", min: 1)]),
     cli.command("thread", "the conversation a message belongs to", args: [id], flags: [as_json]),
   ])
 }
@@ -280,8 +288,8 @@ fn item(x: Message) -> commands.Item {
   let next = match x.about.cut(":") {
     Some(("task", id)) => "take it: xw task ack ${id}"
     Some(("decision", id)) => "confirm it: xw ack ${id}"
-    // Whoever runs it may write to nobody.
-    Some(("project", p)) => "say what you do about it with xw report ${p}, and when you have: xw msg ack ${x.id}"
+    // Whoever runs it may write only to who wrote to it.
+    Some(("project", p)) => "answer it now, even a greeting, for the sender sees only this: xw msg reply ${x.id} \"your answer\". When it changes what you do, say so too: xw report ${p} STATE HEADLINE"
     _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
   }
   let from = if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }
@@ -302,6 +310,19 @@ pub fn (m: Messages) send(from: Str, to: Str, body: Str, reply: Int = 0, of_owne
   }
   let now = m.store.now_ms()
   m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str { insert(tx, now, from, to, body.trim(), thread, about: about, of_owner: of_owner) })
+}
+
+/// Answers the message with that number, which `who` got, and marks it read.
+fn (m: Messages) answer(who: Str, number: Str, text: Str) -> Str ! Str uses (net.dial, fs, clock, sync) {
+  let id = Int.parse(number.trim_prefix("#")) ?? return Err("'${number}' is not a message number")
+  let x = m.thread(id)?.find(fn(x) { x.id == id && x.recipient == who }) ?? return Err("no message #${id} to you")
+  let about = match x.about.cut(":") {
+    Some(("project", p)) => "reply:${p}"
+    _ => ""
+  }
+  let sent = m.send(who, x.sender, text, reply: id, about: about)?
+  let _ = m.ack(who, id)?
+  Ok("message #${sent} sent to ${x.sender}\n")
 }
 
 /// The unread messages of `agent`, oldest first, at most 50. `mark` notes that

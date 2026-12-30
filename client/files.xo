@@ -1,0 +1,201 @@
+// The files of a project, for its owner's phone. The program in `files` of
+// projects.json brings what the phone wants to see, and takes it back there. Only
+// folders in which projects may work are open to it, nothing is ever written, no link is
+// followed, and what usually holds a key or a password is not shown, not even by name.
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/projects
+use std/base64
+use std/json
+use std/log
+use std/task
+
+const MAX_FILE = 8_000_000
+const MAX_ENTRIES = 1000
+/// The files that changed last, and how many are looked at to find them.
+const RECENT = 40
+const MAX_WALK = 20_000
+
+struct FileWant {
+  id: Str
+  project: Str
+  /// recent, list or read
+  op: Str
+  /// Within the project's folder; "" for the folder itself.
+  path: Str = ""
+} derive Json
+
+struct FileWants { wants: List[FileWant] = [] } derive Json
+
+struct FileEntry {
+  /// Of `recent`, its path within the folder.
+  name: Str
+  dir: Bool
+  size: Int
+  modified_ms: Int
+} derive Json
+
+struct FileGot {
+  id: Str
+  /// Why there is nothing, or "".
+  error: Str = ""
+  entries: List[FileEntry] = []
+  /// How many were left out, being secret, links or too many.
+  hidden: Int = 0
+  /// A file in base64.
+  data: Str = ""
+  size: Int = 0
+  modified_ms: Int = 0
+} derive Json
+
+struct FileGots { got: List[FileGot] } derive Json
+
+/// Names under which keys and passwords are kept. Their folders are closed as well.
+fn secret(name: Str) -> Bool {
+  let n = name.to_lower()
+  let is = [".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd", ".pgpass", ".envrc", "credentials", "credentials.json", "secret", "secrets", ".secret", ".secrets", "token", "tokens", ".token"]
+  let starts = [".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "secret.", "secrets.", "service-account", "service_account", "client_secret"]
+  let ends = [".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".keychain", ".keychain-db", ".kdbx", ".tfvars", ".ppk", ".age", ".env"]
+  is.contains(n) || starts.any(fn(s) { n.starts_with(s) }) || ends.any(fn(s) { n.ends_with(s) }) || n.contains(".tfstate")
+}
+
+/// Folders full of what nobody wrote: not looked through for what changed.
+fn noise(name: Str) -> Bool { ["node_modules", ".build", "build", "dist", "target", "DerivedData", "__pycache__", ".venv", "venv", ".xo", ".next", ".cache"].contains(name) }
+
+/// A name that shows as it is.
+fn shows(name: Str) -> Bool {
+  !name.contains_where(fn(c) {
+    let n = Int(c)
+    n < 0x20 || (n >= 0x7f && n <= 0x9f) || n == 0xad || n == 0x61c || (n >= 0x200b && n <= 0x200f) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff || n == 0xfffd || n >= 0xe0000
+  })
+}
+
+/// The names on the way to `path`, or why nobody goes there.
+fn steps_to(path: Str) -> List[Str] ! Str {
+  if path == "" { return Ok([]) }
+  let l = path.split("/")
+  if path.len() > 1000 || l.any(fn(n) { n == "" || n == "." || n == ".." || !shows(n) }) { return Err("that is no path in the project") }
+  if l.any(secret) { return Err("that may hold a key or a password, so it stays on your Mac") }
+  Ok(l)
+}
+
+fn entry(name: Str, i: FileInfo) -> FileEntry { FileEntry{name: name, dir: i.is_dir, size: if i.is_dir { 0 } else { i.size }, modified_ms: i.modified.unix_millis()} }
+
+fn (r: Starter) names(dir: Str) -> List[FileInfo] ! Str uses fs {
+  r.os.fs.read_dir(dir).map_err(fn(_e) { "that folder cannot be read" })
+}
+
+/// The entry at `path` as its folder has it: a link is refused, for it may lead out.
+fn (r: Starter) entry_at(root: Str, path: List[Str]) -> FileInfo ! Str uses fs {
+  var dir = root
+  var found: FileInfo? = None
+  for n in path {
+    let i = r.names(dir)?.find(fn(i) { i.name == n }) ?? return Err("it is not there any more")
+    if i.is_symlink { return Err("that is a link, and links are not followed") }
+    dir = "${dir}/${n}"
+    found = Some(i)
+  }
+  found.or_err("that is the folder itself")
+}
+
+fn (r: Starter) recent(root: Str) -> (List[FileEntry], Int) ! Str uses fs {
+  var todo = [""]
+  var out: List[FileEntry] = []
+  var (seen, hidden, at) = (0, 0, 0)
+  while at < todo.len() && seen < MAX_WALK {
+    let within = todo[at]
+    at += 1
+    for i in r.names("${root}/${within}") ?? _ => [] {
+      seen += 1
+      if secret(i.name) || i.is_symlink || !shows(i.name) {
+        hidden += 1
+        continue
+      }
+      if i.is_dir {
+        if !noise(i.name) { todo.push("${within}${i.name}/") }
+      } else if i.name != ".DS_Store" {
+        out.push(entry("${within}${i.name}", i))
+      }
+    }
+  }
+  let l = out.sort_by(fn(f) { -f.modified_ms })
+  Ok((l[..l.len().min(RECENT)], hidden))
+}
+
+/// What the phone asked for, out of the folder `root`.
+fn (r: Starter) fetch(root: Str, w: FileWant) -> FileGot ! Str uses (fs, proc) {
+  let path = steps_to(w.path)?
+  match w.op {
+    "recent" => {
+      let (l, hidden) = r.recent(root)?
+      Ok(FileGot{id: w.id, entries: l, hidden: hidden})
+    }
+    "list" => {
+      if !path.is_empty() && !r.entry_at(root, path)?.is_dir { return Err("that is no folder") }
+      let all = r.names(([root] + path).join("/"))?
+      let l = all.filter(fn(i) { !secret(i.name) && !i.is_symlink && shows(i.name) && i.name != ".DS_Store" })
+      Ok(FileGot{id: w.id, entries: l[..l.len().min(MAX_ENTRIES)].map(fn(i) { entry(i.name, i) }), hidden: all.filter(fn(i) { i.name != ".DS_Store" }).len() - l.len().min(MAX_ENTRIES)})
+    }
+    "read" => {
+      let i = r.entry_at(root, path)?
+      if i.is_dir { return Err("that is a folder") }
+      if i.size > MAX_FILE { return Err("it has ${i.size / 1_000_000} MB, and at most ${MAX_FILE / 1_000_000} are shown here") }
+      let full = ([root] + path).join("/")
+      // Reading a pipe would wait for ever.
+      let plain = r.os.proc.cmd("/bin/test", ["-f", full]).output().map(fn(o) { o.code == 0 }) ?? _ => false
+      if !plain { return Err("that is no plain file") }
+      let b = r.os.fs.read(full).map_err(fn(_e) { "it cannot be read" })?
+      if b.len() > MAX_FILE { return Err("it is growing, and too large by now") }
+      Ok(FileGot{id: w.id, data: base64.encode(b, base64.Base64.Std), size: b.len(), modified_ms: i.modified.unix_millis()})
+    }
+    _ => Err("this machine does not know how to do that")
+  }
+}
+
+/// The folder comes from Workstream, so it counts only where projects may work.
+fn (r: Starter) file_for(setup: StartSetup, l: List[projects.Overview], w: FileWant) -> FileGot uses (fs, proc) {
+  let got = fn() -> FileGot ! Str uses (fs, proc) {
+    let p = l.find(fn(p) { p.name == w.project }) ?? return Err("this Mac knows no project ${commands.clip(w.project, 64)}")
+    if p.folder == "" { return Err("this project has no folder") }
+    let at = r.place(setup, p.folder)?
+    if at.new { return Err("its folder is not made yet") }
+    r.fetch(at.folder, w)
+  }
+  got() ?? e => FileGot{id: w.id, error: e}
+}
+
+/// Serves the phone until it is stopped. The program waits a while for a wish, so an
+/// answer is there at once.
+fn (r: Starter) files[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) uses (fs, proc, clock, log, e) {
+  var got: List[FileGot] = []
+  while !task.stop_requested() {
+    let turn = fn(got: List[FileGot]) -> List[FileGot]? ! Str {
+      let setup = read_start_setup(r.os.fs, r.file)?
+      if setup.files.is_empty() { return Ok(None) }
+      let o = r.os.proc.cmd(setup.files[0], setup.files[1..]).stdin(json.encode(FileGots{got: got})).output() ?? e => return Err("${e}")
+      if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
+      let wants = json.decode[FileWants](o.stdout).map_err(fn(e) { "${e}" })?.wants
+      if wants.is_empty() { return Ok(Some([])) }
+      let l = json.decode[List[projects.Overview]](call(["starts", "all"])?.bytes()).map_err(fn(e) { "${e}" })?
+      Ok(Some(wants.map(fn(w) { r.file_for(setup, l, w) })))
+    }
+    got = match turn(got) {
+      Ok(Some(l)) => l
+      Ok(None) => {
+        pause(r.os.clock, 5s)
+        []
+      }
+      Err(e) => {
+        if !task.stop_requested() { log.error("files for the owner's phone", {"error": e}) }
+        pause(r.os.clock, if r.beat < 1s { 500ms } else { 30s })
+        []
+      }
+    }
+  }
+}
+
+test "keys and passwords stay, and so does everything outside" {
+  for n in [".env", ".env.local", "prod.env", "AuthKey_1.p8", "ID_RSA", "id_ed25519.pub", ".git", "secrets", "Secrets.yaml", "x.tfstate.backup", "server.key"] { expect((n, secret(n))) == (n, true) }
+  for n in ["findings.md", "main.xo", ".gitignore", "environment.md", "keyboard.swift", "tokenizer.py"] { expect((n, secret(n))) == (n, false) }
+  for p in ["..", "a/../b", "/etc/passwd", "a//b", "./a", "a/", "secrets/x.md", ".git/config", "a\u{202e}b", "a\u{0}"] { expect((p, steps_to(p).is_err())) == (p, true) }
+  expect(steps_to("docs/a b.md")) == Ok(["docs", "a b.md"])
+}

@@ -97,7 +97,7 @@ def hook(event):
 if os.environ.get('ONLY') == 'start': hook('SessionStart'); sys.exit()
 def act(news):
     open(f'{t}/{name}.heard', 'a').write(news + '\n'); said = re.sub(r'\s+', ' ', news.split('):\n', 1)[-1])[:120]
-    for m in re.findall(r'xw msg ack (\d+)', news): subprocess.run([me, 'msg', 'ack', m], check=True, stdout=subprocess.DEVNULL)
+    for m in re.findall(r'xw msg reply (\d+)', news): subprocess.run([me, 'msg', 'reply', m, 'got it'], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([me, 'report', name, 'underway', 'heard it']); subprocess.run([me, 'report', name, 'done', 'heard: ' + said])
 def stop():
     # As long as a hook has news, the session goes on, and stops again after it.
@@ -157,8 +157,12 @@ phone project look good > "$t/look" || fail "a look"; for w in 'good: done' 'idl
 # It takes no place while its tab is open, and the tab is offered to be closed.
 wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not committed'"
 phone project start good "make it blue" > /dev/null; wait_for "the same session goes on" "is 'good: done .*heard: .*project good is underway: make it blue'"
-phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (say what you do about it with xw report good'"
+phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (answer it now'"
 ! grep -q /input "$t/cw/log" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
+# Whoever wrote sees that it was read, and the answer; it writes to nobody else.
+wait_for "an answer" "phone msg inbox | grep -q 'good-1 -> phone.*got it'"; phone project show good | grep -q 'the owner: and round (read)' && phone project show good | grep -q 'good-1: got it' || fail "the conversation"
+wait_for "the conversation, for the phone" "python3 -I -c 'import json,sys; g=next(p for p in json.load(open(sys.argv[1]))[\"projects\"] if p[\"name\"]==\"good\"); assert [(w[\"by\"],w[\"text\"],w[\"state\"]) for w in g[\"talk\"]][-1]==(\"\",\"and round\",\"read\") and g[\"talk\"][0][\"text\"]==\"got it\"' '$t/shown' 2> /dev/null"
+me=$HOME/.local/state/xw/tabs/good/xw; ! "$me" msg reply 99 hi 2> /dev/null && ! "$me" msg send phone hi 2> /dev/null || fail "it writes to anyone"; ! "$xw" --as mac project show good | grep -q 'and round (read)' || fail "anyone reads the conversation"
 wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
 # The owner's phone gets how all stand, and what was said.
 stands() { python3 -I -c 'import json,sys; p={x["name"]: x for x in json.load(open(sys.argv[1]))["projects"]}; g=p["good"]; assert p["early"]["state"]=="cancelled" and g["state"]=="done" and g["goal"]=="goal of good" and g["reports"][0]["headline"].startswith("heard:") and any(r["headline"]=="make it blue" for r in g["reports"]) and g["reports"][0]["at_ms"]>=g["reports"][-1]["at_ms"]' "$t/shown" 2> /dev/null; }

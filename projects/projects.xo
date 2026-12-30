@@ -158,6 +158,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       calls: [
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
         ambient.ServiceContract{name: "asks:answer", input: ambient.Shape.Fields(fields: [("id", "int"), ("by", "str"), ("text", "str")])},
+        ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},
         ambient.ServiceContract{name: "auth:end"},
@@ -393,7 +394,12 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
     return Ok(if l.is_empty() { "no projects\n" } else { l.map(fn(x) { "${x.line(now)}\n" }).join("") })
   }
   let name = c.args.arg("name")
-  if c.sub == "show" { return p.show(p.get(name)?, now, c.args.bool("json")) }
+  if c.sub == "show" {
+    let x = p.get(name)?
+    let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who) { [] } else { p.talk(x)? }
+    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { "not delivered yet" } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
+    return Ok(p.show(x, now, c.args.bool("json"))? + (if said.is_empty() { "" } else { "messages, newest first:\n${said.join("")}" }))
+  }
   if c.sub == "wait" {
     let x = p.wait(name, c.args.int("seconds"), fn(x) { !going(x) })?
     return Ok("${x.line(now)}\n" + (if going(x) { "it still goes on\n" } else { "" }))
@@ -456,6 +462,23 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
 
 /// Whether it may come to its end, or to a question, without anyone's help.
 fn going(x: Project) -> Bool { x.state == "underway" || x.state == "waiting" || x.start == "wanted" }
+
+/// A message as `messages:about` has it.
+struct Written {
+  at_ms: Int
+  sender: Str
+  body: Str
+  delivered_ms: Int?
+  read_ms: Int?
+  of_owner: Bool
+} derive Json
+
+/// What was written to whoever runs it, and back.
+fn (p: Projects[fx]) talk(x: Project) -> List[Word] ! Str uses (sync, fx) {
+  if !p.ctx.has_service("messages:about") { return Ok([]) }
+  let l = json.from_value[List[Written]](p.ctx.call_service("messages:about", ambient.jobj([("project", ambient.jstr(x.name))]))?).map_err(fn(e) { "messages:about: ${e}" })?
+  Ok(l.map(fn(w) { Word{at_ms: w.at_ms, by: if w.of_owner { "" } else { w.sender }, text: commands.clip(w.body, 600), state: if w.read_ms.is_some() { "read" } else if w.delivered_ms.is_some() { "delivered" } else { "new" }} }))
+}
 
 /// How the project stands once `until` holds, or after `seconds`.
 fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -> Project ! Str uses (net.dial, fs, clock, sync, fx) {

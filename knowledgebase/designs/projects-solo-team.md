@@ -128,6 +128,12 @@ done     -> underway, when a machine did it and its owner wants more
 - The owner's phone can show how all projects stand and what was said of them: `show` in
   `projects.json` is a program that gets `{projects: [...]}` (`xw starts all`) when it
   changes and once a minute.
+- The owner can look at a project's files on their phone (`files` in `projects.json`,
+  `client/files.xo`): a program brings what the phone wants and takes the file back. They
+  never pass through Workstream's server. Only folders in which projects may work are open,
+  whatever folder the server names; nothing is written, links are not followed, and names
+  that usually hold keys (`.env`, `*.pem`, `secrets`) are neither shown nor opened. A key in
+  a file with another name is shown.
 - The same program may print what the owner answered to a blocked project:
   `{answers: [{id, project, report, text}]}`. It is called at each beat while one is blocked.
   Each goes to its project once (`xw starts answer`), and the next list says what became of it
@@ -263,7 +269,7 @@ request keeps its answer, and whether the project was then `done` or `cancelled`
 - **What runs later outside is closed too:** git's hooks and configuration, and the
   folders that tell editors and agents what to run. The files it writes are still
   to be read before they are run.
-- **Its token** speaks as `NAME-1`, for that project, with eight commands and `msg ack`, and to nobody:
+- **Its token** speaks as `NAME-1`, for that project, with eight commands, `msg ack` and `msg reply`, and only to who wrote to it:
   what it has to say is a report or a question.
 - The instructions are part of the program, not a skill on the server: nobody
   can change them from there.

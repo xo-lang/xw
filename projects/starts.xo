@@ -88,7 +88,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       }
       // Only its own machine brings the answer.
       let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }})
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, talk: if x.machine == c.who { p.talk(x)? } else { [] }})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }

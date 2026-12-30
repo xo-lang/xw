@@ -27,7 +27,7 @@ hook SessionStart | grep -q 'task #1 is yours: fix it' || fail "a start says not
 hook Stop | grep -q '"decision":"block"' || fail "a stop with work waiting"
 [ -z "$(hook Stop ',"stop_hook_active":true')" ] || fail "a second stop was prevented"
 "$xw" --as lead msg send ann now > /dev/null
-hook PostToolUse | grep -q additionalContext || fail "a message during work"
+n=$(hook PostToolUse); grep -q additionalContext <<< "$n" && grep -q '"systemMessage":"From Workstream:' <<< "$n" || fail "a message during work"
 "$xw" --as lead msg send ann later > /dev/null
 [ -z "$(hook PostToolUse)" ] || fail "two tools within 15 seconds both asked"
 hook UserPromptSubmit | grep -q later || fail "the held message was lost"

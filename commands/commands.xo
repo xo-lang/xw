@@ -92,8 +92,8 @@ pub fn parse_role(s: Str) -> Role? {
   }
 }
 
-/// What a session that was started for a project may use, and `msg ack`. It writes
-/// to nobody: what it has to say is a report or a question.
+/// What a session that was started for a project may use, and `msg ack` and `msg reply`. It
+/// writes only to who wrote to it: else what it has to say is a report or a question.
 const OF_A_PROJECT = ["ask", "asks", "hook", "inbox", "project", "queue", "report", "task"]
 
 /// Runs the command `args` selected. What it says is safe to show in a terminal.
@@ -102,7 +102,7 @@ pub fn (c: Commands[fx]) run(who: Str, role: Role, args: cli.Parsed, local: Bool
   if words.is_empty() { return Err("no command given (xw --help lists them)") }
   let found = c.entries.with(fn(l: List[Entry[fx]]) -> Entry[fx]? { l.find(fn(e) { e.name == words[0] }) })
   let e = found ?? return Err("no command '${words[0]}'")
-  if project != "" && !OF_A_PROJECT.contains(words[0]) && words != ["msg", "ack"] { return Err("a session of project ${project} may not use '${words[0]}' (it has ${OF_A_PROJECT.join(", ")})") }
+  if project != "" && !OF_A_PROJECT.contains(words[0]) && words != ["msg", "ack"] && words != ["msg", "reply"] { return Err("a session of project ${project} may not use '${words[0]}' (it has ${OF_A_PROJECT.join(", ")})") }
   if !is_agent_name(who) { return Err("'${who}' is not an agent name (a-z, 0-9, - and _)") }
   (e.run)(Call{who: who, lead: role == Role.Lead || role == Role.Owner, owner: role == Role.Owner, assistant: role == Role.Assistant, project: project, local: local, args: args, sub: words[1..].join(" ")}).map(printable).map_err(printable)
 }

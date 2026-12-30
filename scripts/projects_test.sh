@@ -53,6 +53,13 @@ P
 chmod +x "$t/bin/model" "$t/ask"; : > "$t/count"; echo 1 > "$t/say"; echo SECRET-KEY > "$t/key"
 echo "{\"folders\": [\"$HOME/work/app\", \"$HOME/work/\"], \"new_in\": [\"$HOME/space\"], \"xw\": \"$xw\", \"approve\": [\"$t/ask\"], \"max_hours\": 5,
   \"models\": {\"strong\": {\"run\": [\"$t/bin/model\", \"$HOME\"], \"secrets\": {\"MODEL_KEY\": \"$t/key\"}}}}" > "$HOME/.config/xw/projects.json"
+# What the phone wants to see comes from a file, and what it gets goes to one.
+cat > "$t/files" <<'P'
+#!/bin/bash
+d=$(dirname "$0"); cat > "$d/got.new"; ! grep -q '"id"' "$d/got.new" || mv "$d/got.new" "$d/got"
+for _ in 1 2 3 4; do [ ! -e "$d/wants" ] || { cat "$d/wants"; rm "$d/wants"; exit; }; sleep 0.05; done; echo '{"wants":[]}'
+P
+chmod +x "$t/files"; sed -i '' "s|\"max_hours\"|\"files\": [\"$t/files\"], \"max_hours\"|" "$HOME/.config/xw/projects.json"
 "$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!
 app=$HOME/work/app
 new() { local n=$1; shift; phone project add "$n" --model strong --machine mac --folder "$app" "$@" "goal of $n" > /dev/null; phone project start "$n" > /dev/null; }
@@ -116,4 +123,19 @@ wait_for "the last session" '[ -s "$app/pid" ]'; n=$(wc -l < "$t/count"); kill -
 is 'last: blocked .*stopped with the program that started it' || fail "a stopped session: $(phone project list)"
 "$xw" --as mac project-run --beat 100ms 2>> "$t/run.log" & run=$!
 sleep 1; [ "$(wc -l < "$t/count")" -eq "$n" ] && is 'last: blocked' || fail "started again by itself"
+# The phone looks at files: those of the project, and nothing else.
+mkdir -p "$app/docs" "$app/secrets" "$app/node_modules"; echo '# Hi' > "$app/docs/a b.md"; echo K > "$app/.env"; echo K > "$app/secrets/k.md"; echo n > "$app/node_modules/n.js"; ln -sfn "$HOME/.ssh" "$app/out"; ln -sf "$HOME/.ssh/id" "$app/id.md"; mkfifo "$app/pipe"; touch -t 203001010000 "$app/docs/a b.md"
+want() { rm -f "$t/got"; python3 -I -c 'import json,sys; print(json.dumps({"wants":[{"id":"w","project":sys.argv[1],"op":sys.argv[2],"path":sys.argv[3]}]}))' "$@" > "$t/w.new"; mv "$t/w.new" "$t/wants"; wait_for "files: $*" '[ -s "$t/got" ]'; python3 -I -c 'import json,sys,base64; g=json.load(open(sys.argv[1]))["got"][0]; print(g["error"] or (base64.b64decode(g["data"]).decode() if g["data"] else " ".join(e["name"]+("/" if e["dir"] else "") for e in g["entries"])+" hidden %d"%g["hidden"]))' "$t/got"; }
+[ "$(want files read "docs/a b.md" 2>&1)" = "this Mac knows no project files" ] || fail "files of no project"
+phone project add files --folder "$app" "to look at" > /dev/null
+[ "$(want files read "docs/a b.md")" = "# Hi" ] || fail "a file"
+l=$(want files list ""); for w in docs/ pipe node_modules/; do grep -q "$w" <<< "$l" || fail "a list lacks $w: $l"; done; ! grep -qE 'env|secrets|out|id.md|\.git' <<< "$l" || fail "a list shows too much: $l"
+l=$(want files recent ""); [[ "$l" = "docs/a b.md "* ]] && ! grep -qE 'n\.js|k\.md|id\.md|env' <<< "$l" || fail "what changed last: $l"
+for p in .env secrets/k.md .git/config; do want files read "$p" | grep -q 'stays on your Mac' || fail "$p is shown"; done
+for p in out/id id.md; do want files read "$p" | grep -q 'links are not followed' || fail "$p is followed"; done
+for p in ../other/file /etc/hosts docs/../.env; do want files read "$p" | grep -q 'no path in the project' || fail "$p is read"; done
+want files read pipe | grep -q 'no plain file' || fail "a pipe"; want files read docs | grep -q 'is a folder' || fail "a folder"
+dd if=/dev/zero of="$app/big.bin" bs=1000000 count=9 2> /dev/null; want files read big.bin | grep -q '9 MB, and at most 8' || fail "a large file"
+phone project add away --folder "$HOME/closed" "elsewhere" > /dev/null; want away list "" | grep -q 'may not work in' || fail "a folder that Workstream names"
+kill -TERM "$run"; s=$SECONDS; wait "$run" || fail "a stop"; [ $((SECONDS - s)) -lt 5 ] || fail "a slow stop"; run=
 echo "ok: projects_test"

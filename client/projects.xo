@@ -39,6 +39,9 @@ struct StartSetup {
   /// input whenever it changes, and each minute. It may print Answers, which go to their
   /// projects; while one is blocked it is called at each beat. Empty shows nobody.
   show: List[Str] = []
+  /// The program between this one and the owner's phone for files (files.xo): it gets
+  /// FileGots and prints FileWants, after waiting a while for one. Empty shows no files.
+  files: List[Str] = []
   /// More folders that a session may read, such as compilers.
   read: List[Str] = []
   /// Projects at once.
@@ -176,6 +179,8 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   let shown: Mutex[Shown] = Mutex.new(Shown{again: r.os.clock.now()})
   log.info("starting sessions of projects", {"setup": r.file})
   scope s {
+    // In the background, so that a stop does not wait for it.
+    s.spawn_background(fn() { r.files(call) })
     while !task.stop_requested() {
       match r.next(call) {
         Err(e) => log.error("no answer about projects", {"error": e})

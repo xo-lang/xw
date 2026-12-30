@@ -142,6 +142,17 @@ pub struct Overview {
   /// the question if there is one. Otherwise 0.
   pub report: Int = 0
   pub ask: Question? = None
+  /// What was written to its session and back, the newest first.
+  pub talk: List[Word] = []
+} derive Json
+
+pub struct Word {
+  pub at_ms: Int
+  /// Who wrote it; "" for the owner.
+  pub by: Str
+  pub text: Str
+  /// new, delivered or read
+  pub state: Str
 } derive Json
 
 pub struct Question {

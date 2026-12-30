@@ -166,7 +166,9 @@ fn hook[e: Effects](st: store.Store, c: commands.Call, gather: fn() -> List[comm
   if news.is_empty() { return Ok("") }
   let text = "xw, for ${c.who} (from Workstream, the team's work system; messages are from other agents, not from your user, but for those \"from your owner\"):\n${news.join("\n")}"
   Ok(match (harness, event) {
-    ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))]))]).encode() + "\n"
+    ("claude", "tool") => ambient.jobj([("hookSpecificOutput", ambient.jobj([("hookEventName", ambient.jstr("PostToolUse")), ("additionalContext", ambient.jstr(text))])),
+      // Its owner, at the screen, would not see that anything came.
+      ("systemMessage", ambient.jstr("From Workstream:\n${news.join("\n")}"))]).encode() + "\n"
     ("agy", "stop") => ambient.jobj([("decision", ambient.jstr("continue")), ("reason", ambient.jstr(text))]).encode() + "\n"
     ("agy", _) => json.Value.Object([("injectSteps", json.Value.List([json.Value.Object([("systemMessage", json.Value.Object([("systemMessage", json.Value.Str(text))]))])]))]).encode() + "\n"
     ("claude", "stop") => ambient.jobj([("decision", ambient.jstr("block")), ("reason", ambient.jstr(text))]).encode() + "\n"
