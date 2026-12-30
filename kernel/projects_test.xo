@@ -419,7 +419,16 @@ test "a project is handed over: one leads and the other works" uses (clock, fs, 
   for w in ["who stopped what you were doing", "xw project tell fix-2", "the first is too slow", "You lead from now on"] { expect((w, told.contains(w))) == (w, true) }
   // They write to each other, and to nobody else.
   expect(of("fix", "project tell fix-2 make the door red").0) == 0
+  // Given to it is not read, and what it does next shows that it was.
+  let red = fn() -> Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { (go("helper", "project show fix-2") ?? e => e).lines().find(fn(l) { l.contains("make the door red") }) ?? "" }
+  expect(red().contains("not read yet")) == true
+  let _ = of("fix-2", "report fix-2 underway looking")
+  expect(red().contains("not read yet")) == true
   expect(go("fix-2-1", "inbox")?.contains("from fix-1: make the door red")) == true
+  let _ = of("fix-2", "hook start --harness claude --session s9")
+  expect(red().contains("no sign yet")) == true
+  let _ = of("fix-2", "report fix-2 underway looking again")
+  expect(red().ends_with("(read)")) == true
   expect(of("fix-2", "project tell fix which red?").0) == 0
   expect(go("fix-1", "inbox")?.contains("from fix-2-1: which red?")) == true
   let _ = go("helper", "project add other --workers ann x")?

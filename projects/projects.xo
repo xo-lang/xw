@@ -190,6 +190,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
         ambient.ServiceContract{name: "asks:answer", input: ambient.Shape.Fields(fields: [("id", "int"), ("by", "str"), ("text", "str")])},
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])}, ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:send", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("body", "str")])},
+        ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},
@@ -444,7 +445,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
   if c.sub == "show" {
     let x = p.get(name)?
     let l = if c.args.bool("json") || !(c.lead || c.assistant || x.runner() == c.who || (c.project != "" && same_team(p.get(c.project)?, x))) { [] } else { p.talk(x)? }
-    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { if w.by == "" { "not delivered yet: it reads it after the step it is in" } else { "not read yet" } } else if w.state == "delivered" { "delivered, not read yet" } else { "read" }})\n" })
+    let said = l.map(fn(w) { "  ${commands.ago((now - w.at_ms).max(0))} ago, ${if w.by == "" { "the owner" } else { w.by }}: ${commands.indent(w.text)} (${if w.state == "new" { if w.by == "" { "not delivered yet: it reads it after the step it is in" } else { "not read yet" } } else if w.state == "delivered" { "delivered, no sign yet that it was read" } else { "read" }})\n" })
     return Ok(p.show(x, now, c.args.bool("json"))? + (if said.is_empty() { "" } else { "messages, newest first:\n${said.join("")}" }))
   }
   if c.sub == "wait" {
@@ -732,6 +733,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) report(c: commands.Call) -> Str
     }
     Ok(())
   })?
+  p.saw(c)
   Ok("${p.get(name)?.line(now)}\n")
 }
 

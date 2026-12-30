@@ -92,6 +92,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
+        ambient.ServiceContract{name: "messages:seen", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
         ambient.ServiceContract{name: "panel:messages", input: ambient.Shape.Fields(fields: [("who", "str"), ("id", "str")])},
@@ -151,6 +152,15 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
           Ok(id)
         })?
         Ok(ambient.jobj([("id", ambient.jint(id))]))
+      })
+      // A session of a team did something after it was given these, and nobody waits for an answer
+      // to them: they are read. What its owner wrote stays, until it is answered.
+      let _ = ctx.provide_fn("messages:seen", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        m.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+          let _ = tx.exec("UPDATE messages SET read_ms = ? WHERE recipient = ? AND read_ms IS NULL AND delivered_ms IS NOT NULL AND (about LIKE 'team:%' OR (about LIKE 'project:%' AND of_owner AND sender = 'workstream'))", [sql.int(m.store.now_ms()), sql.str(ambient.get_str(v, "agent"))]) ?? e => return Err("messages: ${e}")
+          Ok(())
+        })?
+        Ok(ambient.jobj([]))
       })
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {

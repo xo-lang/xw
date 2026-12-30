@@ -142,6 +142,8 @@ whole path, and so does the approval, which still decides (`projects/place.xo`).
 - The first leads: it answers questions, is woken when the work is done, checks it, and reports. It cannot
   report done while the other is at work. The owner hears of the project once, from its lead; of a
   worker only when that is blocked.
+- A message inside the team is read once its session reports or writes after it was given it: nobody has to
+  answer or ack it. One of the owner's is read when it is answered.
 - `xw project promote NAME-2` swaps the two, without an approval: nobody gets a right they did not have.
 - **A lead that does not answer is not waited for.** Gone, or no briefing after 5 minutes: the new one leads, gets the goal,
   and reads the rest with `project show`. No look at the result after 10 minutes: Workstream reports the project
