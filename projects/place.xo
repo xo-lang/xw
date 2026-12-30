@@ -1,0 +1,51 @@
+use std/json
+use std/sql
+
+// Where a project's sessions run. People say "in door-poem, with Claude": the machines have said
+// what they have, so nobody needs to know their names or whole paths.
+
+struct Machine {
+  name: Str
+  /// The folder that its projects are in, or "".
+  base: Str
+  models: List[Str]
+}
+
+/// A machine that said nothing for this long is not picked by itself.
+const GONE_MS = 7 * DAY_MS
+
+fn machines(tx: sql.Tx[fs]) -> List[Machine] ! Str uses (net.dial, fs) {
+  var l: List[Machine] = []
+  for r in tx.query("SELECT name, base, models FROM projects_machines WHERE seen_ms > (SELECT max(seen_ms) FROM projects_machines) - ${GONE_MS} ORDER BY name", []).map_err(db_err)? {
+    l.push(Machine{name: r.str("name").map_err(db_err)?, base: r.str("base").map_err(db_err)?, models: json.decode[List[Str]](r.str("models").map_err(db_err)?.bytes()) ?? _ => []})
+  }
+  Ok(l)
+}
+
+/// The one machine that has `model`.
+fn machine_for(tx: sql.Tx[fs], model: Str) -> Str ! Str uses (net.dial, fs) {
+  let l = machines(tx)?
+  if l.is_empty() { return Err("--model needs --machine: no machine has said which models it has") }
+  let have = l.filter(fn(m) { m.models.contains(model) })
+  if have.len() == 1 { return Ok(have[0].name) }
+  if have.is_empty() { return Err("no machine has the model '${model}': ${l.map(fn(m) { "${m.name} has ${m.models.join(", ")}" }).join("; ")}") }
+  Err("say which --machine: ${have.map(fn(m) { m.name }).join(" or ")}")
+}
+
+/// A name as it is said: "Mac Studio" is mac-studio.
+fn spoken(s: Str) -> Str { s.trim().to_lower().fields().join("-") }
+
+/// The whole path of what was said: from the root as it is, else in `base`, whose own name may
+/// come first ("Claude space/door-poem"). Nothing said is the project's name.
+fn folder_on(machine: Str, base: Str, project: Str, said: Str) -> Str ! Str {
+  let s = said.trim()
+  if s.starts_with("/") { return Ok(s) }
+  if base == "" { return Err("say in which --folder of ${machine} it works, from the root (/...): it has not said where its projects are") }
+  let root = base.trim_end_chars("/")
+  if s.starts_with("~") { return Err("leave out the ~: a folder is from the root (/...), or in ${root}") }
+  var parts = s.split("/").filter(fn(p) { p != "" && p != "." })
+  if parts.contains("..") { return Err("'${s}' leaves ${root}: say it from the root (/...)") }
+  let own = spoken(root.split("/").last() ?? "")
+  if !parts.is_empty() && spoken(parts[0]) == own { parts = parts[1..] } else if parts.is_empty() { parts = [project] }
+  Ok(([root] + parts).join("/"))
+}

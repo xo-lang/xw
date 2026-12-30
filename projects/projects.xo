@@ -102,6 +102,18 @@ const MODEL = """
 ALTER TABLE projects_starts ADD COLUMN model TEXT NOT NULL DEFAULT '';
 """
 
+const MACHINES = """
+-- +goose Up
+-- What each machine that starts sessions last said it has: its models (JSON), and the folder that
+-- projects are in, or ''.
+CREATE TABLE projects_machines (
+  name TEXT PRIMARY KEY,
+  base TEXT NOT NULL,
+  models TEXT NOT NULL,
+  seen_ms INTEGER NOT NULL
+);
+"""
+
 const TEAMS = """
 -- +goose Up
 -- The project whose session leads this one's, and when that one last gave it something to do.
@@ -186,7 +198,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       listens: ["asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS)])?
+      st.migrate("projects", [("00001_projects.sql", SCHEMA), ("00002_tabs.sql", TABS), ("00003_notices.sql", NOTICES), ("00004_again.sql", AGAIN), ("00005_runs.sql", RUNS), ("00006_model.sql", MODEL), ("00007_teams.sql", TEAMS), ("00008_machines.sql", MACHINES)])?
       let p = Projects{clock: clock_, store: st, ctx: ctx, looks: Mutex.new({}), kept: Mutex.new({})}
       let _ = ctx.provide_fn("projects:get", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(p.get(ambient.get_str(v, "name"))?)) })
       let _ = ctx.provide_fn("projects:reach", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -238,12 +250,12 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
 fn project_command() -> cli.Command {
   let name = cli.arg("name", "the project's name")
   let flags = [
-    cli.str_flag("folder", "where the work is, on the machine that does it"),
+    cli.str_flag("folder", "where the work is, on the machine that does it; with --model a name is enough (door-poem), in the folder that this machine keeps projects in, and without one it has the project's name"),
     cli.str_flag("lead", "who leads it: that makes it a team"),
     cli.str_flag("workers", "who works on it, with commas; without a lead only one", value: "a,b"),
     cli.str_flag("after", "start by itself when this project is done"),
     cli.str_flag("model", "start a session for it, with the model of this name on that machine, such as claude, gemini-neon or gemini-helium; a wrong one is answered with those it has. claude (which is Opus) when the owner names none. With set, while a session works: it goes on with this one, in the same conversation when both are Claude or both Gemini, and otherwise in a new session that the owner approves on their phone"),
-    cli.str_flag("machine", "the machine that starts it (xw project-run)"),
+    cli.str_flag("machine", "the machine that starts it (xw project-run); not needed when only one has the model"),
     cli.int_flag("hours", "how long its sessions may work in all (${HOURS})"),
     cli.int_flag("sessions", "how many there may be, one after another (${SESSIONS})"),
     cli.int_flag("wait-hours", "how long it may wait for others before it needs the owner (${WAIT_HOURS})"),
@@ -456,6 +468,8 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
         let _ = tx.exec("INSERT INTO projects (name, goal, folder, state, since_ms, lead, workers, wait_hours, hours, sessions, by, created_ms) VALUES (?1, ?2, '', 'planned', ?3, '', '[]', ?4, ?6, ?7, ?5, ?3)", [sql.str(name), sql.str(goal), sql.int(now), sql.int(WAIT_HOURS), sql.str(c.who), sql.int(HOURS), sql.int(SESSIONS)]).map_err(db_err)?
         change(tx, c)
       })?
+      let x = p.get(name)?
+      if x.model != "" { return Ok("${x.line(now)}\nin ${x.folder} on ${x.machine}, with ${x.model}\n") }
     }
     "set" => {
       let was = p.get(name)?
@@ -626,12 +640,14 @@ fn change(tx: sql.Tx[fs], c: commands.Call) -> () ! Str uses (net.dial, fs) {
   let workers = (if a.str("workers") != "" { names(a.str("workers"))? } else { x.workers }).filter(fn(w) { w != lead })
   if lead == "" && workers.len() > 1 { return Err("several workers need a lead: --lead AGENT") }
   let model = if a.str("model") == "" { x.model } else if a.str("model") == "-" { "" } else { a.str("model") }
-  let machine = if a.str("machine") == "" { x.machine } else { a.str("machine") }
+  let given = spoken(a.str("machine"))
+  let machine = if given != "" { given } else if x.machine != "" || model == "" { x.machine } else { machine_for(tx, model)? }
   if model != "" {
     if !commands.is_agent_name(model) || !commands.is_agent_name(machine) { return Err("--model needs --machine: a name for each (a-z, 0-9, - and _)") }
     if lead != "" { return Err("sessions are started for a solo only, for now: leave out --lead or --model") }
     if x.name.len() > 60 { return Err("the name of a project with sessions has at most 60 characters") }
-    if !(if a.str("folder") != "" { a.str("folder") } else { x.folder }).starts_with("/") { return Err("say in which --folder of ${machine} it works, from the root: /...") }
+    let base = machines(tx)?.find(fn(m) { m.name == machine }).map(fn(m) { m.base }) ?? ""
+    set("folder", sql.str(folder_on(machine, base, x.name, if a.str("folder") != "" { a.str("folder") } else { x.folder })?))?
   }
   set("model", sql.str(model))?
   set("machine", sql.str(machine))?

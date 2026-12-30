@@ -31,6 +31,7 @@ const SILENT_MS = 600_000
 fn starts_command() -> cli.Command {
   let id = cli.arg("id", "the start's number")
   cli.command("starts", "what xw project-run calls: sessions to start for projects", commands: [
+    cli.command("offers", "what this machine has: the folder that its projects are in (- for none), and its models", args: [cli.arg("base", "from the root"), cli.rest("models", "their names", min: 1)]),
     cli.command("next", "what this machine shall start, as JSON"),
     cli.command("begin", "its owner approved it: the session's token, as JSON", args: [id], flags: [cli.str_flag("start", "what was approved, as it came from next", required: true), cli.choice_flag("runs", "how its sessions run", ["tab", "background"])]),
     cli.command("held", "its owner could not be asked, or, without a reason, is being asked now", args: [id, cli.rest("why", "why")]),
@@ -150,6 +151,14 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       }
     })
     return Ok("noted\n")
+  }
+  if c.sub == "offers" {
+    let (base, models) = (c.args.arg("base"), c.args.rest("models").filter(commands.is_agent_name))
+    if base != "-" && !base.starts_with("/") { return Err("'${base}' is no folder from the root") }
+    return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+      let _ = tx.exec("INSERT INTO projects_machines (name, base, models, seen_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (name) DO UPDATE SET base = ?2, models = ?3, seen_ms = ?4", [sql.str(c.who), sql.str(if base == "-" { "" } else { commands.clip(base, 900) }), sql.json(models), sql.int(now)]).map_err(db_err)?
+      Ok("noted\n")
+    })
   }
   if c.sub == "closing" {
     var l: List[Str] = []

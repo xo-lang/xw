@@ -122,6 +122,13 @@ session reads the message at once, with its conversation intact. Tried with both
   that we send (the file `model` in the tab's folder, also read by `wake-run`). **What a person types in agy itself
   runs on the model chosen there.**
 
+## Where it runs
+
+`project-run` tells Workstream what its machine has (`starts offers`): its models, and the folder its projects are in
+(the first of `new_in`, else of the `folders` that end in /). So `--machine` is needed only when several have the
+model, and `--folder` may be a name in that folder, or left out: then it is the project's name. The answer says the
+whole path, and so does the approval, which still decides (`projects/place.xo`).
+
 ## Handing the work over
 
 `xw project handover NAME --model M` (`projects/team.xo`; `project_handover` for the Assistant), tried with both

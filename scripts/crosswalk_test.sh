@@ -209,7 +209,7 @@ printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/tell";
 printf '#!/bin/sh\ncat > "%s/shown.new" && mv "%s/shown.new" "%s/shown"; cat "%s/answers" 2> /dev/null || true\n' "$t" "$t" "$t" "$t" > "$t/show"; chmod +x "$t/show"
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
 cat > "$HOME/.config/xw/projects.json" <<J
-{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
+{"folders": ["$app"], "new_in": ["$HOME/work"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
  "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"},
   "gemini": {"run": ["$t/bin/agy"], "harness": "agy", "terminal": "crosswalk"}, "sonnet": {"run": ["$t/bin/claude", "--model", "sonnet"], "terminal": "crosswalk"}, "carbon": {"run": ["$t/bin/agy", "--model", "carbon-1"], "harness": "agy", "terminal": "crosswalk"}, "odd": {"run": ["$t/bin/agy"], "harness": "agy"}}}
 J
@@ -220,6 +220,8 @@ new() { phone project add "$1" --model "${MODEL:-claude}" --machine mac --folder
 cw() { curl -fs -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/$1"; }
 has() { cw "$1" | grep -q "\"$2\""; }
 
+# A project needs neither the machine's name nor a whole path.
+wait_for "what the machine has" 'phone project add place --model claude --folder Work/app "no" > "$t/out" 2> /dev/null'; grep -qF "in $app on mac, with claude" "$t/out" || fail "the place of a project"; phone project cancel place no > /dev/null
 # Nothing to open it in, and nobody signed in: the owner hears what to do.
 new early; wait_for "no Crosswalk" "is 'early: blocked .*Crosswalk is not running'"
 python3 "$t/cw/serve.py" "$t/cw" $((port + 1)) & P+=($!); wait_for "the pretend Crosswalk" '[ -s "$t/cw/endpoint.json" ] && cw groups > /dev/null'

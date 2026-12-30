@@ -181,6 +181,7 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   // Done, with a tab that is still open: they take no place.
   let parked: Mutex[List[Int]] = Mutex.new([])
   var tries: Map[Str, Time] = {}
+  var (offered, offer_at) = ("", r.os.clock.now())
   let telling = Atomic.new(false)
   // After a failure it is quiet for a while.
   let tell_at: Mutex[Time] = Mutex.new(r.os.clock.now())
@@ -195,6 +196,15 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
       match r.next(call) {
         Err(e) => log.error("no answer about projects", {"error": e})
         Ok((setup, l)) => {
+          let offer = [setup.new_in.first() ?? setup.folders.find(fn(f) { f.ends_with("/") }) ?? "-"] + setup.models.keys()
+          if offer.join(" ") != offered || r.os.clock.now() >= offer_at {
+            offered = offer.join(" ")
+            offer_at = r.os.clock.now() + 1h
+            if let Err(e) = call(["starts", "offers", "--"] + offer) {
+              log.warn("Workstream does not know what this machine has", {"error": e})
+              offer_at = r.os.clock.now() + 1m
+            }
+          }
           r.close_tabs(setup, tries, call)
           if !setup.notify.is_empty() && !telling.get() && r.os.clock.now() >= tell_at.with(fn(t) { t }) {
             telling.set(true)

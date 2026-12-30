@@ -455,6 +455,35 @@ test "a project is handed over: one leads and the other works" uses (clock, fs, 
   k.stop()?
 }
 
+test "a machine and a folder need no whole names" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "place")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let add = fn(name: Str, flags: List[Str]) -> Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    match xw(k, os.env, "helper", ["project", "add"] + flags + ["--", name, "it", "works"]) {
+      Ok(t) => t.lines().last() ?? ""
+      Err(e) => "no: ${e}"
+    }
+  }
+  expect(add("a", ["--model=claude"])) == "no: --model needs --machine: no machine has said which models it has"
+  expect(add("a", ["--model=claude", "--machine=mac", "--folder=a"]).contains("from the root")) == true
+  let _ = xw(k, os.env, "mac-studio", ["starts", "offers", "--", "/Users/me/claude-space", "claude", "gemini-neon"])?
+  let at = fn(folder: Str) -> Str { "in /Users/me/claude-space${folder} on mac-studio, with claude" }
+  // As they are said.
+  for (name, said, whole) in [("a", "", "/a"), ("b", "door-poem", "/door-poem"), ("c", "Claude space/door-poem", "/door-poem"), ("d", "claude-space/x/y/", "/x/y"), ("e", "claude-space", ""), ("f", "./z", "/z")] {
+    expect((name, add(name, ["--model=claude"] + (if said == "" { [] } else { ["--folder=${said}"] })))) == (name, at(whole))
+  }
+  expect(add("g", ["--model=claude", "--machine=Mac Studio", "--folder=/src/g"])) == "in /src/g on mac-studio, with claude"
+  for bad in ["../x", "x/../../y", "~/x"] { expect((bad, add("h", ["--model=claude", "--folder=${bad}"]).starts_with("no: "))) == (bad, true) }
+  expect(add("h", ["--model=carbon"])) == "no: no machine has the model 'carbon': mac-studio has claude, gemini-neon"
+  // Without a session it is only a note for whoever does it.
+  expect(add("i", ["--workers=ann", "--folder=src"])) == "i: planned 0s: it works"
+  let _ = xw(k, os.env, "mini", ["starts", "offers", "--", "-", "claude"])?
+  expect(add("h", ["--model=claude"])) == "no: say which --machine: mac-studio or mini"
+  expect(add("h", ["--model=gemini-neon"])) == "in /Users/me/claude-space/h on mac-studio, with gemini-neon"
+  k.stop()?
+}
+
 test "a lead that does not answer is not waited for" uses (clock, fs, net, log, env, rand) {
   let dir = temp(os.fs, os.clock, "leaderless")?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
