@@ -179,7 +179,7 @@ test "a session is started by its machine only, and its token is for its project
   expect(go("helper", "project start fix")) == Ok("fix: planned, its start waits for approval 0s: it works\n")
   expect(go("helper", "project start fix")) == Err("fix waits for its start to be approved already")
   expect(go("other", "starts next")) == Ok("[]\n")
-  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\"}"
+  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":false,\"note\":\"\"}"
   expect(go("mac", "starts next")) == Ok("[${wanted}]\n")
   let begin = fn(who: Str, what: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, ["starts", "begin", "--start=${what}", "--", "1"]) }
   expect(begin("other", wanted)) == Err("no start #1 of other")
@@ -287,7 +287,18 @@ test "tabs stay after the end until someone has them closed" uses (clock, fs, ne
   expect(go("helper", "project show fix")?.contains("tabs on mac: closed\n")) == true
   // Nothing to close is no failure.
   expect(go("helper", "project close fix")) == Ok("fix has no open tabs, so there is nothing to close\n")
-  expect(go("helper", "project start fix")) == Err("fix is done: more work is a new project")
+  // More work after that takes a new approval, which says what is wanted.
+  expect(go("helper", "project start fix")) == Err("fix is done: say what is wanted now")
+  let _ = go("mac", "starts end 1")?
+  expect(go("helper", "project start fix make it red")) == Ok("fix: done, its start waits for approval 0s: it is blue\n")
+  let more = "{\"id\":2,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":true,\"note\":\"make it red\"}"
+  expect(go("mac", "starts next")) == Ok("[${more}]\n")
+  expect(xw(k, os.env, "mac", ["starts", "begin", "--start=${more.replace("red", "pink")}", "--", "2"])) == Err("project fix was changed since it was approved")
+  expect(go("fix-1", "report fix underway by myself").is_err()) == true
+  let _ = xw(k, os.env, "mac", ["starts", "begin", "--start=${more}", "--", "2"])?
+  expect(go("helper", "project list")) == Ok("fix: underway 0s: make it red\n")
+  let _ = go("helper", "project cancel fix enough")?
+  expect(go("helper", "project start fix more")) == Err("fix is cancelled: more work is a new project")
   k.stop()?
 }
 
@@ -322,7 +333,7 @@ test "a message to a project reaches its session, as the owner's word or not" us
   let _ = go("fix-1", "report fix done it works")?
   expect(go("helper", "msg send fix one more thing")?.contains("it is done: its session takes this up")) == true
   let _ = go("helper", "project close fix")?
-  expect(go("helper", "msg send fix hello?")) == Err("fix is done, and nobody works on it any more: more work is a new project")
+  expect(go("helper", "msg send fix hello?")) == Err("fix is done, and nobody works on it any more: start it again with what is wanted (xw project start fix NOTE)")
   expect(go("helper", "msg send fix-1 hello?").is_err()) == true
   expect(go("helper", "msg send bob hello").is_ok()) == true
   k.stop()?

@@ -100,6 +100,9 @@ pub struct Start {
   pub sessions: Int
   /// Who asked for it.
   pub by: Str
+  /// Sessions have worked on it before, and what the owner wants now, or "".
+  pub again: Bool = false
+  pub note: Str = ""
 } derive Json
 
 /// How a project stands for the machine that runs its session.

@@ -13,6 +13,7 @@ use std/task
 /// A session that has said nothing by then is held up by something on its screen.
 const FIRST_WORD = 2m
 const LOGIN_EVERY = 5m
+const SETTLE = 20s
 /// Crosswalk may be restarting.
 const PATIENCE = 2m
 
@@ -89,7 +90,7 @@ fn (r: Starter) tab_dir(project: Str) -> Str { "${r.home}/.local/state/xw/tabs/$
 
 fn (r: Starter) told_tab(s: projects.Start, before: Str) -> Str {
   let again = if before == "" { "" } else { "\nThis was worked on before. What was said about it, newest first:\n\n${before}\nLook at the folder for what is there, and go on from there.\n" }
-  "${TOLD_TAB.trim().replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")}\n\nThe project is ${s.project}. Its goal:\n\n${s.goal}\n${again}"
+  "${TOLD_TAB.trim().replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")}\n\nThe project is ${s.project}. Its goal:\n\n${s.goal}\n${once_more(s, "${r.tab_dir(s.project)}/xw")}${again}"
 }
 
 /// One word for a shell.
@@ -179,7 +180,7 @@ fn uuid(b: Bytes) -> Str {
   "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
 }
 
-/// Opens the project's tab, or finds the one that is open.
+/// Opens the project's tab, with the conversation it had. One that is at work stays.
 fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder: Str, turn: Turn, text: Str) -> Tab ! Str uses (fs, net.dial, clock, rand) {
   // Without it a cancelled session could not be interrupted.
   let on = (json.decode[CwControl](r.cw(setup, "GET", "/agent-control")?) ?? _ => CwControl{}).enabled
@@ -203,8 +204,14 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   let env = m.env.entries().map(fn(e) { "export ${e.0}=${sh_word(e.1)}\n" }).join("")
   r.os.fs.write("${dir}/run", "#!/bin/bash\n# Written by xw project-run.\ncd ${sh_word(folder)} || exit 1\n${env}if compgen -G \"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${t.session}.jsonl\" > /dev/null; then\n  exec ${run} ${options} --resume ${t.session} \"$(cat ${sh_word("${dir}/told")})\"\nfi\nexec ${run} ${options} --session-id ${t.session} \"$(cat ${sh_word("${dir}/told")})\"\n".bytes()).map_err(said_fs)?
   for f in ["xw", "run"] { r.os.fs.set_mode("${dir}/${f}", 0o700).map_err(said_fs)? }
-  if let Some(s) = r.cw_tabs(setup)?.find(fn(s) { t.id != "" && s.id == t.id }) {
-    if s.status != "dead" {
+  let mine = fn() -> CwSession? ! Str uses (fs, net.dial, clock) { Ok(r.cw_tabs(setup)?.find(fn(s) { t.id != "" && s.id == t.id })) }
+  // A session that has just finished looks busy for a moment.
+  let settled = r.os.clock.now() + SETTLE
+  while mine()?.map(fn(s) { s.status }) == Some("working") && r.os.clock.now() < settled && !task.stop_requested() { r.os.clock.sleep(500ms) }
+  if let Some(s) = mine()? {
+    // An idle one is opened anew with the same conversation: it may be of an older xw, and
+    // Workstream forgets a session that was silent for half a day.
+    if s.status == "working" {
       r.keep_tab(x.project, t)?
       return Ok(t)
     }
@@ -356,6 +363,9 @@ fn (r: Starter) close_tab(setup: StartSetup, project: Str) -> Str ! Str uses (fs
   let others = l.filter(fn(s) { s.group_id == t.group && s.id != t.id }).len()
   if others == 0 && r.cw_groups(setup)?.any(fn(g) { g.id == t.group }) { let _ = r.cw(setup, "DELETE", "/groups/${t.group}").map_err(fn(e) { "the group is still there: ${e}" })? }
   r.os.fs.remove_all(r.tab_dir(project)).map_err(said_fs)?
+  // Which conversation it was: it may go on one day.
+  r.os.fs.create_dir_all(r.tab_dir(project)).map_err(said_fs)?
+  r.keep_tab(project, Tab{session: t.session, folder: t.folder})?
   Ok(if others == 0 { "" } else { "the group stays: ${others} more in it" })
 }
 

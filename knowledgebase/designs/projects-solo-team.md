@@ -66,6 +66,7 @@ planned  -> underway, cancelled
 underway -> waiting, blocked, done, cancelled
 waiting  -> underway, blocked, cancelled
 blocked  -> underway, cancelled
+done     -> underway, when a machine did it and its owner wants more
 ```
 
 - **`blocked` always means blocked on the owner.** Whether it is a question or
@@ -78,7 +79,9 @@ blocked  -> underway, cancelled
   on, and is `blocked` only when the lead cannot solve it either.
 - A task's state `blocked` is wider: a task can be blocked on anything. A blocked
   task does not block its project by itself.
-- `done` and `cancelled` are final. More work is a new project that names the old one.
+- `cancelled` is final, and so is `done`, but for a project that a machine did: its owner may
+  want a change. `project start NAME NOTE` lets it go on, with a new approval that shows the
+  note unless the old one still holds. Any other work is a new project that names the old one.
   Both leave the usual lists after a while and can still be found, so there is no
   `archived`. A project that fails is `blocked` until the owner decides, so there is
   no `failed`.

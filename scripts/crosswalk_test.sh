@@ -151,7 +151,7 @@ phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/n
 # Closing: not while it works, not what someone else opened, and no file.
 echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "phone project show good | grep -q 'open (not closed: its session is still working)'"; has sessions good-1 || fail "closed while it worked"
 echo idle > "$t/cw/status"; phone project close good > /dev/null; wait_for "closed" "phone project show good | grep -q 'tabs on mac: closed'"
-! has sessions good-1 && ! has groups good && [ -e "$app/made" ] && [ ! -e "$HOME/.local/state/xw/tabs/good" ] || fail "what is left of good"
+! has sessions good-1 && ! has groups good && [ -e "$app/made" ] && [ "$(ls "$HOME/.local/state/xw/tabs/good")" = tab.json ] || fail "what is left of good"
 g=$(cw groups | python3 -c 'import json,sys; print(next(g["id"] for g in json.load(sys.stdin) if g["name"]=="asks"))')
 curl -fs -H 'X-Crosswalk-Token: key' -d "{\"title\":\"mine\",\"command\":\"exec sleep 60\",\"work_dir\":\"/\",\"group_id\":\"$g\"}" "http://127.0.0.1:$((port + 1))/api/v1/sessions" > /dev/null
 phone project close asks > /dev/null; wait_for "closed beside mine" "phone project show asks | grep -q 'closed (the group stays: 1 more in it)'"; has sessions mine && has groups asks && ! has sessions asks-1 || fail "closed what is not its own"
@@ -161,6 +161,9 @@ new long; wait_for "a long session" "is 'long: underway .*reading'"; phone proje
 wait_for "interrupted" 'grep -qx long-1 "$t/cw/interrupted"'; wait_for "still offered" "phone brief | grep -q 'long on mac'"; has sessions long-1 || fail "closed without asking"
 ! "$HOME/.local/state/xw/tabs/long/xw" queue > /dev/null 2>&1 || fail "a cancelled session still has its token"
 
+# One that is done, for later.
+new later; wait_for "a tab" "is 'later: underway .*reading'"; phone msg send later "finish" > /dev/null; wait_for "done before the stop" "is 'later: done'"
+
 # Its tab is closed by hand; a new one resumes the conversation.
 new hand; wait_for "a tab" "is 'hand: underway .*reading'"; i=$(cw sessions | python3 -c 'import json,sys; print(next(s["id"] for s in json.load(sys.stdin) if s["title"]=="hand-1"))')
 curl -fs -X DELETE -H 'X-Crosswalk-Token: key' "http://127.0.0.1:$((port + 1))/api/v1/sessions/$i"; wait_for "a closed tab" "is 'hand: blocked .*its tab was closed'"
@@ -168,4 +171,16 @@ phone project start hand > /dev/null; wait_for "the conversation goes on" '[ -s 
 
 # Stopped: the tab stays, and the project says why.
 kill -TERM "$run"; wait "$run" || fail "a polite stop"; is 'hand: blocked .*was stopped; the tab is still open' || fail "a stopped program"; has sessions hand-1 || fail "the tab went with it"
+
+# Done, and the approval is gone with the program: with a new one the same conversation
+# goes on, whether its tab is still open or was closed.
+"$xw" --as mac project-run --beat 100ms 2>> "$t/run.log" & run=$!; P+=($run)
+phone project cancel hand enough > /dev/null
+for p in later good; do
+  n=$(wc -l < "$t/count"); rm -f "$t/$p.resumed" "$t/$p.heard"; echo working > "$t/cw/status"; phone project start $p "one more verse" > /dev/null; sleep 1; echo idle > "$t/cw/status"; wait_for "$p goes on" '[ -s "$t/$p.resumed" ]'
+  [ "$(wc -l < "$t/count")" -eq $((n + 1)) ] || fail "$p went on without a new approval"
+  python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["start"]["note"] in q["text"] and q["start"]["note"]=="one more verse", q' "$t/asked" || fail "its owner did not see what is wanted"
+  grep -q 'one more verse' "$t/args" && [ "$(cw sessions | grep -o "\"title\": \"$p-1\"" | wc -l)" -eq 1 ] || fail "what $p was told, or a second tab"
+  phone project cancel $p enough > /dev/null 2>&1 || is "$p: done"
+done
 echo "ok: crosswalk_test"

@@ -42,12 +42,13 @@ ended in it; the approved hours are over.
 
 - `done` closes nothing: the owner may want a change. `project start NAME NOTE` lets the same
   session go on while the approved hours last. A done project takes no place in `max`.
+  After those hours, a restart of `project-run` or the closing of its tab, the same command
+  asks for a new approval, and the conversation goes on in a new tab.
 - `cancelled` interrupts the session at once.
 - `xw brief` then offers to close the tabs, at most once a day, and says how many files are
   not committed. The assistant asks, and calls `project_close` after a yes.
 - The machine closes the tab it opened, never while the session works, and the group when
-  nothing else is in it. No file is deleted, and `claude --resume` still has the
-  conversation.
+  nothing else is in it. No file is deleted. The machine keeps the conversation's number (`tab.json`).
 
 ## Limits
 
@@ -56,7 +57,7 @@ ended in it; the approved hours are over.
   hooks of the owner's that call Crosswalk do nothing in these tabs.
 - Claude Code shows "stop hook problem" when news came just as it finished. Nothing is wrong.
 - A restart of `project-run` forgets the approval: the tab stays, and the project is
-  blocked until it is started and approved again.
+  blocked, or done, until it is started and approved again.
 - Only Claude Code, and only one tab for a project, until teams start their workers.
 - The words Claude Code shows are how the trust question is known. When a new version
   words it differently, the reason is less exact.
