@@ -112,9 +112,10 @@ while True:
 P
 chmod +x "$t/bin/claude"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
 printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/tell"; chmod +x "$t/tell"; : > "$t/told"
+printf '#!/bin/sh\ncat > "%s/shown.new" && mv "%s/shown.new" "%s/shown"\n' "$t" "$t" "$t" > "$t/show"; chmod +x "$t/show"
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
 cat > "$HOME/.config/xw/projects.json" <<J
-{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
+{"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
  "models": {"claude": {"run": ["$t/bin/claude", "--model", "opus"], "terminal": "crosswalk"}}}
 J
 wait_for "the server" 'curl -fs "$url/healthz" > /dev/null 2>&1'
@@ -145,6 +146,9 @@ phone project start good "make it blue" > /dev/null; wait_for "the same session 
 phone msg send good "and round" | grep -q 'sent to good-1' || fail "a message to a project"; wait_for "a message to a done project" "is 'good: done .*heard: - message .* from your owner (by phone): and round (say what you do about it with xw report good'"
 ! grep -q /input "$t/cw/log" || fail "something was typed into a tab"; grep -q '"crosswalk_key":false' "$t/cw/log" || fail "a tab has the key to the others"
 wait_for "notices" "grep -q '\"project\":\"good\",\"state\":\"done\"' '$t/told'"
+# The owner's phone gets how all stand, and what was said.
+stands() { python3 -I -c 'import json,sys; p={x["name"]: x for x in json.load(open(sys.argv[1]))["projects"]}; g=p["good"]; assert p["early"]["state"]=="cancelled" and g["state"]=="done" and g["goal"]=="goal of good" and g["reports"][0]["headline"].startswith("heard:") and any(r["headline"]=="make it blue" for r in g["reports"]) and g["reports"][0]["at_ms"]>=g["reports"][-1]["at_ms"]' "$t/shown" 2> /dev/null; }
+wait_for "how projects stand, for the phone" stands
 new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
 

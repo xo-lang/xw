@@ -7,6 +7,11 @@ use std/cli
 use std/json
 use std/sql
 
+/// What a phone is shown: projects that go on or ended lately, and their newest reports.
+const SHOWN_MS = 30 * DAY_MS
+const MAX_SHOWN = 40
+const MAX_REMARKS = 15
+
 /// A machine that says nothing for this long has lost its session.
 const SILENT_MS = 600_000
 
@@ -23,6 +28,7 @@ fn starts_command() -> cli.Command {
     cli.command("closing", "the projects whose tabs this machine shall close, as JSON"),
     cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")]),
     cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
+    cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
@@ -62,6 +68,18 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     var l: List[Notice] = []
     for x in read_all(p.store.query("${SELECT} WHERE p.machine IN ('', ?) AND p.since_ms > p.noticed_ms AND (p.state IN ('blocked', 'done') OR (p.state = 'underway' AND p.model <> '' AND p.noticed_ms = 0)) ORDER BY p.since_ms", [sql.str(c.who)])?)? {
       if x.state != "underway" || x.said_by == x.runner() { l.push(Notice{project: x.name, state: x.state, since_ms: x.since_ms}) }
+    }
+    return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  if c.sub == "all" {
+    // All machines': the owner has one phone.
+    var l: List[Overview] = []
+    for x in read_all(p.store.query("${SELECT} WHERE p.state NOT IN ('done', 'cancelled') OR p.since_ms > ? ORDER BY p.state IN ('done', 'cancelled'), p.since_ms DESC LIMIT ${MAX_SHOWN}", [sql.int(now - SHOWN_MS)])?)? {
+      var said: List[Remark] = []
+      for r in p.store.query("SELECT at_ms, by, state, headline, more FROM projects_reports WHERE project = ? ORDER BY id DESC LIMIT ${MAX_REMARKS}", [sql.int(x.id)])? {
+        said.push(Remark{at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, state: r.str("state").map_err(db_err)?, headline: r.str("headline").map_err(db_err)?, more: r.str("more").map_err(db_err)?})
+      }
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }

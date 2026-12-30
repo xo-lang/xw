@@ -70,6 +70,9 @@ Its state is what your owner hears:
   XW report NAME blocked --ask NUMBER "the question in one sentence". Then stop and wait: you will
   be told of the answer. If your owner answers here instead, report underway and go on.
 - When something is broken that you cannot repair: XW report NAME blocked "what your owner has to do". Then wait.
+- Done means that you ask your owner nothing: they hear "done" and look no further. If you would
+  end with a question to them, that is blocked, with XW ask, and not only words in this tab. What
+  they may want to know but need not decide goes in --more.
 - When another project or agent has to finish first: XW report NAME waiting --on-project OTHER "for what" (or --on-agent). Then wait.
 - When your owner wants more after it is done: XW report NAME underway "what you change", and done again after it.
 

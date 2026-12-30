@@ -32,6 +32,9 @@ struct StartSetup {
   /// The program that notifies the owner: a projects.Notice on its standard input, and 0
   /// when they were told. Empty notifies nobody.
   notify: List[Str] = []
+  /// The program that shows the owner how projects stand: an AllProjects on its standard
+  /// input whenever it changes, and each minute. Empty shows nobody.
+  show: List[Str] = []
   /// More folders that a session may read, such as compilers.
   read: List[Str] = []
   /// Projects at once.
@@ -41,6 +44,8 @@ struct StartSetup {
   /// Where Crosswalk says how to reach it.
   crosswalk: Str = "~/Library/Application Support/Crosswalk/endpoint.json"
 } derive Json
+
+struct AllProjects { projects: List[projects.Overview] } derive Json
 
 struct StartQuestion {
   start: projects.Start
@@ -76,6 +81,8 @@ Say how the project stands with `xw report`. Its state is what your owner hears:
   xw report NAME blocked --ask NUMBER "the question in one sentence". Then end. You, or
   another session like you, go on after the answer.
 - When something is broken that you cannot repair: xw report NAME blocked "what your owner has to do". Then end.
+- Done means that you ask your owner nothing: they hear "done" and look no further. A question
+  is blocked, with xw ask. What they may want to know but need not decide goes in --more.
 - When another project or agent has to finish first: xw report NAME waiting --on-project OTHER "for what" (or --on-agent). Then end.
 
 Never end without such a report. Check your work before you say that it is done, and
@@ -127,6 +134,9 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   let telling = Atomic.new(false)
   // After a failure it is quiet for a while.
   let tell_at: Mutex[Time] = Mutex.new(r.os.clock.now())
+  let showing = Atomic.new(false)
+  // What was shown last, and when to show it again though nothing changed.
+  let shown: Mutex[(Str, Time)] = Mutex.new(("", r.os.clock.now()))
   log.info("starting sessions of projects", {"setup": r.file})
   scope s {
     while !task.stop_requested() {
@@ -143,6 +153,13 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
                 tell_at.with(fn(var t) { t = r.os.clock.now() + (if r.beat < 1s { 1s } else { 5m }) })
               }
               telling.set(false)
+            })
+          }
+          if !setup.show.is_empty() && !showing.get() {
+            showing.set(true)
+            s.spawn(fn() {
+              r.show(setup, shown, call)
+              showing.set(false)
             })
           }
           let busy = held.with(fn(l) { l[..] })
@@ -178,6 +195,30 @@ fn (r: Starter) tell[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str !
     let _ = call(["starts", "noticed", "--", n.project, "${n.since_ms}"])?
   }
   Ok(())
+}
+
+/// Shows the owner how projects stand. After a failure it is quiet for a while.
+fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[(Str, Time)], call: fn(List[Str]) -> Str ! Str uses e) uses (proc, clock, sync, log, e) {
+  let now = r.os.clock.now()
+  let (last, again) = shown.with(fn(x) { x })
+  if last == "" && now < again { return }
+  let send = fn() -> Str ! Str {
+    let text = call(["starts", "all"])?
+    if text == last && now < again { return Ok(text) }
+    let l = json.decode[List[projects.Overview]](text.bytes()) ?? e => return Err("${e}")
+    let o = r.os.proc.cmd(setup.show[0], setup.show[1..]).stdin(json.encode(AllProjects{projects: l})).output() ?? e => return Err("${e}")
+    if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
+    Ok(text)
+  }
+  let next = match send() {
+    Ok(text) => (text, if text == last && now < again { again } else { now + 1m })
+    Err(e) => {
+      log.error("the owner's phone does not get how projects stand", {"error": e})
+      ("", now + (if r.beat < 1s { 1s } else { 5m }))
+    }
+  }
+  // xo:allow XO0804 only one of these runs at a time
+  shown.with(fn(var x) { x = next })
 }
 
 fn (r: Starter) next[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> (StartSetup, List[projects.Start]) ! Str uses (fs, e) {

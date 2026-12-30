@@ -122,6 +122,25 @@ pub struct Notice {
   pub since_ms: Int
 } derive Json
 
+/// A project as its owner sees it on their phone, with what was said of it, newest first.
+pub struct Overview {
+  pub name: Str
+  pub goal: Str
+  pub state: Str
+  pub since_ms: Int
+  pub folder: Str
+  pub reports: List[Remark]
+} derive Json
+
+pub struct Remark {
+  pub at_ms: Int
+  /// Who said it: "" for Workstream itself.
+  pub by: Str
+  pub state: Str
+  pub headline: Str
+  pub more: Str
+} derive Json
+
 /// The agent that a started solo is.
 pub fn session_name(project: Str) -> Str { "${project}-1" }
 

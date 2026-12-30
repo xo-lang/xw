@@ -118,6 +118,12 @@ done     -> underway, when a machine did it and its owner wants more
 - The owner is notified when a session began to work, and when a project is blocked or
   done: once for each state, by the project's machine, or by any for one without a machine
   (`notify` in `projects.json`: a program that gets `{project, state, since_ms}`).
+- The owner's phone can show how all projects stand and what was said of them: `show` in
+  `projects.json` is a program that gets `{projects: [...]}` (`xw starts all`) when it
+  changes and once a minute.
+- Done means that the owner is asked nothing, since they look no further. A session that would
+  end with a question is told to ask it (`xw ask`) and report blocked: one asked only in its
+  tab was missed.
 
 ## Reports
 
