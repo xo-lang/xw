@@ -1,7 +1,6 @@
 // `xw wake-run`: tells idle sessions on this machine that something came. Only
 // a harness's hooks carry the news itself; this makes the session take a step.
 use github.com/xo-lang/xw/sessions
-use std/http
 use std/json
 use std/log
 use std/task
@@ -149,9 +148,7 @@ fn hxo_post(os: Os, home: Str, w: sessions.Waiting, body: Str) -> Result[(), Str
 /// `agy --conversation`: a second process on a conversation loses messages.
 fn agy_post(os: Os, b: Bound, id: Str, body: Str) -> () ! Str uses net.dial {
   if !is_local(b.address) { return Err("where it listens is not known until its agent runs an xw command") }
-  let c = http.client(os.net, timeout: LIMIT).with_redirects(0)
-  let r = c.send(http.new_request("POST", "http://${b.address}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", headers: {"Content-Type": "application/json", "x-codeium-csrf-token": b.token}, body: agy_body(id, body).bytes())) ?? _ => return Err("agy did not answer: its process may have ended")
-  if r.status == 200 { Ok(()) } else { Err("agy answered ${r.status}") }
+  agy_call(os, b, "SendUserCascadeMessage", agy_body(id, body))
 }
 
 pub fn agy_body(id: Str, body: Str) -> Str {

@@ -176,16 +176,12 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
   let now = r.os.clock.now()
   let since = fn(at: Time?) -> Str { at.map(fn(a) { "${commands.ago((now - a).millis().max(0))} ago" }) ?? "some time ago" }
   let files = r.records(setup, t.session)
-  let tab = match r.cw_tabs(setup) {
+  let tab = match r.standing(setup, project, t) {
     Err(e) => e
-    Ok(l) => match l.find(fn(s) { t.id != "" && s.id == t.id }) {
-      None => "its tab is closed"
-      Some(s) => match s.status {
-        "working" => "at work"
-        "dead" => "${if t.harness == "agy" { "Gemini" } else { "Claude" }} has ended in its tab"
-        _ => "idle: it waits for something, or has stopped"
-      }
-    }
+    Ok(None) => "its tab is closed"
+    Ok(Some("working")) => "at work"
+    Ok(Some("dead")) => if t.joined != "" { "the agy window it worked in is closed" } else { "${if t.harness == "agy" { "Gemini" } else { "Claude" }} has ended in its tab" }
+    Ok(Some(_)) => "idle: it waits for something, or has stopped"
   }
   var out = "Its session: ${tab}. It last wrote something down ${since(r.active(files))}${if files.len() > 1 { ", and has started ${files.len() - 1} agents of its own" } else { "" }}.\n"
   if let Some(c) = r.used(setup, project, None) { out += c.used.map(fn(u) { "${used_line(u)}.\n" }).join("") }
@@ -195,6 +191,7 @@ fn (r: Starter) look(setup: StartSetup, project: Str) -> Str uses (fs, env, net.
     let last = l[(l.len() - STEPS).max(0)..]
     if !last.is_empty() { out += "What it did last, newest at the end (outputs are left out):\n" + last.map(fn(s) { "  ${since(s.at)}: ${s.text}\n" }).join("") }
   }
+  if t.joined != "" { return out + "It is a conversation in the agy window its owner has open, so there is no screen of its own.\n" }
   let rows = mask(r.screen(setup, t)).lines().filter(fn(l) { l.trim() != "" })
   if !rows.is_empty() { out += "On its screen now:\n" + rows[(rows.len() - SCREEN_LINES).max(0)..].map(fn(l) { "  | ${commands.clip(l, 160)}\n" }).join("") }
   out

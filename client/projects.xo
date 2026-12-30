@@ -16,6 +16,8 @@ struct Model {
   secrets: Map[Str, Str] = {}
   /// What `run` is, in a tab: `claude` (Claude Code) or `agy` (Google's Antigravity, for Gemini).
   harness: Str = "claude"
+  /// agy: an agy that its owner has open takes the session in, if there is one (join.xo).
+  join: Bool = true
   /// `crosswalk`: the program in a tab of Crosswalk, which its owner can see and
   /// write to, also from the Claude app or Antigravity (tab.xo). It is in no box.
   terminal: Str = ""

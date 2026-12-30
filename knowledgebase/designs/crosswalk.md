@@ -43,11 +43,28 @@ Its own `--model` in `run` picks another one than its owner's default (`agy mode
   `--remote-control`, agy forgets what `--prompt-interactive` told it (1.6.6), and the first real
   project stood still. It is typed while the first hook waits for it (the file `follow`), for at any
   other time a question for permission could be open, which the Enter would answer with yes.
-- Each session is an instance of its own in Antigravity's list. An `agy` that a person
-  started cannot take in another session; only agy's shared server can (`agy remote-control start`,
-  then `agy --server`). Not used: see the next line, and whether it keeps to the settings of one
-  session was not tried.
+- agy's own shared server (`agy remote-control start`, then `agy --server`) is not used: it goes on
+  with every interrupted conversation, and whether it keeps to the settings of one session was not tried.
 - The session may not write to the tab's folder: hooks run outside the sandbox.
+
+### In the agy that is open already
+
+When its owner has an agy open, the session is a conversation in it (`client/join.xo`, tried
+2026-12-30), and has no tab: one instance in Antigravity's list. `"join": false` in the model
+always opens a tab.
+
+- An open agy is known when an agent in it has run an `xw` command, which notes its address and
+  token (`~/.local/state/xw/sessions`). Of several, the one noted last. The agy of another
+  project's tab is not one.
+- It is started with `agy agentapi new-conversation`, agy's own command, and goes on by a message.
+  The folder and the hooks come with an agy project, `~/.gemini/config/projects/xw-NAME.json`.
+- **That window's permissions hold, not ours**: with "always proceed" it asks nothing. The approval says so.
+- Its hooks say whether it works (`state`). A conversation that a person starts in the same agy
+  project is theirs: the hooks ignore it (`joined` has the id of ours).
+- The window closed: the project is blocked, and started again it goes on in a tab, or in
+  another open agy. Cancelled: `CancelCascadeInvocation`, and the window stays. `project close`
+  leaves the conversation there.
+- agy's id for a model is needed: `--model` in `run`, else the one its owner chose in agy.
 
 ## What happens
 

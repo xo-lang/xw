@@ -1,0 +1,164 @@
+// A project's session inside an agy window that is open already: a conversation of its own
+// beside its owner's, by `agy agentapi`, which is agy's own way in. That window decides what may be
+// done without asking, and holds the session: closed, it ends it.
+use github.com/xo-lang/xw/commands
+use github.com/xo-lang/xw/projects
+use std/http
+use std/json
+
+struct AgyFolder {
+  uri as "folderUri": Str
+} derive Json
+
+struct AgyFolders {
+  resources: List[AgyFolder]
+} derive Json
+
+/// What agy calls a project: a name and its folders.
+struct AgyProject {
+  id: Str
+  name: Str
+  folders as "projectResources": AgyFolders
+} derive Json
+
+struct AgyNew {
+  id as "conversationId": Str = ""
+} derive Json
+
+struct AgyResponse {
+  new as "newConversation": AgyNew = AgyNew{}
+} derive Json
+
+struct AgyAnswer {
+  response: AgyResponse = AgyResponse{}
+} derive Json
+
+/// One request to the process that holds a conversation: not an API either.
+fn agy_call(os: Os, b: Bound, method: Str, body: Str) -> () ! Str uses net.dial {
+  let c = http.client(os.net, timeout: LIMIT).with_redirects(0)
+  let r = c.send(http.new_request("POST", "http://${b.address}/exa.language_server_pb.LanguageServerService/${method}", headers: {"Content-Type": "application/json", "x-codeium-csrf-token": b.token}, body: body.bytes())) ?? _ => return Err("agy did not answer: its process may have ended")
+  if r.status == 200 { Ok(()) } else { Err("agy answered ${r.status}") }
+}
+
+/// Whether the session of that name has an agy to itself, in a tab.
+fn (r: Starter) has_own_agy(agent: Str) -> Bool uses fs {
+  let parts = agent.split("-")
+  if parts.len() < 2 { return false }
+  let project = parts[..parts.len() - 1].join("-")
+  if !commands.is_agent_name(project) { return false }
+  let t = r.read_tab(project)
+  t.harness == "agy" && t.joined == ""
+}
+
+/// An agy that a person has open: known when an agent in it has run an xw command, which
+/// notes where it listens. The one that was noted last comes first.
+fn (r: Starter) open_agy() -> Bound? uses (fs, net.dial) {
+  var found: List[(Time, Bound)] = []
+  var own: List[Str] = []
+  for f in r.os.fs.read_dir("${r.home}/.local/state/xw/sessions") ?? _ => [] {
+    if !f.name.ends_with(".json") { continue }
+    let b = bound(r.os.fs, r.home, f.name.trim_suffix(".json")) ?? continue
+    if !is_local(b.address) || b.token == "" { continue }
+    if r.has_own_agy(b.agent) { own.push(b.address) }
+    if let Some(i) = r.os.fs.stat(f.path) ?? _ => None { found.push((i.modified, b)) }
+  }
+  var dead: List[Str] = own
+  while true {
+    var best: (Time, Bound)? = None
+    for (at, b) in found {
+      if !dead.contains(b.address) && (best.map(fn(x) { at > x.0 }) ?? true) { best = Some((at, b)) }
+    }
+    let (_, b) = best ?? return None
+    if agy_call(r.os, b, "Heartbeat", "{}").is_ok() { return Some(b) }
+    dead.push(b.address)
+  }
+  None
+}
+
+/// The id of the model a new conversation gets: `--model` in `run`, else what its owner
+/// has chosen in agy, which is written down by its label. `agentapi` alone would take a small one.
+fn (r: Starter) agy_model(m: Model) -> Str ! Str uses (fs, proc) {
+  for (i, w) in m.run.indexed() {
+    if w == "--model" && i + 1 < m.run.len() { return Ok(m.run[i + 1]) }
+    if w.starts_with("--model=") { return Ok(w[8..]) }
+  }
+  let v = json.parse_value(r.os.fs.read_text("${r.home}/.gemini/antigravity-cli/settings.json") ?? _ => "{}") ?? _ => json.Value.Null
+  let label = text(v, "model")
+  let o = r.os.proc.cmd(m.run[0], ["models"]).output() ?? e => return Err("agy did not start: ${e}")
+  model_id(o.stdout.to_str_lossy(), label).or_err("which Gemini model is not known: give --model in projects.json, one of agy models")
+}
+
+fn model_id(list: Str, label: Str) -> Str? {
+  for l in list.lines() {
+    let p = l.split("\t")
+    if label != "" && p.len() >= 2 && (p[1].trim() == label || p[0].trim() == label) { return Some(p[0].trim()) }
+  }
+  None
+}
+
+/// Starts or goes on with the project's conversation in the agy at `host`.
+fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: Str, host: Bound) -> Tab ! Str uses (fs, net.dial, proc) {
+  let dir = r.tab_dir(x.project)
+  let me = projects.session_name(x.project)
+  let home = "${r.home}/.gemini"
+  let old = was.session != "" && (r.os.fs.exists("${home}/antigravity-cli/conversations/${was.session}.db") ?? _ => false)
+  var t = was with {joined: host.address, id: "", session: if old { was.session } else { "" }}
+  // Its hooks come with the project, as a second folder of it.
+  let p = AgyProject{id: "xw-${x.project}", name: x.project, folders: AgyFolders{resources: [AgyFolder{uri: file_uri(folder)}, AgyFolder{uri: file_uri("${dir}/hooks")}]}}
+  r.os.fs.create_dir_all("${home}/config/projects").map_err(said_fs)?
+  r.os.fs.write("${home}/config/projects/${p.id}.json", json.encode(p)).map_err(said_fs)?
+  // Which conversation the hooks speak for: another one in that project is a person's own.
+  r.os.fs.write("${dir}/joined", t.session.bytes()).map_err(said_fs)?
+  r.os.fs.write("${dir}/state", b"working").map_err(said_fs)?
+  let b = host with {agent: me}
+  if old {
+    note(r.os, r.home, t.session, b)?
+    r.keep_tab(x.project, t)?
+    agy_call(r.os, b, "SendUserCascadeMessage", agy_body(t.session, told))?
+    return Ok(t)
+  }
+  let model = r.agy_model(m)?
+  let o = r.os.proc.cmd(m.run[0], ["agentapi", "new-conversation", "--title=${me}", "--model=${model}", told]).dir(folder)
+    .set_env("ANTIGRAVITY_LS_ADDRESS", b.address).set_env("ANTIGRAVITY_CSRF_TOKEN", b.token).set_env("ANTIGRAVITY_PROJECT_ID", p.id).output() ?? e => return Err("agy did not start: ${e}")
+  let id = (json.decode[AgyAnswer](o.stdout) ?? _ => AgyAnswer{}).response.new.id
+  if !is_id(id) { return Err("the open agy started no conversation: ${commands.clip(commands.one_line((if o.stderr.is_empty() { o.stdout } else { o.stderr }).to_str_lossy()), 100)}") }
+  t.session = id
+  r.os.fs.write("${dir}/session", id.bytes()).map_err(said_fs)?
+  note(r.os, r.home, id, b)?
+  r.keep_tab(x.project, t)?
+  Ok(t)
+}
+
+/// A path as agy writes it.
+fn file_uri(p: Str) -> Str { "file://" + p.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F") }
+
+/// The agy that holds a joined session.
+fn (r: Starter) holder(t: Tab) -> Bound? uses fs { bound(r.os.fs, r.home, t.session) }
+
+/// How a session is: working, idle or dead, or None when its tab is gone.
+fn (r: Starter) standing(setup: StartSetup, project: Str, t: Tab) -> Str? ! Str uses (fs, net.dial, clock) {
+  if t.joined == "" { return Ok(r.cw_tabs(setup)?.find(fn(s) { t.id != "" && s.id == t.id }).map(fn(s) { s.status })) }
+  // Closed by `close_tab`, which leaves the conversation where it is.
+  if !(r.os.fs.exists("${r.tab_dir(project)}/joined") ?? _ => true) { return Ok(None) }
+  let b = r.holder(t) ?? return Ok(Some("dead"))
+  if agy_call(r.os, b, "Heartbeat", "{}").is_err() { return Ok(Some("dead")) }
+  // Its hooks say so.
+  Ok(Some(r.os.fs.read("${r.tab_dir(project)}/state").map(fn(s) { s.to_str_lossy() }) ?? _ => "idle"))
+}
+
+/// Stops what a session does now, and leaves it open.
+fn (r: Starter) interrupt(setup: StartSetup, t: Tab) uses (fs, net.dial, clock) {
+  if t.joined == "" {
+    r.cw(setup, "POST", "/sessions/${t.id}/interrupt").ignore_err("it may be gone")
+    return
+  }
+  if let Some(b) = r.holder(t) { agy_call(r.os, b, "CancelCascadeInvocation", "{\"cascadeId\":${json.encode_str(t.session)}}").ignore_err("it may be gone") }
+}
+
+test "the model that a person has chosen in agy" {
+  let l = "Fetching...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-medium\tGemini Neon (Medium)\n"
+  expect(model_id(l, "Gemini Neon (Medium)")) == Some("gemini-4-neon-medium")
+  expect(model_id(l, "gemini-4-neon-high")) == Some("gemini-4-neon-high")
+  expect(model_id(l, "")) == None
+  expect(file_uri("/a b/50%")) == "file:///a%20b/50%25"
+}

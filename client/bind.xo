@@ -53,8 +53,13 @@ fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
     let at = os.env.get("ANTIGRAVITY_LS_ADDRESS") ?? ""
     if is_local(at) { b = Bound{agent: agent, address: at, token: os.env.get("ANTIGRAVITY_CSRF_TOKEN") ?? ""} }
   }
-  let file = bind_file(home, s.id)
-  if let Some(old) = bound(os.fs, home, s.id) {
+  note(os, home, s.id, b)
+}
+
+/// Notes what is known of the session `id`.
+fn note(os: Os, home: Str, id: Str, b: Bound) -> () ! Str uses fs {
+  let file = bind_file(home, id)
+  if let Some(old) = bound(os.fs, home, id) {
     if old.agent == b.agent && old.address == b.address && old.token == b.token { return Ok(()) }
   }
   os.fs.create_dir_all(path.dir(file)).map_err(fn(e) { "${e}" })?
@@ -68,6 +73,8 @@ fn bind(os: Os, home: Str, s: Session, agent: Str) -> () ! Str uses (env, fs) {
 /// that is typed, and while a hook runs no question can be open that it would answer.
 /// With nobody there it goes on after a while.
 fn wait_followed(os: Os, tab: Str) uses (fs, clock) {
+  // In a window of its owner's that is their own choice.
+  if os.fs.exists("${tab}/joined") ?? _ => true { return }
   if os.fs.exists("${tab}/followed") ?? _ => true { return }
   os.fs.write("${tab}/followed", b"") ?? _ => return
   os.fs.write("${tab}/follow", b"") ?? _ => return
@@ -81,6 +88,15 @@ fn wait_followed(os: Os, tab: Str) uses (fs, clock) {
 
 /// agy gives its hooks 10 s, and the news needs some of it.
 const FOLLOW = 6s
+
+/// Whether a step of the conversation `id` is one of the project's session. In a window of its
+/// owner's, someone may start another conversation in the same project: that is theirs.
+fn is_tabs(os: Os, tab: Str, id: Str) -> Bool uses fs {
+  let only = os.fs.read("${tab}/joined").map(fn(b) { b.to_str_lossy() }) ?? _ => return true
+  // The first one is it: agy says which only after its first step.
+  if only == "" { os.fs.write("${tab}/joined", id.bytes()).ignore_err("the next step tries again") }
+  only == "" || only == id
+}
 
 /// agy chooses the id of a conversation itself: the first hook in a project's tab notes
 /// it there, to go on with it later, and whose it is, so that it can be woken.

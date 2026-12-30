@@ -125,6 +125,8 @@ pub fn run[e: Effects](os: Os, args: cli.Parsed, home: Str, send: Send[e]) -> St
         let name = named(step.session)
         if name == "" { return Ok("{}\n") }
         if args.str("tab") != "" && who != "" {
+          if !is_tabs(os, args.str("tab"), step.session) { return Ok("{}\n") }
+          os.fs.write("${args.str("tab")}/state", (if step.event == "stop" { "idle" } else { "working" }).bytes()).ignore_err("the news matters more")
           keep_conversation(os, home, args.str("tab"), step.session, who).ignore_err("the news matters more")
           wait_followed(os, args.str("tab"))
         }
