@@ -36,6 +36,13 @@ const OWNER = """
 ALTER TABLE messages ADD COLUMN of_owner INTEGER NOT NULL DEFAULT 0;
 """
 
+const KEYS = """
+-- +goose Up
+-- What the owner's phone sent has a key, so that one brought twice counts once.
+ALTER TABLE messages ADD COLUMN key TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX messages_key ON messages (key) WHERE key <> '';
+"""
+
 /// The longest body, in bytes.
 pub const MAX_BODY = 8000
 
@@ -75,6 +82,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
           output: ambient.Shape.Fields(fields: [("id", "int")]),
         },
         ambient.ServiceContract{name: "messages:inbox", input: ambient.Shape.Fields(fields: [("agent", "str")])},
+        ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "messages:import"},
         ambient.ServiceContract{name: "inbox:messages", input: ambient.Shape.Fields(fields: [("agent", "str")])},
@@ -85,7 +93,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       listens: ["tasks.assigned", "tasks.state", "decisions.made", "decisions.confirmed", "asks.answered"],
     }),
     apply: fn(ctx: ambient.Context[(net.dial, fs, clock, log, fx)]) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
-      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER)])?
+      st.migrate("messages", [("00001_messages.sql", SCHEMA), ("00002_about.sql", ABOUT), ("00003_owner.sql", OWNER), ("00004_key.sql", KEYS)])?
       let m = Messages{store: st}
       bus.subscribe(ctx, "tasks.assigned", fn(tx: sql.Tx[fs], ev: events.Event) -> () ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ev.payload
@@ -122,6 +130,19 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       })
       let _ = ctx.provide_fn("messages:inbox", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         Ok(json.to_value(m.inbox(ambient.get_str(v, "agent"), mark: ambient.get_bool(v, "mark", false))?))
+      })
+      // The owner's own words to whoever runs a project, once for each key.
+      let _ = ctx.provide_fn("messages:owner", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
+        let (from, to, body, key) = (ambient.get_str(v, "from"), ambient.get_str(v, "to"), ambient.get_str(v, "body").trim(), ambient.get_str(v, "key"))
+        if key == "" || body == "" || body.len() > MAX_BODY { return Err("a message needs a key and 1 to ${MAX_BODY} bytes") }
+        let now = m.store.now_ms()
+        let id = m.store.tx(fn(tx: sql.Tx[fs]) -> Int ! Str {
+          if let Some(r) = tx.query("SELECT id FROM messages WHERE key = ?", [sql.str(key)]).map_err(fn(e) { "messages: ${e}" })?.first() { return r.int("id").map_err(fn(e) { "messages: ${e}" }) }
+          let id = insert(tx, now, from, to, body, 0, about: "project:${ambient.get_str(v, "project")}", of_owner: true)?
+          let _ = tx.exec("UPDATE messages SET key = ? WHERE id = ?", [sql.str(key), sql.int(id)]).map_err(fn(e) { "messages: ${e}" })?
+          Ok(id)
+        })?
+        Ok(ambient.jobj([("id", ambient.jint(id))]))
       })
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -292,7 +313,7 @@ fn item(x: Message) -> commands.Item {
     Some(("project", p)) => "answer it now, even a greeting, for the sender sees only this: xw msg reply ${x.id} \"your answer\". When it changes what you do, say so too: xw report ${p} STATE HEADLINE"
     _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
   }
-  let from = if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }
+  let from = if x.of_owner && x.sender == "owner" { "your owner" } else if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }
   commands.Item{key: "m${x.id}", text: "message #${x.id} from ${from}: ${x.body}\n  (${next})"}
 }
 

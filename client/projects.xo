@@ -67,7 +67,7 @@ struct Took {
 struct OwnerAnswer {
   id: Str
   project: Str
-  /// The report that it answers.
+  /// The report that it answers; 0 for a message to its session.
   report: Int
   text: Str
 } derive Json
@@ -269,7 +269,7 @@ fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[Shown], call: f
     if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
     // A program that only shows prints something else, or nothing.
     let got = json.decode[Answers](o.stdout) ?? _ => Answers{}
-    Ok(Shown{text: text, again: now + 1m, open: l.any(fn(p) { p.report > 0 }), took: r.pass_on(got.answers, last.took, call), counted: counted})
+    Ok(Shown{text: text, again: now + 1m, open: l.any(fn(p) { p.report > 0 || p.hears }), took: r.pass_on(got.answers, last.took, call), counted: counted})
   }
   let next = match send() {
     Ok(x) => x
@@ -292,9 +292,9 @@ fn (r: Starter) pass_on[e: Effects](l: List[OwnerAnswer], before: List[Took], ca
       took.push(t)
       continue
     }
-    match call(["starts", "answer", "--report=${a.report}", "--", a.project, a.text]) {
+    match call(if a.report == 0 { ["starts", "tell", "--key=${a.id}", "--", a.project, a.text] } else { ["starts", "answer", "--report=${a.report}", "--", a.project, a.text] }) {
       Ok(_) => {
-        log.info("the owner answered", {"project": a.project})
+        log.info(if a.report == 0 { "the owner wrote" } else { "the owner answered" }, {"project": a.project})
         took.push(Took{id: a.id, why: ""})
       }
       Err(e) => {

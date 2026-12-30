@@ -142,6 +142,10 @@ done     -> underway, when a machine did it and its owner wants more
   (`took: [{id, why}]`). Only the project's own machine can bring one, and only for the newest
   report. It answers the open question; without one the project goes on with those words, or
   asks for a new start when its approval has ended.
+- With `report` 0 it is a message to the project's session (`xw starts tell`), which hears it
+  like one from the assistant, also when the project is done. Its `id` is its key, so that one
+  brought twice counts once. `hears` says whether a session would hear one now; while one
+  would, the program is called at each beat.
 - Whoever starts a project hears why its machine refused, or why the owner could not be
   asked (`starts held`): "waits for approval" alone once hid that the phone never got it.
 - A start notes whether its sessions run in a tab or in the background, for the phone.

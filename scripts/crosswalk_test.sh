@@ -171,9 +171,17 @@ wait_for "how projects stand, for the phone" stands
 new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
 
-# The owner answers on their phone: what they read, once, and nothing older.
+# The owner writes from their phone: a done project hears it once, though it is brought at each beat.
 says() { python3 -I -c 'import json,sys; print(json.dumps({"answers": [dict(zip(["id", "project", "text"], sys.argv[2:5]), report=int(sys.argv[5]) if len(sys.argv) > 5 else next(p["report"] for p in json.load(open(sys.argv[1]))["projects"] if p["name"] == sys.argv[3]))]}))' "$t/shown" "$@" > "$t/a.new" && mv "$t/a.new" "$t/answers"; }
 sees() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); p={x["name"]: x for x in d["projects"]}; assert eval(sys.argv[2])' "$t/shown" "$1" 2> /dev/null; }
+wait_for "who hears a message" "sees 'p[\"good\"][\"hears\"] and not p[\"early\"][\"hears\"]'"
+says 00112233445566ff good $'from my phone\nline two' 0; wait_for "a message of the owner" "phone project show good | grep -q 'the owner: from my phone'"; wait_for "its answer, on the phone" "sees '[w[\"text\"] for w in p[\"good\"][\"talk\"]][:2] == [\"got it\", \"from my phone\\nline two\"] and p[\"good\"][\"talk\"][1][\"by\"] == \"\" and p[\"good\"][\"talk\"][1][\"state\"] == \"read\"'"
+grep -q 'from your owner: from my phone' "$t/good.heard" || fail "who wrote"
+"$xw" --as mac starts tell --key 00112233445566ff good "from my phone" > /dev/null; [ "$(phone project show good | grep -c 'the owner: from my phone')" -eq 1 ] || fail "a message brought twice"
+says 00112233445566fe early hi 0; wait_for "nobody hears it" "sees 'any(x[\"id\"] == \"00112233445566fe\" and x[\"why\"] for x in d[\"took\"])'"; rm "$t/answers"
+! phone starts tell --key 00112233445566fd good hi 2> /dev/null && ! "$HOME/.local/state/xw/tabs/good/xw" starts tell --key 00112233445566fd good hi 2> /dev/null || fail "others write as the owner"
+
+# The owner answers on their phone: what they read, once, and nothing older.
 id=$("$HOME/.local/state/xw/tabs/asks/xw" ask --options '2 | 1' --recommend 2 "how many now?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$HOME/.local/state/xw/tabs/asks/xw" report asks underway "more" > /dev/null; "$HOME/.local/state/xw/tabs/asks/xw" report asks blocked --ask "$id" "how many now?" > /dev/null
 wait_for "the question on the phone" "sees 'p[\"asks\"][\"report\"] > 0 and p[\"asks\"][\"ask\"] == {\"text\": \"how many now?\", \"options\": [\"2\", \"1\"], \"recommend\": \"1\"} and p[\"good\"][\"report\"] == 0'"
 says a1 asks 1 1; wait_for "an answer to something older is refused" "sees 'any(x[\"id\"] == \"a1\" and \"moved on\" in x[\"why\"] for x in d[\"took\"])'"; is 'asks: blocked' || fail "an old answer counted"

@@ -158,6 +158,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       calls: [
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
         ambient.ServiceContract{name: "asks:answer", input: ambient.Shape.Fields(fields: [("id", "int"), ("by", "str"), ("text", "str")])},
+        ambient.ServiceContract{name: "messages:owner", input: ambient.Shape.Fields(fields: [("from", "str"), ("to", "str"), ("project", "str"), ("body", "str"), ("key", "str")])},
         ambient.ServiceContract{name: "messages:about", input: ambient.Shape.Fields(fields: [("project", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},

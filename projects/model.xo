@@ -142,6 +142,8 @@ pub struct Overview {
   /// the question if there is one. Otherwise 0.
   pub report: Int = 0
   pub ask: Question? = None
+  /// Whether its session hears a message from the owner's phone now.
+  pub hears: Bool = false
   /// What was written to its session and back, the newest first.
   pub talk: List[Word] = []
   /// Which models worked on it. Its machine fills this in; Workstream does not know it.
