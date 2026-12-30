@@ -12,7 +12,7 @@ t=$(cd "$(mktemp -d)" && pwd -P); srv=; run=
 trap '[ -z "$srv$run" ] || kill -9 $srv $run 2>/dev/null || true; rm -rf "$t"' EXIT
 port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
 export HOME=$t/home XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB || true
-mkdir -p "$HOME/.config/xw/tokens" "$HOME/.ssh" "$HOME/work/app" "$HOME/work/other" "$HOME/closed" "$t/bin"
+mkdir -p "$HOME/space/taken" "$HOME/.config/xw/tokens" "$HOME/.ssh" "$HOME/work/app" "$HOME/work/other" "$HOME/closed" "$t/bin"
 echo '{"owners":["own"]}' > "$XW_CONFIG"; echo KEY > "$HOME/.ssh/id"; echo theirs > "$HOME/work/other/file"; ln -s "$HOME/closed" "$HOME/work/link"
 fail() { echo "FAIL: $*"; tail -5 "$t/run.log" 2>/dev/null || true; cat "$HOME"/.local/state/xw/projects/*.log 2>/dev/null | tail -20; exit 1; }
 wait_for() { for _ in $(seq 200); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
@@ -51,7 +51,7 @@ cat > "$t/ask" <<'P'
 d=$(dirname "$0"); cat > "$d/asked"; echo x >> "$d/count"; exit "$(cat "$d/say")"
 P
 chmod +x "$t/bin/model" "$t/ask"; : > "$t/count"; echo 1 > "$t/say"; echo SECRET-KEY > "$t/key"
-echo "{\"folders\": [\"$HOME/work/app\", \"$HOME/work/\"], \"xw\": \"$xw\", \"approve\": [\"$t/ask\"], \"max_hours\": 5,
+echo "{\"folders\": [\"$HOME/work/app\", \"$HOME/work/\"], \"new_in\": [\"$HOME/space\"], \"xw\": \"$xw\", \"approve\": [\"$t/ask\"], \"max_hours\": 5,
   \"models\": {\"strong\": {\"run\": [\"$t/bin/model\", \"$HOME\"], \"secrets\": {\"MODEL_KEY\": \"$t/key\"}}}}" > "$HOME/.config/xw/projects.json"
 "$xw" --as mac project-run --beat 100ms 2> "$t/run.log" & run=$!
 app=$HOME/work/app
@@ -82,11 +82,24 @@ wait_for "the end of a cancelled session" '! ps -o stat= -p "$(cat "$app/pid")" 
 
 # What this machine does not allow is not even asked, whatever Workstream says.
 n=$(wc -l < "$t/count")
-for bad in "far --folder $HOME/closed" "link --folder $HOME/work/link" "up --folder $HOME/work/../closed" "all --folder /" "hours --hours 9" "model --model other"; do
+for bad in "far --folder $HOME/closed" "link --folder $HOME/work/link" "up --folder $HOME/work/../closed" "all --folder /" "hours --hours 9" "model --model other" \
+  "taken --folder $HOME/space/taken" "deep --folder $HOME/space/a/b" "hidden --folder $HOME/space/.ssh" "dots --folder $HOME/space/taken/../../new" "beside --folder $HOME/new"; do
   set -- $bad; new "$@"; wait_for "$1 is not refused" "is '$1: planned, its start was refused'"
 done
 [ "$(wc -l < "$t/count")" -eq "$n" ] || fail "the owner was asked about what is not allowed"
 echo 10 > "$t/say"; new no; wait_for "a refusal" "is 'no: planned, its start was refused'"; sleep 0.5; [ "$(wc -l < "$t/count")" -eq $((n + 1)) ] || fail "asked again after a no"
+
+phone project start no --wait 5 | grep -q 'its start was refused: refused by the owner' || fail "why, for whoever started it"
+
+# A new folder is made after a yes, and is this project's from then on. No other is.
+s=$HOME/space/fresh; phone project add fresh --model strong --machine mac --folder "$s" "goal of fresh" > /dev/null; phone project start fresh > /dev/null
+wait_for "a no to a new folder" "is 'fresh: planned, its start was refused'"; [ ! -e "$s" ] || fail "a folder without a yes"
+python3 -I -c 'import json,sys; q=json.load(open(sys.argv[1])); assert q["new"] is True and q["folder"]==sys.argv[2], q' "$t/asked" "$s" || fail "its owner did not see that it is new"
+echo 0 > "$t/say"; sed -i '' 's/  mute)/  fresh|fresh2)/;s/^  fresh|fresh2) exit 4 ;;/  fresh|fresh2) echo x > here; xw report "$name" done "made here" ;;/' "$t/bin/model"
+phone project start fresh > /dev/null; wait_for "a session in a new folder" "is 'fresh: done .*made here'"; [ -s "$s/here" ] || fail "it worked elsewhere"
+phone project add fresh2 --model strong --machine mac --folder "$s" "goal of fresh2" > /dev/null; phone project start fresh2 > /dev/null; wait_for "the same folder again" "is 'fresh2: done'"
+python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["new"] is False' "$t/asked" || fail "new twice"
+rm -rf "$s"; ln -s "$HOME/closed" "$s"; new swapped --folder "$s"; wait_for "a link in its place" "is 'swapped: planned, its start was refused'"
 
 # Stopped: its session ends with it, and nothing starts by itself afterwards.
 echo 0 > "$t/say"; rm -f "$app/pid"; phone project add last --model strong --machine mac --folder "$app" x > /dev/null; sed -i '' 's/  long)/  long|last)/' "$t/bin/model"; phone project start last > /dev/null

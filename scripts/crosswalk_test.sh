@@ -100,8 +100,11 @@ def act(news):
     for m in re.findall(r'xw msg ack (\d+)', news): subprocess.run([me, 'msg', 'ack', m], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([me, 'report', name, 'underway', 'heard it']); subprocess.run([me, 'report', name, 'done', 'heard: ' + said])
 def stop():
-    out = hook('Stop')
-    if out: act(json.loads(out)['reason'])
+    # As long as a hook has news, the session goes on, and stops again after it.
+    for _ in range(5):
+        out = hook('Stop')
+        if not out: return
+        act(json.loads(out)['reason'])
 path = f'{socks}/{os.getpid()}'; s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(5); d = os.path.expanduser('~/.claude/sessions'); os.makedirs(d, exist_ok=True)
 json.dump({'sessionId': id, 'peerProtocol': 1, 'messagingSocketPath': path}, open(f'{d}/{os.getpid()}.json', 'w'))
 stop()
@@ -112,7 +115,7 @@ while True:
 P
 chmod +x "$t/bin/claude"; echo '{"loggedIn": true, "authMethod": "claude.ai"}' > "$t/login"
 printf '#!/bin/sh\ncat >> "%s/told"; echo >> "%s/told"\n' "$t" "$t" > "$t/tell"; chmod +x "$t/tell"; : > "$t/told"
-printf '#!/bin/sh\ncat > "%s/shown.new" && mv "%s/shown.new" "%s/shown"\n' "$t" "$t" "$t" > "$t/show"; chmod +x "$t/show"
+printf '#!/bin/sh\ncat > "%s/shown.new" && mv "%s/shown.new" "%s/shown"; cat "%s/answers" 2> /dev/null || true\n' "$t" "$t" "$t" "$t" > "$t/show"; chmod +x "$t/show"
 printf '#!/bin/sh\ncat > "%s/asked"; echo x >> "%s/count"\n' "$t" "$t" > "$t/ask"; chmod +x "$t/ask"
 cat > "$HOME/.config/xw/projects.json" <<J
 {"folders": ["$app"], "xw": "$xw", "approve": ["$t/ask"], "notify": ["$t/tell"], "show": ["$t/show"], "max": 1, "crosswalk": "$t/cw/endpoint.json",
@@ -151,6 +154,17 @@ stands() { python3 -I -c 'import json,sys; p={x["name"]: x for x in json.load(op
 wait_for "how projects stand, for the phone" stands
 new asks; wait_for "a question beside an open tab" "is 'asks: blocked .*which one'"
 phone answer "$(phone asks | sed -n 's/^#\([0-9]*\) asks-1 .*/\1/p')" 2 > /dev/null; wait_for "the answer in the session" "is 'asks: done .*heard:'"; grep -q 'is answered: two' "$t/asks.heard" || fail "another answer"
+
+# The owner answers on their phone: what they read, once, and nothing older.
+says() { python3 -I -c 'import json,sys; print(json.dumps({"answers": [dict(zip(["id", "project", "text"], sys.argv[2:5]), report=int(sys.argv[5]) if len(sys.argv) > 5 else next(p["report"] for p in json.load(open(sys.argv[1]))["projects"] if p["name"] == sys.argv[3]))]}))' "$t/shown" "$@" > "$t/a.new" && mv "$t/a.new" "$t/answers"; }
+sees() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); p={x["name"]: x for x in d["projects"]}; assert eval(sys.argv[2])' "$t/shown" "$1" 2> /dev/null; }
+id=$("$HOME/.local/state/xw/tabs/asks/xw" ask --options '2 | 1' --recommend 2 "how many now?" | sed 's/[^0-9]*\([0-9]*\).*/\1/'); "$HOME/.local/state/xw/tabs/asks/xw" report asks underway "more" > /dev/null; "$HOME/.local/state/xw/tabs/asks/xw" report asks blocked --ask "$id" "how many now?" > /dev/null
+wait_for "the question on the phone" "sees 'p[\"asks\"][\"report\"] > 0 and p[\"asks\"][\"ask\"] == {\"text\": \"how many now?\", \"options\": [\"2\", \"1\"], \"recommend\": \"1\"} and p[\"good\"][\"report\"] == 0'"
+says a1 asks 1 1; wait_for "an answer to something older is refused" "sees 'any(x[\"id\"] == \"a1\" and \"moved on\" in x[\"why\"] for x in d[\"took\"])'"; is 'asks: blocked' || fail "an old answer counted"
+says a2 asks 1; wait_for "the owner's answer" "is 'asks: done .*heard:'"; grep -q 'is answered: 1' "$t/asks.heard" || fail "another choice than the one named"
+phone asks "$id" | grep -q 'answered by owner: 1' || fail "whose answer it is"; wait_for "it is told that it was passed on" "sees '{\"id\": \"a2\", \"why\": \"\"} in d[\"took\"]'"
+"$HOME/.local/state/xw/tabs/asks/xw" report asks underway "more" > /dev/null; "$HOME/.local/state/xw/tabs/asks/xw" report asks blocked "plug it in" > /dev/null; wait_for "no question" "sees 'p[\"asks\"][\"report\"] > 0 and p[\"asks\"][\"ask\"] is None'"
+says a3 asks "it is plugged in"; wait_for "word of a repair" "is 'asks: done .*heard:'"; grep -q 'it is plugged in' "$t/asks.heard" || fail "what the owner did"; rm "$t/answers"
 
 # Closing: not while it works, not what someone else opened, and no file.
 echo working > "$t/cw/status"; phone project close good > /dev/null; wait_for "a busy session stays" "phone project show good | grep -q 'open (not closed: its session is still working)'"; has sessions good-1 || fail "closed while it worked"

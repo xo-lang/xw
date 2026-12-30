@@ -23,6 +23,9 @@ struct Model {
 struct StartSetup {
   /// Folders, and all in them when they end in /.
   folders: List[Str]
+  /// Folders in which a project may have a new one made for it, once its owner approved
+  /// that. Nothing else in them is allowed by this.
+  new_in: List[Str] = []
   models: Map[Str, Model]
   /// This program, for the session to report with.
   xw: Str
@@ -33,7 +36,8 @@ struct StartSetup {
   /// when they were told. Empty notifies nobody.
   notify: List[Str] = []
   /// The program that shows the owner how projects stand: an AllProjects on its standard
-  /// input whenever it changes, and each minute. Empty shows nobody.
+  /// input whenever it changes, and each minute. It may print Answers, which go to their
+  /// projects; while one is blocked it is called at each beat. Empty shows nobody.
   show: List[Str] = []
   /// More folders that a session may read, such as compilers.
   read: List[Str] = []
@@ -45,12 +49,43 @@ struct StartSetup {
   crosswalk: Str = "~/Library/Application Support/Crosswalk/endpoint.json"
 } derive Json
 
-struct AllProjects { projects: List[projects.Overview] } derive Json
+struct AllProjects {
+  projects: List[projects.Overview]
+  /// What became of the answers it printed.
+  took: List[Took] = []
+} derive Json
+
+struct Took {
+  id: Str
+  /// Why the project did not get it, or "".
+  why: Str
+} derive Json
+
+struct OwnerAnswer {
+  id: Str
+  project: Str
+  /// The report that it answers.
+  report: Int
+  text: Str
+} derive Json
+
+struct Answers { answers: List[OwnerAnswer] = [] } derive Json
+
+struct Shown {
+  text: Str = ""
+  /// When to show it again though nothing changed.
+  again: Time
+  /// Whether someone may be answering now.
+  open: Bool = false
+  took: List[Took] = []
+}
 
 struct StartQuestion {
   start: projects.Start
   /// The folder as it is, without links.
   folder: Str
+  /// It is made after a yes.
+  new: Bool
   program: Str
   /// Whether it is kept to its folder.
   boxed: Bool
@@ -135,8 +170,7 @@ fn (r: Starter) run[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> () !
   // After a failure it is quiet for a while.
   let tell_at: Mutex[Time] = Mutex.new(r.os.clock.now())
   let showing = Atomic.new(false)
-  // What was shown last, and when to show it again though nothing changed.
-  let shown: Mutex[(Str, Time)] = Mutex.new(("", r.os.clock.now()))
+  let shown: Mutex[Shown] = Mutex.new(Shown{again: r.os.clock.now()})
   log.info("starting sessions of projects", {"setup": r.file})
   scope s {
     while !task.stop_requested() {
@@ -197,28 +231,55 @@ fn (r: Starter) tell[e: Effects](setup: StartSetup, call: fn(List[Str]) -> Str !
   Ok(())
 }
 
-/// Shows the owner how projects stand. After a failure it is quiet for a while.
-fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[(Str, Time)], call: fn(List[Str]) -> Str ! Str uses e) uses (proc, clock, sync, log, e) {
+/// Shows the owner how projects stand, and passes on what they answered. After a failure
+/// it is quiet for a while.
+fn (r: Starter) show[e: Effects](setup: StartSetup, shown: Mutex[Shown], call: fn(List[Str]) -> Str ! Str uses e) uses (proc, clock, sync, log, e) {
   let now = r.os.clock.now()
-  let (last, again) = shown.with(fn(x) { x })
-  if last == "" && now < again { return }
-  let send = fn() -> Str ! Str {
+  let last = shown.with(fn(x) { x })
+  if last.text == "" && now < last.again { return }
+  let send = fn() -> Shown ! Str {
     let text = call(["starts", "all"])?
-    if text == last && now < again { return Ok(text) }
+    if text == last.text && now < last.again && !last.open && last.took.is_empty() { return Ok(last) }
     let l = json.decode[List[projects.Overview]](text.bytes()) ?? e => return Err("${e}")
-    let o = r.os.proc.cmd(setup.show[0], setup.show[1..]).stdin(json.encode(AllProjects{projects: l})).output() ?? e => return Err("${e}")
+    let o = r.os.proc.cmd(setup.show[0], setup.show[1..]).stdin(json.encode(AllProjects{projects: l, took: last.took})).output() ?? e => return Err("${e}")
     if o.code != 0 { return Err(commands.clip(commands.one_line("${o.stderr.to_str_lossy()} (it ended with ${o.code})".trim()), 300)) }
-    Ok(text)
+    // A program that only shows prints something else, or nothing.
+    let got = json.decode[Answers](o.stdout) ?? _ => Answers{}
+    Ok(Shown{text: text, again: now + 1m, open: l.any(fn(p) { p.report > 0 }), took: r.pass_on(got.answers, last.took, call)})
   }
   let next = match send() {
-    Ok(text) => (text, if text == last && now < again { again } else { now + 1m })
+    Ok(x) => x
     Err(e) => {
       log.error("the owner's phone does not get how projects stand", {"error": e})
-      ("", now + (if r.beat < 1s { 1s } else { 5m }))
+      Shown{again: now + (if r.beat < 1s { 1s } else { 5m }), took: last.took}
     }
   }
   // xo:allow XO0804 only one of these runs at a time
   shown.with(fn(var x) { x = next })
+}
+
+/// Gives each answer to its project once. One that Workstream did not hear is left out: it
+/// is printed again.
+fn (r: Starter) pass_on[e: Effects](l: List[OwnerAnswer], before: List[Took], call: fn(List[Str]) -> Str ! Str uses e) -> List[Took] uses (log, e) {
+  var took: List[Took] = []
+  for a in l {
+    // The program had not heard yet what became of it.
+    if let Some(t) = before.find(fn(t) { t.id == a.id }) {
+      took.push(t)
+      continue
+    }
+    match call(["starts", "answer", "--report=${a.report}", "--", a.project, a.text]) {
+      Ok(_) => {
+        log.info("the owner answered", {"project": a.project})
+        took.push(Took{id: a.id, why: ""})
+      }
+      Err(e) => {
+        log.error("an answer of the owner", {"project": a.project, "error": e})
+        if let Some(why) = e.cut_prefix("answer: ") { took.push(Took{id: a.id, why: why}) }
+      }
+    }
+  }
+  took
 }
 
 fn (r: Starter) next[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> (StartSetup, List[projects.Start]) ! Str uses (fs, e) {
@@ -228,16 +289,70 @@ fn (r: Starter) next[e: Effects](call: fn(List[Str]) -> Str ! Str uses e) -> (St
 }
 
 /// Why this machine does not start `x`, whatever a server says.
-fn (r: Starter) unfit(setup: StartSetup, x: projects.Start) -> (Model, Str) ! Str uses proc {
+fn (r: Starter) unfit(setup: StartSetup, x: projects.Start) -> (Model, Place) ! Str uses (fs, proc) {
   if !commands.is_agent_name(x.project) || x.goal.len() > 4000 { return Err("that is no project") }
   let m = setup.models.get(x.model) ?? return Err("this machine knows no model '${commands.clip(x.model, 60)}' (it has ${setup.models.keys().join(", ")})")
   if m.terminal != "" && m.terminal != "crosswalk" { return Err("this machine knows no terminal '${m.terminal}' (crosswalk)") }
   if m.run.is_empty() || !m.run[0].starts_with("/") { return Err("the model '${x.model}' needs a program with its whole path") }
   if x.hours < 1 || x.hours > setup.max_hours { return Err("${x.hours} hours is more than this machine allows (${setup.max_hours})") }
   if x.sessions < 1 || x.sessions > setup.max_sessions { return Err("${x.sessions} sessions are more than this machine allows (${setup.max_sessions})") }
-  let folder = r.real(x.folder) ?? _ => return Err("there is no folder ${commands.clip(x.folder, 200)} here")
-  if !folder_allowed(setup.folders, folder) { return Err("projects may not work in ${folder} on this machine") }
-  Ok((m, folder))
+  Ok((m, r.place(setup, x.folder)?))
+}
+
+/// Where a project works.
+struct Place {
+  folder: Str
+  /// It is not there yet.
+  new: Bool
+}
+
+/// Folders that were made for projects: these are allowed from then on.
+struct Made { folders: List[Str] } derive Json
+
+fn (r: Starter) made_file() -> Str { "${r.home}/.local/state/xw/folders-made.json" }
+
+fn (r: Starter) made() -> List[Str] ! Str uses fs {
+  if !r.os.fs.exists(r.made_file()).map_err(fn(e) { "${e}" })? { return Ok([]) }
+  Ok(json.decode[Made](r.os.fs.read(r.made_file()).map_err(fn(e) { "${e}" })?).map_err(fn(e) { "${r.made_file()}: ${e}" })?.folders)
+}
+
+fn (r: Starter) place(setup: StartSetup, wanted: Str) -> Place ! Str uses (fs, proc) {
+  if let Ok(folder) = r.real(wanted) {
+    if !folder_allowed(setup.folders, folder) && !r.made()?.contains(folder) { return Err("projects may not work in ${folder} on this machine") }
+    return Ok(Place{folder: folder, new: false})
+  }
+  let none = "there is no folder ${commands.clip(wanted, 200)} here"
+  if setup.new_in.is_empty() { return Err(none) }
+  let (parent, name) = parts(wanted) ?? return Err(none)
+  let within = r.real(parent) ?? _ => return Err(none)
+  if !setup.new_in.any(fn(a) { a.starts_with("/") && (r.real(a) ?? _ => "") == within }) { return Err("${none}, and a new one is made only right in ${setup.new_in.join(", ")}") }
+  if !new_name(name) { return Err("${none}, and a new one is named with a-z, 0-9, -, _ and .") }
+  Ok(Place{folder: "${within}/${name}", new: true})
+}
+
+/// Makes the folder that its owner approved, and nothing above it.
+fn (r: Starter) make(p: Place) -> () ! Str uses (fs, proc) {
+  let l = r.made()?
+  // Unlike create_dir_all, it fails when something is there by now.
+  let o = r.os.proc.cmd("/bin/mkdir", [p.folder]).output() ?? e => return Err("${e}")
+  if o.code != 0 { return Err("the new folder was not made: ${commands.one_line(o.stderr.to_str_lossy().trim())}") }
+  if r.real(p.folder)? != p.folder { return Err("the new folder is not where it should be") }
+  let file = r.made_file()
+  r.os.fs.write("${file}.new", json.encode(Made{folders: l.filter(fn(f) { f != p.folder }) + [p.folder]})).map_err(fn(e) { "${e}" })?
+  r.os.fs.set_mode("${file}.new", 0o600).map_err(fn(e) { "${e}" })?
+  r.os.fs.rename("${file}.new", file).map_err(fn(e) { "${e}" })
+}
+
+/// The folder above, and the last name.
+fn parts(path: Str) -> (Str, Str)? {
+  let p = path.trim_end_chars("/")
+  let at = p.rfind("/")?
+  if at == 0 || !p.starts_with("/") { None } else { Some((p[..at], p[at + 1..])) }
+}
+
+fn new_name(s: Str) -> Bool {
+  let plain = fn(c: Rune) -> Bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+  s != "" && s.len() <= 100 && !s.starts_with(".") && !s.starts_with("-") && !s.contains_where(fn(c) { !plain(c) && c != '-' && c != '_' && c != '.' })
 }
 
 /// A folder's path without links: the box goes by that.
@@ -251,7 +366,7 @@ fn (r: Starter) real(dir: Str) -> Str ! Str uses proc {
 fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: Atomic[Bool], parked: Mutex[List[Int]], call: fn(List[Str]) -> Str ! Str uses e) -> Str ! Str uses (fs, env, clock, proc, stdio, sync, log, e, net.dial, rand) {
   let id = "${x.id}"
   let approved = r.approved(setup, x)
-  let (m, folder, say) = match approved {
+  let (m, at, say) = match approved {
     Ok(a) => a
     Err(why) => {
       asking.set(false)
@@ -271,6 +386,13 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
       pause(r.os.clock, if r.beat < 1s { r.beat } else { 1m })
       asking.set(false)
       return Ok("no answer: ${why}")
+    }
+  }
+  let folder = at.folder
+  if at.new {
+    if let Err(why) = r.make(at) {
+      let _ = call(["starts", "refuse", "--", id, why])?
+      return Ok("not started: ${why}")
     }
   }
   var turn = json.decode[Turn](call(["starts", "begin", "--start=${json.encode(x).to_str_lossy()}", "--", id])?.bytes()) ?? e => return Err("${e}")
@@ -302,20 +424,20 @@ fn (r: Starter) one[e: Effects](setup: StartSetup, x: projects.Start, asking: At
 }
 
 /// Whether the owner says yes to exactly this, and what it would be.
-fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Str, Say) ! Str uses (proc, stdio) {
-  let (m, folder) = r.unfit(setup, x)?
-  let q = StartQuestion{start: x, folder: folder, program: if m.terminal == "" { m.run.join(" ") } else { "${m.run.join(" ")} --remote-control ${projects.session_name(x.project)}\n\nin a Crosswalk tab, NOT in the box: it can do what you can, and asks you as Claude Code does" }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { r.told_tab(x, "") }}
+fn (r: Starter) approved(setup: StartSetup, x: projects.Start) -> (Model, Place, Say) ! Str uses (fs, proc, stdio) {
+  let (m, at) = r.unfit(setup, x)?
+  let q = StartQuestion{start: x, folder: at.folder, new: at.new, program: if m.terminal == "" { m.run.join(" ") } else { "${m.run.join(" ")} --remote-control ${projects.session_name(x.project)}\n\nin a Crosswalk tab, NOT in the box: it can do what you can, and asks you as Claude Code does" }, boxed: m.terminal == "", text: if m.terminal == "" { told(x, "") } else { r.told_tab(x, "") }}
   if setup.approve.is_empty() {
-    if !r.os.stdio.stdin_is_tty() { return Ok((m, folder, Say.Nothing(why: "no approver is set, and nobody is at a terminal"))) }
-    r.os.stdio.println(commands.printable("\n${x.by} wants to start project ${x.project} in ${folder}\n${q.program}, up to ${x.sessions} sessions and ${x.hours} hours\n\n${q.text}"))
+    if !r.os.stdio.stdin_is_tty() { return Ok((m, at, Say.Nothing(why: "no approver is set, and nobody is at a terminal"))) }
+    r.os.stdio.println(commands.printable("\n${x.by} wants to start project ${x.project} in ${if at.new { "the new folder " } else { "" }}${at.folder}\n${q.program}, up to ${x.sessions} sessions and ${x.hours} hours\n\n${q.text}"))
     r.os.stdio.print("Start it? (yes/no) ")
-    return Ok((m, folder, match (r.os.stdio.read_line() ?? _ => None).map(fn(l) { l.trim().to_lower() }) {
+    return Ok((m, at, match (r.os.stdio.read_line() ?? _ => None).map(fn(l) { l.trim().to_lower() }) {
       Some("yes") => Say.Yes
       Some("no") => Say.No
       _ => Say.Nothing(why: "answer yes or no")
     }))
   }
-  Ok((m, folder, ask_program(r.os, setup.approve, json.encode(q))?))
+  Ok((m, at, ask_program(r.os, setup.approve, json.encode(q))?))
 }
 
 /// Calls until there is an answer: a session's end must not get lost.
@@ -399,6 +521,12 @@ fn (r: Starter) session[e: Effects](setup: StartSetup, x: projects.Start, m: Mod
     r.os.fs.remove_all(base).ignore_err("the next session removes it")
     Ok((code, why.with(fn(w) { w })))
   }
+}
+
+test "a new folder has a plain name in the one above" {
+  expect(parts("/work/new/")) == Some(("/work", "new"))
+  for p in ["/new", "new", "/", ""] { expect(parts(p)) == None }
+  for (n, ok) in [("ultra-llm-research", true), ("a.b_C1", true), ("..", false), (".ssh", false), ("-x", false), ("a b", false), ("", false)] { expect((n, new_name(n))) == (n, ok) }
 }
 
 test "a folder is allowed by its whole path" {

@@ -130,6 +130,16 @@ pub struct Overview {
   pub since_ms: Int
   pub folder: Str
   pub reports: List[Remark]
+  /// When the owner's answer can let it go on: the number of the report it answers, and
+  /// the question if there is one. Otherwise 0.
+  pub report: Int = 0
+  pub ask: Question? = None
+} derive Json
+
+pub struct Question {
+  pub text: Str
+  pub options: List[Str]
+  pub recommend: Str
 } derive Json
 
 pub struct Remark {

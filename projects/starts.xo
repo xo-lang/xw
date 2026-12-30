@@ -12,6 +12,9 @@ const SHOWN_MS = 30 * DAY_MS
 const MAX_SHOWN = 40
 const MAX_REMARKS = 15
 
+/// The name an answer from the owner's phone goes by.
+const OWNER = "owner"
+
 /// A machine that says nothing for this long has lost its session.
 const SILENT_MS = 600_000
 
@@ -29,6 +32,7 @@ fn starts_command() -> cli.Command {
     cli.command("tabs", "how the tabs of a project stand on this machine", args: [cli.arg("project", "its name"), cli.arg("state", "open or closed"), cli.rest("note", "what to know before they are closed")]),
     cli.command("notices", "what the owner is to be notified of by this machine, as JSON"),
     cli.command("all", "how projects stand and what was said of them, for the owner's phone, as JSON"),
+    cli.command("answer", "what the owner answered on their phone to a blocked project of this machine", args: [cli.arg("project", "its name"), cli.rest("text", "the answer", min: 1)], flags: [cli.int_flag("report", "the report they answered", required: true)]),
     cli.command("noticed", "they were notified", args: [cli.arg("project", "its name"), cli.arg("since", "the notice's since_ms")]),
     cli.command("end", "no more sessions", args: [id, cli.rest("why", "why")]),
     cli.command("refuse", "it is not started", args: [id, cli.rest("why", "why")]),
@@ -79,9 +83,15 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       for r in p.store.query("SELECT at_ms, by, state, headline, more FROM projects_reports WHERE project = ? ORDER BY id DESC LIMIT ${MAX_REMARKS}", [sql.int(x.id)])? {
         said.push(Remark{at_ms: r.int("at_ms").map_err(db_err)?, by: r.str("by").map_err(db_err)?, state: r.str("state").map_err(db_err)?, headline: r.str("headline").map_err(db_err)?, more: r.str("more").map_err(db_err)?})
       }
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said})
+      // Only its own machine brings the answer.
+      let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
+  }
+  if c.sub == "answer" {
+    // So that the machine can tell a no from a server that is not there.
+    return p.answered(c.who, c.args.arg("project"), c.args.int("report"), c.args.rest("text").join(" ")).map_err(fn(e) { "answer: ${e}" })
   }
   if c.sub == "noticed" {
     let since = Int.parse(c.args.arg("since")) ?? return Err("'${c.args.arg("since")}' is not a since_ms")
@@ -129,7 +139,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         if json.encode(as_start(r)?) != json.encode(asked) { return Err("project ${x.name} was changed since it was approved") }
         mark(tx, "running", "")?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
-        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { asked.note } else { "approved, and a session (${x.model}) works on it" }, again: true})
+        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
       p.token(id, x, agent, c.who)
     }
@@ -174,6 +184,42 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       Ok("noted\n")
     }
   }
+}
+
+/// The open question that it is blocked on.
+fn (p: Projects[fx]) question(x: Project) -> Question? ! Str uses (sync, fx) {
+  let n = x.ask ?? return Ok(None)
+  if !p.ctx.has_service("asks:get") { return Ok(None) }
+  let q = p.ctx.call_service("asks:get", ambient.jobj([("id", ambient.jint(n))]))?
+  if !ambient.get_bool(q, "open", false) { return Ok(None) }
+  Ok(Some(json.from_value[Question](q).map_err(fn(e) { "asks:get: ${e}" })?))
+}
+
+/// The owner's answer to what they read: not to what was said since.
+fn (p: Projects[(net.dial, fs, clock, log, fx)]) answered(machine: Str, name: Str, report: Int, words: Str) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let text = sentence(words, "answer", MAX_MORE)?
+  let fits = fn(x: Project) -> () ! Str {
+    if x.machine != machine { return Err("${name} is not on ${machine}") }
+    if x.state != "blocked" || x.report != report { return Err("${name} has moved on since") }
+    if x.start == "wanted" { return Err("${name} waits for its start to be approved") }
+    Ok(())
+  }
+  let x = p.get(name)?
+  fits(x)?
+  if let Some(n) = x.ask {
+    let _ = p.ctx.call_service("asks:answer", ambient.jobj([("id", ambient.jint(n)), ("by", ambient.jstr(OWNER)), ("text", ambient.jstr(text))]))?
+    return Ok("answered\n")
+  }
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    let x = locked(tx, name)?
+    fits(x)?
+    let now = p.store.now_ms()
+    // Its session is gone: a new one takes a new approval, which shows what they said.
+    if x.model != "" && x.start != "running" { return want(tx, now, x, OWNER, wish: text) }
+    let short = if text.len() <= MAX_HEADLINE { text } else { "${commands.clip(text, 120)} (all of it: xw project show ${name})" }
+    enter(tx, now, x, Report{by: OWNER, state: "underway", headline: short, more: if short == text { "" } else { text }})
+  })?
+  Ok("answered\n")
 }
 
 fn (p: Projects[fx]) block(name: Str, why: Str) -> () ! Str uses (net.dial, fs, clock, sync) {

@@ -121,6 +121,13 @@ done     -> underway, when a machine did it and its owner wants more
 - The owner's phone can show how all projects stand and what was said of them: `show` in
   `projects.json` is a program that gets `{projects: [...]}` (`xw starts all`) when it
   changes and once a minute.
+- The same program may print what the owner answered to a blocked project:
+  `{answers: [{id, project, report, text}]}`. It is called at each beat while one is blocked.
+  Each goes to its project once (`xw starts answer`), and the next list says what became of it
+  (`took: [{id, why}]`). Only the project's own machine can bring one, and only for the newest
+  report. It answers the open question; without one the project goes on with those words, or
+  asks for a new start when its approval has ended.
+- Whoever starts a project hears why its machine refused.
 - Done means that the owner is asked nothing, since they look no further. A session that would
   end with a question is told to ask it (`xw ask`) and report blocked: one asked only in its
   tab was missed.
@@ -225,7 +232,9 @@ request keeps its answer, and whether the project was then `done` or `cancelled`
    notes that a start is wanted. The project stays as it is.
 2. The machine that is named, and no other, sees it. It checks folder, model, hours and
    number of sessions against its own setup, and refuses what does not fit without
-   asking anyone.
+   asking anyone. A folder that is not there may be new: right in one of `new_in`, with a
+   plain name. It is made after the yes, never before, and is allowed from then on
+   (`~/.local/state/xw/folders-made.json`). What was there already stays closed.
 3. It asks its owner through the program in `approve`. The owner sees all that the
    session will be told, word for word.
 4. After a yes it says `starts begin` with what was approved. Workstream refuses if the

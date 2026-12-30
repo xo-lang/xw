@@ -136,6 +136,7 @@ pub fn plugin[fx: Effects](clock_: Clock[clock], st: store.Store, bus: events.Bu
       ],
       calls: [
         ambient.ServiceContract{name: "asks:get", input: ambient.Shape.Fields(fields: [("id", "int")])},
+        ambient.ServiceContract{name: "asks:answer", input: ambient.Shape.Fields(fields: [("id", "int"), ("by", "str"), ("text", "str")])},
         ambient.ServiceContract{name: "tasks:queue"},
         ambient.ServiceContract{name: "auth:mint"},
         ambient.ServiceContract{name: "auth:end"},
@@ -445,8 +446,16 @@ fn (p: Projects[fx]) wait(name: Str, seconds: Int, until: fn(Project) -> Bool) -
 fn (p: Projects[fx]) started(name: Str, before: Int, seconds: Int) -> Str ! Str uses (net.dial, fs, clock, sync, fx) {
   let heard = fn(x: Project) -> Bool { x.start != "wanted" && (x.start != "running" || x.state != "underway" || (x.report > before && x.said_by == x.runner())) }
   let x = p.wait(name, seconds, heard)?
-  let more = if seconds == 0 { "" } else if x.start == "wanted" { "nobody has approved it yet: it starts as soon as the owner says yes on their phone\n" } else if x.start == "refused" { "its start was refused\n" } else if !heard(x) { "its session has not said anything yet\n" } else { "" }
+  let more = if seconds == 0 { "" } else if x.start == "wanted" { "nobody has approved it yet: it starts as soon as the owner says yes on their phone\n" } else if x.start == "refused" { "its start was refused: ${p.refusal(x)?}\n" } else if !heard(x) { "its session has not said anything yet\n" } else { "" }
   Ok("${x.line(p.store.now_ms())}\n${more}")
+}
+
+/// Why its machine did not start it, so that whoever asked can say so.
+fn (p: Projects[fx]) refusal(x: Project) -> Str ! Str uses (net.dial, fs) {
+  match p.store.query("SELECT note FROM projects_starts WHERE project = ? ORDER BY id DESC LIMIT 1", [sql.int(x.id)])?.first() {
+    Some(r) => r.str("note").map_err(db_err)
+    None => Ok("")
+  }
 }
 
 /// Who hears a message to a project, what its sender should know, and its name; or why nobody
