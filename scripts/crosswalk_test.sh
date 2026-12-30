@@ -16,7 +16,7 @@ port=$((20000 + RANDOM % 20000)); url=http://127.0.0.1:$port
 export HOME="$t/it's home" XW_CONFIG=$t/config.json; unset XW_AS XW_TOKEN XW_SERVER XW_DB CLAUDE_CONFIG_DIR || true
 mkdir -p "$HOME/.config/xw/tokens" "$HOME/work/app" "$t/bin"; app=$HOME/work/app
 echo '{"owners":["own"]}' > "$XW_CONFIG"
-fail() { echo "FAIL: $*"; tail -5 "$t/run.log" "$t/wake.log" 2>/dev/null || true; tail -5 "$t"/*.heard "$t"/cw/*.screen 2>/dev/null || true; phone project list --all || true; cat "$t/cw/log" 2>/dev/null | tail -15; exit 1; }
+fail() { echo "FAIL: $*"; tail -5 "$t/run.log" "$t/wake.log" 2>/dev/null || true; tail -5 "$t"/*.heard "$t"/cw/*.screen 2>/dev/null || true; phone project list --all || true; phone project show boss 2> /dev/null | cut -c1-200 || true; cat "$t/cw/log" 2>/dev/null | tail -15; exit 1; }
 wait_for() { for _ in $(seq 400); do eval "$2" && return; sleep 0.05; done; fail "$1"; }
 own() { XW_DB=$t/xw.db "$xw" --as own "$@"; }
 own token add mac > "$HOME/.config/xw/tokens/mac"; own token add phone --role assistant > "$HOME/.config/xw/tokens/phone"
@@ -103,6 +103,9 @@ def hook(event):
 if os.environ.get('ONLY') == 'start': hook('SessionStart'); sys.exit()
 def act(news):
     open(f'{t}/{name}.heard', 'a').write(news + '\n'); said = re.sub(r'\s+', ' ', news.split('):\n', 1)[-1])[:120]
+    for w in re.findall(r'xw project tell (\S+) "\.\.\."', news):
+        # Its work is handed over: it briefs the other one, and is told of the end.
+        subprocess.run([me, 'project', 'tell', w, 'your task: paint'], check=True, stdout=subprocess.DEVNULL); return
     for m in re.findall(r'xw msg reply (\d+)', news): subprocess.run([me, 'msg', 'reply', m, 'got it'], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([me, 'report', name, 'underway', 'heard it']); subprocess.run([me, 'report', name, 'done', 'heard: ' + said])
 def stop():
@@ -161,6 +164,7 @@ class Conv:
         if out.get('decision') == 'continue' and n < 5: open(f'{t}/{c.name}.heard', 'a').write(out['reason'] + '\n'); c.turn(n + 1)
     def work(c, new):
         if new: c.hook('SessionStart')
+        if c.name == 'boss-2': c.run('inbox'); return
         c.hook('PreInvocation'); c.run('report', c.name, 'underway', 'reading')
         if c.name.startswith('slow'): return
         c.wrote(type='USER_INPUT', content='<USER_REQUEST>\nmake it\n</USER_REQUEST>')
@@ -195,7 +199,7 @@ if a[0] == 'window':
 json.dump(a, open(t + '/agy.args', 'w')); conf = json.load(open(get('--settings'))); told = get('--prompt-interactive')
 # With this flag the real one forgets what it was told.
 assert '--remote-control' not in a and '--no-server' in a and '--sandbox' in a and conf['agentMode'] == 'auto' and os.getcwd() == conf['trustedWorkspaces'][0]
-old = '--conversation' in a; id = get('--conversation') if old else str(uuid.uuid4()); assert old != ('--new-project' in a)
+old = '--conversation' in a; id = get('--conversation') if old else str(uuid.uuid4()); assert old != ('--project' in a); assert old or get('--project') == 'xw-' + get('--add-dir').split('/')[-2] and folders(get('--project')) == [os.getcwd(), get('--add-dir')]
 c = Conv(id, told, get('--add-dir')); assert conf['permissions']['allow'][0] == f'command({c.me})'
 if old: open(f'{t}/{c.name}.resumed', 'w').write(id)
 c.work(not old); print('> ', flush=True); s.serve_forever()
@@ -254,6 +258,10 @@ phone project add idler --model claude --machine mac --folder "$app" --waits > /
 wait_for "what it is told" "grep -qx 'Wait for your tasks.' '$t/args'"; sleep 2; is 'idler: underway .*waits for your tasks' || fail "one that waits was taken for stuck"
 phone msg send idler "a task" > /dev/null; wait_for "its first task" "is 'idler: done .*heard'"
 ! phone project add idler2 --waits "a goal" 2> /dev/null && ! phone project add idler3 2> /dev/null || fail "waits with a goal, or none at all"
+# Handed over: the new one is briefed, works, and its lead reports for the project.
+new boss; wait_for "one that is handed over" "is 'boss: underway .*reading'"; phone project handover boss --model gemini it is slow > "$t/out"; wait_for "it was briefed and did it" "is 'boss-2 (for boss): done .*your task: paint'"; grep -q 'led it so far' "$t/asked" && grep -q 'boss-1 are tasks' "$t/asked" && grep -q 'It is no task yet' "$t/asked" || fail "what the owner was told of the new one"
+wait_for "its lead reports" "is 'boss: done .*boss-2 is done, which this waited for'"; [ -e "$HOME/.gemini/config/projects/xw-boss-2.json" ] || fail "no entry of ours in agy"
+phone project close boss > /dev/null; wait_for "both are closed" "phone project show boss | grep -q 'tabs on mac: closed' && phone project show boss-2 | grep -q 'tabs on mac: closed'"; [ -z "$(ls "$HOME/.gemini/config/projects")" ] || fail "an entry is left in agy"
 # Another model: in the same conversation, and of another program after a new approval.
 new swap; wait_for "one that gets another model" "is 'swap: underway .*reading'"; i=$(sed -n '/^--session-id$/{n;p;}' "$t/args"); n=$(wc -l < "$t/count")
 { phone project set swap --model none 2>&1 || true; } | grep -q "still has claude: this machine knows no model 'none'" || fail "a model that nobody has"

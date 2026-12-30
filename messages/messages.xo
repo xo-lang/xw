@@ -133,7 +133,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       }
       let _ = ctx.provide_fn("messages:import", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { m.import_(v) })
       let _ = ctx.provide_fn("messages:send", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
-        let id = m.send(ambient.get_str(v, "from"), ambient.get_str(v, "to"), ambient.get_str(v, "body"), reply: ambient.get_int(v, "reply", 0))?
+        let id = m.send(ambient.get_str(v, "from"), ambient.get_str(v, "to"), ambient.get_str(v, "body"), reply: ambient.get_int(v, "reply", 0), about: ambient.get_str(v, "about"))?
         Ok(ambient.jobj([("id", ambient.jint(id))]))
       })
       let _ = ctx.provide_fn("messages:inbox", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -155,7 +155,7 @@ pub fn plugin[fx: Effects](st: store.Store, bus: events.Bus[(net.dial, fs, clock
       // The last ones to and from whoever runs a project, the newest first.
       let _ = ctx.provide_fn("messages:about", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) {
         let p = ambient.get_str(v, "project")
-        Ok(json.to_value(read_all(m.store.query("SELECT ${COLS} FROM messages WHERE about IN (?, ?) ORDER BY id DESC LIMIT 10", [sql.str("project:${p}"), sql.str("reply:${p}")])?)?))
+        Ok(json.to_value(read_all(m.store.query("SELECT ${COLS} FROM messages WHERE about IN (?, ?) OR (about LIKE 'team:%' AND instr(about || ':', ?) > 0) ORDER BY id DESC LIMIT 10", [sql.str("project:${p}"), sql.str("reply:${p}"), sql.str(":${p}:")])?)?))
       })
       let _ = ctx.provide_fn("panel:messages", fn(v: json.Value) -> json.Value ! Str uses (sync, net.dial, fs, clock, log, fx) { Ok(json.to_value(m.page(ambient.get_str(v, "who"), ambient.get_str(v, "id"))?)) })
       cmds.add(ctx, "msg", msg_command(), fn(c: commands.Call) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
@@ -324,7 +324,10 @@ fn item(x: Message) -> commands.Item {
     Some(("task", id)) => "take it: xw task ack ${id}"
     Some(("decision", id)) => "confirm it: xw ack ${id}"
     // Whoever runs it may write only to who wrote to it.
+    Some(("project", _)) if x.of_owner && x.sender == "workstream" => "no answer is needed; when you have done it: xw msg ack ${x.id}"
     Some(("project", p)) => "answer it now, even a greeting, for the sender sees only this: xw msg reply ${x.id} \"your answer\". When it asks for work, say so next, before you think it through or start: xw report ${p} underway \"what you do now\"; and done again after it"
+    // To one project of a team, from another.
+    Some(("team", ps)) => "for ${ps.cut(":").map(fn(c) { c.0 }) ?? ps}. When it needs an answer: xw project tell ${ps.cut(":").map(fn(c) { c.1 }) ?? ""} \"your answer\". When it is a task for you, say so before you start: xw report ${ps.cut(":").map(fn(c) { c.0 }) ?? ps} underway \"what you do now\"; and done after it"
     _ => "answer: xw msg send ${x.sender} --reply ${x.id} TEXT; or mark it read: xw msg ack ${x.id}"
   }
   let from = if x.of_owner && x.sender == "owner" { "your owner" } else if x.of_owner { "your owner (by ${x.sender})" } else { x.sender }

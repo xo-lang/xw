@@ -179,7 +179,7 @@ test "a session is started by its machine only, and its token is for its project
   expect(go("helper", "project start fix")) == Ok("fix: planned, its start waits for approval 0s: it works\n")
   expect(go("helper", "project start fix")) == Err("fix waits for its start to be approved already")
   expect(go("other", "starts next")) == Ok("[]\n")
-  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":false,\"note\":\"\"}"
+  let wanted = "{\"id\":1,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":false,\"note\":\"\",\"lead\":\"\"}"
   expect(go("mac", "starts next")) == Ok("[${wanted}]\n")
   let begin = fn(who: Str, what: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, ["starts", "begin", "--start=${what}", "--", "1"]) }
   expect(begin("other", wanted)) == Err("no start #1 of other")
@@ -294,7 +294,7 @@ test "tabs stay after the end until someone has them closed" uses (clock, fs, ne
   expect(go("helper", "project start fix")) == Err("fix is done: say what is wanted now")
   let _ = go("mac", "starts end 1")?
   expect(go("helper", "project start fix make it red")) == Ok("fix: done, its start waits for approval 0s: it is blue\n")
-  let more = "{\"id\":2,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":true,\"note\":\"make it red\"}"
+  let more = "{\"id\":2,\"project\":\"fix\",\"goal\":\"it works\",\"folder\":\"/src\",\"model\":\"strong\",\"hours\":4,\"sessions\":3,\"by\":\"helper\",\"again\":true,\"note\":\"make it red\",\"lead\":\"\"}"
   expect(go("mac", "starts next")) == Ok("[${more}]\n")
   expect(xw(k, os.env, "mac", ["starts", "begin", "--start=${more.replace("red", "pink")}", "--", "2"])) == Err("project fix was changed since it was approved")
   expect(go("fix-1", "report fix underway by myself").is_err()) == true
@@ -380,5 +380,131 @@ test "whoever starts a project can wait for it, and its owner is notified once" 
   let _ = go("fix-1", "report fix done it works")?
   expect(go("helper", "project wait fix")?.starts_with("fix: done 0s: it works\n")) == true
   expect(states()) == Ok(["fix done"])
+  k.stop()?
+}
+
+test "a project is handed over: one leads and the other works" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "handover")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  // As the session of a project.
+  let of = fn(project: Str, line: Str) -> (Int, Str) uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let r = k.commands.run_words("${project}-1", commands.Role.Agent, line.fields(), os.env, project: project)
+    k.deliver() ?? _ => {}
+    r
+  }
+  let begin = fn() -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let l = json.decode[List[projects.Start]](go("mac", "starts next")?.bytes()) ?? e => return Err("${e}")
+    let s = l.first() ?? return Err("no start")
+    let _ = xw(k, os.env, "mac", ["starts", "begin", "--runs=tab", "--start=${json.encode(s).to_str_lossy()}", "--", "${s.id}"])?
+    let _ = go("mac", "starts tabs ${s.project} open")?
+    Ok("${s.project} for ${s.lead}: ${s.goal}")
+  }
+  let line = fn(name: Str) -> Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { (go("ann", "project show ${name}") ?? e => e).lines()[0] }
+  expect(go("helper", "project handover fix --model carbon").is_err()) == true
+  let _ = go("helper", "project add fix --model strong --machine mac --folder /src it works")?
+  expect(go("helper", "project handover fix --model carbon").is_err()) == true
+  let _ = go("helper", "project start fix")?
+  expect(begin()) == Ok("fix for : it works")
+  let _ = of("fix", "report fix underway on it")
+  expect(go("ann", "project handover fix --model carbon").is_err()) == true
+  expect(go("helper", "project handover fix --model carbon the first is too slow")?.contains("Until then fix goes on")) == true
+  expect(line("fix-2")) == "fix-2 (for fix): planned, its start waits for approval 0s: Wait for your tasks."
+  expect(line("fix")) == "fix: underway 0s: on it"
+  expect(begin()) == Ok("fix-2 for fix: Wait for your tasks.")
+  expect(line("fix")) == "fix: waiting on fix-2 0s: fix-2 (carbon) works on it"
+  // The first is stopped, and told what to do.
+  let told = go("fix-1", "inbox")?
+  for w in ["who stopped what you were doing", "xw project tell fix-2", "the first is too slow", "You lead from now on"] { expect((w, told.contains(w))) == (w, true) }
+  // They write to each other, and to nobody else.
+  expect(of("fix", "project tell fix-2 make the door red").0) == 0
+  expect(go("fix-2-1", "inbox")?.contains("from fix-1: make the door red")) == true
+  expect(of("fix-2", "project tell fix which red?").0) == 0
+  expect(go("fix-1", "inbox")?.contains("from fix-2-1: which red?")) == true
+  let _ = go("helper", "project add other --workers ann x")?
+  let _ = go("helper", "project start other")?
+  for (who, line) in [("fix-2", "project tell other hi"), ("other", "project tell fix hi"), ("fix", "msg send ann hi"), ("fix-2", "project promote fix-2"), ("fix-2", "project handover fix --model x")] { expect((line, of(who, line).0)) == (line, 1) }
+  expect(go("ann", "project tell fix hi").is_err()) == true
+  // Its lead is not woken by what it knows, and does not end the project over it.
+  expect(of("fix", "report fix done all fine").1.contains("fix-2 still works on it")) == true
+  expect(of("fix", "report fix underway answering").1) == "fix: waiting on fix-2 0s: answering\n"
+  // Its done is for its lead: the owner is told of the project itself.
+  let _ = of("fix-2", "report fix-2 underway painting")
+  let _ = of("fix-2", "report fix-2 done it is red")
+  expect(go("mac", "starts notices")?.contains("fix-2")) == false
+  expect(line("fix")) == "fix: underway 0s: fix-2 is done, which this waited for"
+  // More is wanted: it goes on, and its lead waits again.
+  expect(of("fix", "project tell fix-2 the frame too").0) == 0
+  expect((line("fix-2"), line("fix"))) == ("fix-2 (for fix): underway 0s: fix wants more of it", "fix: waiting on fix-2 0s: fix-2 (carbon) works on it")
+  // The roles change.
+  expect(go("helper", "project promote fix").is_err()) == true
+  let _ = go("helper", "project promote fix-2")?
+  expect(line("fix-2")) == "fix-2: underway 0s: it leads now: fix-2 leads and reports; xw project show fix says how far it is"
+  expect(line("fix")) == "fix (for fix-2): waiting on fix-2 0s: fix-2 (carbon) works on it"
+  expect(go("ann", "project show fix-2")?.contains("goal: it works")) == true
+  expect(of("fix-2", "project tell fix how far were you?").0) == 0
+  // The end of the project is the end of both, and so is closing it.
+  let _ = of("fix-2", "report fix-2 underway more")
+  let _ = of("fix-2", "report fix-2 done all of it")
+  expect(line("fix")) == "fix (for fix-2): done 0s: fix-2, which it worked for, is done"
+  expect(go("mac", "starts notices")?.contains("\"fix\"")) == false
+  // By either name: after a change of roles, its owner may use the one it had.
+  let _ = go("helper", "project close fix")?
+  expect(go("mac", "starts closing")) == Ok("[\"fix\",\"fix-2\"]\n")
+  k.stop()?
+}
+
+test "a lead that does not answer is not waited for" uses (clock, fs, net, log, env, rand) {
+  let dir = temp(os.fs, os.clock, "leaderless")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let k = start(os.net, os.fs, os.clock, os.env, os.rand, "${dir}/xw.db")?
+  let go = fn(who: Str, line: Str) -> Str ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { xw(k, os.env, who, line.fields()) }
+  let line = fn(name: Str) -> Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) { (go("ann", "project show ${name}") ?? e => e).lines()[0] }
+  let begin = fn(name: Str) -> () ! Str uses (net.dial, net.listen, fs, clock, log, sync, env, rand) {
+    let s = (json.decode[List[projects.Start]](go("mac", "starts next")?.bytes()) ?? e => return Err("${e}")).first() ?? return Err("no start")
+    let _ = xw(k, os.env, "mac", ["starts", "begin", "--runs=tab", "--start=${json.encode(s).to_str_lossy()}", "--", "${s.id}"])?
+    go("mac", "starts tabs ${name} open").map(fn(_) { () })
+  }
+  for p in ["a", "b", "c"] {
+    let _ = go("helper", "project add ${p} --model strong --machine mac --folder /src goal ${p}")?
+    let _ = go("helper", "project start ${p}")?
+    begin(p)?
+    let _ = go("${p}-1", "report ${p} underway on it")?
+  }
+  // It says nothing: the new one leads.
+  let _ = go("helper", "project handover a --model carbon too slow")?
+  begin("a-2")?
+  let _ = go("a-2-1", "report a-2 underway waiting for a task")?
+  later(k, 200_000)?
+  expect(line("a-2").contains("(for a)")) == true
+  later(k, 200_000)?
+  expect(line("a-2")) == "a-2: underway 6m: a did not brief it in 5m: a-2 leads and reports; xw project show a says how far it is"
+  // It is not there any more when the new one comes.
+  let _ = go("helper", "project handover b --model carbon")?
+  let _ = go("mac", "starts tabs b closed")?
+  begin("b-2")?
+  expect(line("b-2").starts_with("b-2: underway 0s: no session of b is there to brief it")) == true
+  // It does not look at the result.
+  let _ = go("helper", "project handover c --model carbon")?
+  begin("c-2")?
+  let r = k.commands.run_words("c-1", commands.Role.Agent, ["project", "tell", "c-2", "do it"], os.env, project: "c")
+  expect(r.0) == 0
+  let _ = go("c-2-1", "report c-2 underway on it")?
+  let _ = go("c-2-1", "report c-2 done made")?
+  later(k, 700_000)?
+  expect(line("c")) == "c: done 0s: c-2 did it, and its lead has not checked it"
+  // A start that is refused changes nothing.
+  let _ = go("helper", "project add d --model strong --machine mac --folder /src goal d")?
+  let _ = go("helper", "project start d")?
+  begin("d")?
+  let _ = go("helper", "project handover d --model carbon")?
+  let _ = go("mac", "starts refuse 8 refused by the owner")?
+  expect(line("d").starts_with("d: underway")) == true
+  let _ = go("helper", "project handover d --model carbon")?
+  expect(line("d-3").contains("waits for approval")) == true
+  let _ = go("helper", "project cancel d no")?
+  expect(line("d-3")) == "d-3 (for d): cancelled 0s: d, which it worked for, is cancelled"
+  expect(go("mac", "starts next")) == Ok("[]\n")
   k.stop()?
 }

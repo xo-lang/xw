@@ -121,6 +121,19 @@ answer with one short sentence and stop: the one time that you stop without a re
 first task on, report as described above.
 """
 
+/// For a session that goes on with what another one did.
+const TOLD_LED = """
+
+You work for the project LEAD. Another session led it so far and knows it; that one is your lead and
+gives you your tasks by message. Told only to wait for them, FIRST
+answer with one short sentence and stop: no report is needed until you have a task.
+Messages from LEAD-1 are tasks: act on them, within what your owner allows here. When you are not
+sure, ask instead of guessing: XW project tell LEAD "your question". Then stop, without a report:
+the answer wakes you. Ask your owner only what your lead cannot decide. Your done goes to your lead,
+who checks it: say in --more what you did not check. Should Workstream say that you lead now, then
+you do: read XW project show LEAD, look at the folder, and go on by yourself.
+"""
+
 /// The program as its owner calls it.
 fn (m: Model) called() -> Str { if m.harness == "agy" { "Gemini" } else { "Claude" } }
 
@@ -140,7 +153,7 @@ fn (r: Starter) told_tab(s: projects.Start, before: Str) -> Str {
 
 /// How it works and reports: standing rules, so that the first message is only what is wanted.
 fn (r: Starter) rules(s: projects.Start, m: Model) -> Str {
-  let all = TOLD_TAB.trim() + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" }) + (if s.goal == projects.WAITS { "\n\n" + TOLD_WAITS.trim().replace("FIRST", if m.harness == "agy" { "run `XW inbox` once (without it no message reaches you)," } else { "run nothing," }) } else { "" })
+  let all = TOLD_TAB.trim() + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" }) + (if s.goal == projects.WAITS || s.lead != "" { "\n\n" + (if s.lead != "" { TOLD_LED.trim().replace("LEAD-1", projects.session_name(s.lead)).replace("LEAD", s.lead) } else { TOLD_WAITS.trim() }).replace("FIRST", if m.harness == "agy" { "run `XW inbox` once (without it no message reaches you)," } else { "run nothing," }) } else { "" })
   all.replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")
 }
 
@@ -266,11 +279,11 @@ fn tab_script(m: Model, dir: Str, folder: Str, me: Str, session: Str) -> Str {
   let env = m.env.entries().map(fn(e) { "export ${e.0}=${sh_word(e.1)}\n" }).join("")
   let head = "#!/bin/bash\n# Written by xw project-run.\ncd ${sh_word(folder)} || exit 1\n${env}told=$(cat ${sh_word("${dir}/told")})\nset -- ${if m.harness == "agy" { "--prompt-interactive " } else { "" }}\"$told\"\n[ -n \"$told\" ] || set --\n"
   if m.harness == "agy" {
-    // Never by its server: that goes on with every conversation that was interrupted. A
-    // project of its own, for the default one may bring other folders. Not with
+    // Never by its server: that goes on with every conversation that was interrupted. Its
+    // project is ours, for the default one may bring other folders, and is removed with the tab. Not with
     // --remote-control: agy 1.6.6 then forgets what it was told (`follow` turns it on).
     let options = "--no-server --sandbox --settings ${sh_word("${dir}/settings.json")} --add-dir ${sh_word("${dir}/hooks")}"
-    return "${head}rm -f ${sh_word("${dir}/followed")} ${sh_word("${dir}/follow")}\nid=$(cat ${sh_word("${dir}/session")} 2>/dev/null)\nif [ -n \"$id\" ] && [ -e \"$HOME/.gemini/antigravity-cli/conversations/$id.db\" ]; then\n  exec ${run} ${options} --conversation \"$id\" ${told}\nfi\nexec ${run} ${options} --new-project ${told}\n"
+    return "${head}rm -f ${sh_word("${dir}/followed")} ${sh_word("${dir}/follow")}\nid=$(cat ${sh_word("${dir}/session")} 2>/dev/null)\nif [ -n \"$id\" ] && [ -e \"$HOME/.gemini/antigravity-cli/conversations/$id.db\" ]; then\n  exec ${run} ${options} --conversation \"$id\" ${told}\nfi\nexec ${run} ${options} --project ${sh_word("xw-${me.trim_suffix("-1")}")} ${told}\n"
   }
   let options = "--remote-control ${sh_word(me)} --settings ${sh_word("${dir}/settings.json")} --append-system-prompt-file ${sh_word("${dir}/rules")} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
   "${head}if compgen -G \"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${session}.jsonl\" > /dev/null; then\n  exec ${run} ${options} --resume ${session} ${told}\nfi\nexec ${run} ${options} --session-id ${session} ${told}\n"
@@ -320,6 +333,7 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
     r.os.fs.write("${dir}/hooks/.agents/hooks.json", agy_hooks(dir, me)).map_err(said_fs)?
     r.os.fs.write("${dir}/settings.json", agy_settings(dir, folder)).map_err(said_fs)?
     r.os.fs.write("${dir}/model", (r.agy_model(m) ?? _ => "").bytes()).map_err(said_fs)?
+    r.agy_entry(x.project, folder)?
     // Its folder may have been emptied when its tab was closed.
     if t.session != "" { r.os.fs.write("${dir}/session", t.session.bytes()).map_err(said_fs)? }
   } else { r.os.fs.write("${dir}/settings.json", tab_settings(dir, me)).map_err(said_fs)? }
@@ -539,6 +553,8 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
       }
     }
     if dead >= 3 { return Ok((0, if projects.ended(state) { "" } else { if t.joined != "" { "the agy window it worked in was closed: start the project again, and it goes on in another" } else { "${m.called()} ended in its tab" } })) }
+    // One that waits for others takes no place either: they may need it.
+    if state == "waiting" { parked.with(fn(var l) { if !l.contains(x.id) { l.push(x.id) } }) }
     if state == "done" {
       parked.with(fn(var l) { if !l.contains(x.id) { l.push(x.id) } })
       if let Some(since) = busy {
@@ -555,7 +571,7 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
       }
       continue
     }
-    parked.with(fn(var l) { l = l.filter(fn(i) { i != x.id }) })
+    if state != "waiting" { parked.with(fn(var l) { l = l.filter(fn(i) { i != x.id }) }) }
     noted = None
     if let Some(d) = due {
       if now() >= d && state == "underway" {
@@ -615,9 +631,8 @@ fn (r: Starter) leave(setup: StartSetup, project: Str, t: Tab, stopped: Bool) ->
   if !stopped && r.standing(setup, project, t)? == Some("working") { return Err("not closed: its session is still working") }
   if t.group != "" && !r.cw_tabs(setup)?.any(fn(s) { s.group_id == t.group }) { r.cw(setup, "DELETE", "/groups/${t.group}").ignore_err("it may be gone") }
   let away = r.holder(t).map(fn(b) { agy_archive(r.os, b, t.session, true).is_ok() }) ?? false
-  // Ours, and written anew at a start: without it agy lists no empty project.
-  let entry = "${r.home}/.gemini/config/projects/xw-${project}.json"
-  if r.os.fs.exists(entry) ?? _ => false { r.os.fs.remove(entry).map_err(said_fs)? }
+  // Without it agy lists no empty project.
+  r.drop_entry(project)?
   r.os.fs.remove_all(r.tab_dir(project)).map_err(said_fs)?
   r.os.fs.create_dir_all(r.tab_dir(project)).map_err(said_fs)?
   r.keep_tab(project, t with {group: "", id: ""})?
@@ -631,6 +646,7 @@ fn (r: Starter) close_tab(setup: StartSetup, project: Str, stopped: Bool = false
   let l = r.cw_tabs(setup).map_err(fn(e) { "not closed: ${e}" })?
   if !stopped && l.any(fn(s) { s.id == t.id && s.status == "working" }) { return Err("not closed: its session is still working") }
   if l.any(fn(s) { s.id == t.id }) { let _ = r.cw(setup, "DELETE", "/sessions/${t.id}").map_err(fn(e) { "not closed: ${e}" })? }
+  r.drop_entry(project)?
   let others = l.filter(fn(s) { s.group_id == t.group && s.id != t.id }).len()
   if others == 0 && r.cw_groups(setup)?.any(fn(g) { g.id == t.group }) { let _ = r.cw(setup, "DELETE", "/groups/${t.group}").map_err(fn(e) { "the group is still there: ${e}" })? }
   r.os.fs.remove_all(r.tab_dir(project)).map_err(said_fs)?

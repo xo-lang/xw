@@ -45,6 +45,7 @@ questions get an optional project.
 
 - **Solo or team is not a setting.** A project with a lead is a team. So a solo
   that grows becomes a team when a lead is added, and nothing is moved.
+- A session that is handed over makes a team of two: [crosswalk.md](crosswalk.md#handing-the-work-over).
 - A task without a project works as it does today.
 
 ## States

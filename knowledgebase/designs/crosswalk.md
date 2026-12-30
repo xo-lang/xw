@@ -35,9 +35,10 @@ Its own `--model` in `run` picks another one than its owner's default (`agy mode
 | Its helper agents' tokens | counted | not counted: its record does not name them |
 
 - All settings are for the session (`--settings`): nothing in its owner's `~/.gemini` changes, but that
-  each new conversation is an agy project of its own (`--new-project`), a small file in
-  `~/.gemini/config/projects`. The default project may bring other folders, which the session
-  could then write to.
+  each project of ours is one of agy's too, a small file `~/.gemini/config/projects/xw-NAME.json`
+  (`--project`). We write it at a start and remove it with the tab, and touch no other. (With
+  `--new-project` agy makes one with an id that only it knows, which stayed for ever.) The default
+  project may bring other folders, which the session could then write to.
 - `--no-server`, always: agy's server goes on with every interrupted conversation.
 - Remote Control is typed (`/remote-control on`), the only thing that is: started with
   `--remote-control`, agy forgets what `--prompt-interactive` told it (1.6.6), and the first real
@@ -120,6 +121,26 @@ session reads the message at once, with its conversation intact. Tried with both
 - agy takes the model with a message, for that message only (`requestedModel`). So it goes with every one
   that we send (the file `model` in the tab's folder, also read by `wake-run`). **What a person types in agy itself
   runs on the model chosen there.**
+
+## Handing the work over
+
+`xw project handover NAME --model M` (`projects/team.xo`; `project_handover` for the Assistant), tried with both
+2026-12-30, each way. For when a model is too slow, or cannot be changed:
+
+- The new session is a project of its own, `NAME-2`, `part_of` the other: its own approval, tab, model and
+  end. So everything true of a session is true of it. It opens with "Wait for your tasks."
+- When its tab is open, Workstream stops the first one and tells it to brief the new one with
+  `xw project tell NAME-2 "..."`. The first project then waits for the second, and costs nothing. `tell` works
+  only inside a team; a session still writes to nobody else.
+- The first leads: it answers questions, is woken when the work is done, checks it, and reports. It cannot
+  report done while the other is at work. The owner hears of the project once, from its lead; of a
+  worker only when that is blocked.
+- `xw project promote NAME-2` swaps the two, without an approval: nobody gets a right they did not have.
+- **A lead that does not answer is not waited for.** Gone, or no briefing after 5 minutes: the new one leads, gets the goal,
+  and reads the rest with `project show`. No look at the result after 10 minutes: Workstream reports the project
+  done, and says that nobody checked it.
+- The end of the lead's project ends its workers', and closing one closes the tabs of all.
+- The new session does not count against `max`: the first one stands still for it.
 
 ## Blocked, and why
 

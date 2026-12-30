@@ -40,6 +40,8 @@ pub struct Project {
   pub runs: Str
   /// The model that its newest session has: another than `model` until its machine has changed it.
   pub has: Str = ""
+  /// The project whose session leads this one, or "".
+  pub part_of: Str = ""
   pub by: Str
   /// The tabs its sessions have on their machine: "" for none, `open`, `closing`
   /// or `closed`, and what there is to know before they are closed.
@@ -58,6 +60,9 @@ pub fn ended(state: Str) -> Bool { state == "done" || state == "cancelled" }
 /// its owner approved still holds.
 pub fn (p: Project) can_reopen() -> Bool { p.state == "done" && p.tabs == "open" && p.start == "running" }
 
+/// Whether the sessions of the two work on the same thing, one of them leading.
+fn same_team(a: Project, b: Project) -> Bool { a.name != b.name && (a.part_of == b.name || b.part_of == a.name || (a.part_of != "" && a.part_of == b.part_of)) }
+
 /// Whether a project may go from one state to the other. The same state again is
 /// news about it.
 pub fn may_go(from: Str, to: Str) -> Bool {
@@ -74,6 +79,7 @@ pub fn may_go(from: Str, to: Str) -> Bool {
 pub fn (p: Project) runner() -> Str { if p.lead != "" { p.lead } else { p.workers.first() ?? "" } }
 
 fn (p: Project) people() -> Str {
+  if p.part_of != "" { return "a session (${p.model}) on ${p.machine}, led by ${p.part_of}" }
   let w = p.workers.join(", ")
   if p.lead == "" { return if w == "" { if p.model == "" { "nobody works on it yet" } else { "solo: a session (${p.model}) on ${p.machine}" } } else { "solo: ${w}" } }
   "team: ${p.lead} leads${if w == "" { "" } else { ", with ${w}" }}"
@@ -92,7 +98,7 @@ fn (p: Project) line(now: Int) -> Str {
     Some(n) => " (question #${n})"
     None => ""
   }
-  "${p.name}: ${how} ${commands.ago((now - p.since_ms).max(0))}: ${said}${ask}"
+  "${p.name}${if p.part_of == "" { "" } else { " (for ${p.part_of})" }}: ${how} ${commands.ago((now - p.since_ms).max(0))}: ${said}${ask}"
 }
 
 /// A start as the machine that shall do it sees it, and shows it to its owner.
@@ -109,6 +115,8 @@ pub struct Start {
   /// Sessions have worked on it before, and what the owner wants now, or "".
   pub again: Bool = false
   pub note: Str = ""
+  /// The project whose session gives this one its tasks, or "".
+  pub lead: Str = ""
 } derive Json
 
 /// How a project stands for the machine that runs its session.
@@ -155,6 +163,8 @@ pub struct Overview {
   /// The model it has, and those that its machine can give it now; the machine fills these in.
   pub model: Str = ""
   pub models: List[Str] = []
+  /// The project whose session leads this one, or "".
+  pub part_of: Str = ""
   /// Which models worked on it. Its machine fills this in; Workstream does not know it.
   pub used: List[Used] = []
 } derive Json

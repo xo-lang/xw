@@ -77,10 +77,10 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     Ok(Start{
       id: r.int("id").map_err(db_err)?, project: r.str("name").map_err(db_err)?, goal: r.str("goal").map_err(db_err)?, folder: r.str("folder").map_err(db_err)?,
       model: r.str("model").map_err(db_err)?, hours: r.int("hours").map_err(db_err)?, sessions: r.int("sessions").map_err(db_err)?, by: r.str("by").map_err(db_err)?,
-      again: r.int("again").map_err(db_err)? != 0, note: r.str("wish").map_err(db_err)?,
+      again: r.int("again").map_err(db_err)? != 0, note: r.str("wish").map_err(db_err)?, lead: r.str("lead").map_err(db_err)?,
     })
   }
-  let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, s.by, s.wish, EXISTS (SELECT 1 FROM projects_starts b WHERE b.project = p.id AND b.id < s.id AND b.token > 0) AS again FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
+  let wanted = "SELECT s.id, p.name, p.goal, p.folder, p.model, p.hours, p.sessions, s.by, s.wish, coalesce((SELECT name FROM projects WHERE id = p.part_of), '') AS lead, EXISTS (SELECT 1 FROM projects_starts b WHERE b.project = p.id AND b.id < s.id AND b.token > 0) AS again FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.state = 'wanted' AND s.machine = ?1 AND p.machine = ?1"
   if c.sub == "next" {
     var l: List[Start] = []
     for r in p.store.query("${wanted} ORDER BY s.id", [sql.str(c.who)])? { l.push(as_start(r)?) }
@@ -90,7 +90,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     // Those that no machine starts are anyone's to tell. That it began is told once,
     // and by the session itself: the owner has just approved it.
     var l: List[Notice] = []
-    for x in read_all(p.store.query("${SELECT} WHERE p.machine IN ('', ?) AND p.since_ms > p.noticed_ms AND (p.state IN ('blocked', 'done') OR (p.state = 'underway' AND p.model <> '' AND p.noticed_ms = 0)) ORDER BY p.since_ms", [sql.str(c.who)])?)? {
+    for x in read_all(p.store.query("${SELECT} WHERE p.machine IN ('', ?) AND p.since_ms > p.noticed_ms AND (p.part_of IS NULL OR p.state = 'blocked') AND (p.state IN ('blocked', 'done') OR (p.state = 'underway' AND p.model <> '' AND p.noticed_ms = 0)) ORDER BY p.since_ms", [sql.str(c.who)])?)? {
       if x.state != "underway" || x.said_by == x.runner() { l.push(Notice{project: x.name, state: x.state, since_ms: x.since_ms}) }
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
@@ -105,7 +105,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
       }
       // Only its own machine brings the answer.
       let open = x.state == "blocked" && x.machine == c.who && x.start != "wanted"
-      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { p.talk(x)? } else { [] }, model: x.model})
+      l.push(Overview{name: x.name, goal: x.goal, state: x.state, since_ms: x.since_ms, folder: x.folder, reports: said, runs: x.runs, held: if x.start == "wanted" || (x.state == "planned" && x.start == "refused") { x.start_note } else { "" }, report: if open { x.report } else { 0 }, ask: if open { p.question(x)? } else { None }, hears: !open && x.machine == c.who && p.ctx.has_service("messages:owner") && p.reach(x.name).is_ok(), talk: if x.machine == c.who { p.talk(x)? } else { [] }, model: x.model, part_of: x.part_of})
     }
     return Ok(json.encode(l).to_str_lossy() + "\n")
   }
@@ -160,15 +160,21 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
     let (name, state) = (c.args.arg("project"), c.args.arg("state"))
     if state != "open" && state != "closed" { return Err("tabs are open or closed, not '${state}'") }
     let note = commands.clip(commands.one_line(c.args.rest("note").join(" ")), MAX_HEADLINE)
-    return p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+    let was = p.get(name)?
+    let said = p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
       let x = locked(tx, name)?
       if x.machine != c.who { return Err("${name} is not on ${c.who}") }
       // Only news of the closing itself takes the owner's wish back.
       if x.tabs == "closing" && state == "open" && !c.args.bool("kept") { return Ok("being closed\n") }
+      // Said by whoever watched it, just after it was closed.
+      if x.tabs == "closed" && state == "open" && ended(x.state) { return Ok("closed already\n") }
       // What could not be closed is offered again.
       let _ = tx.exec("UPDATE projects SET tabs = ?1, tabs_note = ?2, tabs_told_ms = CASE WHEN tabs = 'closing' THEN 0 ELSE tabs_told_ms END WHERE id = ?3", [sql.str(state), sql.str(note), sql.int(x.id)]).map_err(db_err)?
       Ok("noted\n")
-    })
+    })?
+    // Now it hears what its lead writes.
+    if state == "open" && was.tabs != "open" && was.part_of != "" && !ended(was.state) { p.handed(p.get(name)?).ignore_err("unbriefed, it leads after a while") }
+    return Ok(said)
   }
   let id = Int.parse(c.args.arg("id")) ?? return Err("'${c.args.arg("id")}' is not a start's number")
   let r = p.store.query("SELECT s.state, s.token, p.name FROM projects_starts s JOIN projects p ON p.id = s.project WHERE s.id = ? AND s.machine = ?", [sql.int(id), sql.str(c.who)])?.first() ?? return Err("no start #${id} of ${c.who}")
@@ -191,7 +197,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         mark(tx, "running", "")?
         let _ = tx.exec("UPDATE projects_starts SET runs = ?, model = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.str(asked.model), sql.int(id)]).map_err(db_err)?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
-        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else if asked.goal == WAITS { WAITING } else { "approved, and a session (${x.model}) works on it" }, again: true})
+        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.lead != "" { WAITING } else if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else if asked.goal == WAITS { WAITING } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
       p.token(id, x, agent, c.who)
     }

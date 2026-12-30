@@ -98,6 +98,20 @@ fn model_id(list: Str, label: Str) -> Str? {
   None
 }
 
+/// Our own entry in agy's list of projects: the folder, and the hooks as a second one.
+/// Written at each start, and removed when the project is closed.
+fn (r: Starter) agy_entry(project: Str, folder: Str) -> () ! Str uses fs {
+  let p = AgyProject{id: "xw-${project}", name: project, folders: AgyFolders{resources: [AgyFolder{uri: file_uri(folder)}, AgyFolder{uri: file_uri("${r.tab_dir(project)}/hooks")}]}}
+  r.os.fs.create_dir_all("${r.home}/.gemini/config/projects").map_err(said_fs)?
+  r.os.fs.write("${r.home}/.gemini/config/projects/${p.id}.json", json.encode(p)).map_err(said_fs)
+}
+
+fn (r: Starter) drop_entry(project: Str) -> () ! Str uses fs {
+  let entry = "${r.home}/.gemini/config/projects/xw-${project}.json"
+  if r.os.fs.exists(entry) ?? _ => false { r.os.fs.remove(entry).map_err(said_fs)? }
+  Ok(())
+}
+
 /// Starts or goes on with the project's conversation in the agy at `host`.
 fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: Str, host: Bound) -> Tab ! Str uses (fs, net.dial, proc) {
   let dir = r.tab_dir(x.project)
@@ -105,10 +119,6 @@ fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: S
   let home = "${r.home}/.gemini"
   let old = was.session != "" && (r.os.fs.exists("${home}/antigravity-cli/conversations/${was.session}.db") ?? _ => false)
   var t = was with {joined: host.address, id: "", session: if old { was.session } else { "" }}
-  // Its hooks come with the project, as a second folder of it.
-  let p = AgyProject{id: "xw-${x.project}", name: x.project, folders: AgyFolders{resources: [AgyFolder{uri: file_uri(folder)}, AgyFolder{uri: file_uri("${dir}/hooks")}]}}
-  r.os.fs.create_dir_all("${home}/config/projects").map_err(said_fs)?
-  r.os.fs.write("${home}/config/projects/${p.id}.json", json.encode(p)).map_err(said_fs)?
   // Which conversation the hooks speak for: another one in that project is a person's own.
   r.os.fs.write("${dir}/joined", t.session.bytes()).map_err(said_fs)?
   r.os.fs.write("${dir}/state", b"working").map_err(said_fs)?
@@ -123,7 +133,7 @@ fn (r: Starter) join(x: projects.Start, m: Model, folder: Str, was: Tab, told: S
   }
   let model = r.agy_model(m)?
   let o = r.os.proc.cmd(m.run[0], ["agentapi", "new-conversation", "--title=${me}", "--model=${model}", told]).dir(folder)
-    .set_env("ANTIGRAVITY_LS_ADDRESS", b.address).set_env("ANTIGRAVITY_CSRF_TOKEN", b.token).set_env("ANTIGRAVITY_PROJECT_ID", p.id).output() ?? e => return Err("agy did not start: ${e}")
+    .set_env("ANTIGRAVITY_LS_ADDRESS", b.address).set_env("ANTIGRAVITY_CSRF_TOKEN", b.token).set_env("ANTIGRAVITY_PROJECT_ID", "xw-${x.project}").output() ?? e => return Err("agy did not start: ${e}")
   let id = (json.decode[AgyAnswer](o.stdout) ?? _ => AgyAnswer{}).response.new.id
   if !is_id(id) { return Err("the open agy started no conversation: ${commands.clip(commands.one_line((if o.stderr.is_empty() { o.stdout } else { o.stderr }).to_str_lossy()), 100)}") }
   t.session = id

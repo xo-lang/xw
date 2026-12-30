@@ -1,0 +1,124 @@
+use github.com/xo-lang/ambient
+use github.com/xo-lang/xw/commands
+use std/sql
+
+// A project whose work is handed over: a new session under it does the work, and the one that
+// did it leads. The new one is a project of its own, `part_of` the other, so that it has its own
+// approval, tab and model, and all that is true of a session is true of it.
+
+/// What a report of Workstream's own ends with when a wait is over.
+const WAS_DONE = " is done, which this waited for"
+/// Who tells a session that it leads now: not its owner's words, though it is their wish.
+const OURSELVES = "workstream"
+/// A lead that has not briefed the new session by then does not answer: its model may be out.
+const BRIEF_MS = 300_000
+/// And one that has not looked at what came of it by then.
+const CHECK_MS = 600_000
+
+/// Starts a session under `name`, when its owner approves that.
+fn (p: Projects[(net.dial, fs, clock, log, fx)]) hand_over(c: commands.Call, name: Str) -> Str ! Str uses (sync, net.dial, fs, clock, log, fx) {
+  let now = p.store.now_ms()
+  let model = c.args.str("model")
+  let why = c.args.rest("why").join(" ")
+  let new = p.store.tx(fn(tx: sql.Tx[fs]) -> Str ! Str {
+    let x = locked(tx, name)?
+    if x.part_of != "" { return Err("${name} works for ${x.part_of}: hand that one over, or make ${name} the lead (xw project promote ${name})") }
+    if x.model == "" { return Err("${name} has no session of its own (--model)") }
+    if x.state == "planned" || x.state == "cancelled" || (x.state == "done" && !x.can_reopen()) { return Err("${name} is ${x.state}, and no session of it is there: set its model and start it (xw project set ${name} --model ${model})") }
+    if x.start == "wanted" { return Err("${name} waits for its start to be approved") }
+    if !commands.is_agent_name(model) { return Err("--model is the name of one that ${x.machine} has") }
+    var n = 2
+    while !tx.query("SELECT 1 FROM projects WHERE name = ?", [sql.str("${name}-${n}")]).map_err(db_err)?.is_empty() { n += 1 }
+    let new = "${name}-${n}"
+    if new.len() > 60 { return Err("the name ${new} is too long for a session") }
+    let _ = tx.exec("INSERT INTO projects (name, goal, folder, state, since_ms, lead, workers, wait_hours, hours, sessions, by, created_ms, model, machine, part_of) SELECT ?1, ?2, folder, 'planned', ?3, '', '[]', wait_hours, hours, sessions, ?4, ?3, ?5, machine, id FROM projects WHERE id = ?6", [sql.str(new), sql.str(WAITS), sql.int(now), sql.str(c.who), sql.str(model), sql.int(x.id)]).map_err(db_err)?
+    want(tx, now, locked(tx, new)?, c.who, wish: if why.trim() == "" { "" } else { sentence(why, "reason", MAX_HEADLINE)? })?
+    Ok(new)
+  })?
+  let x = p.wait(new, c.args.int("wait"), fn(x) { x.start != "wanted" || x.start_note != "" })?
+  if x.start == "refused" {
+    p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { enter(tx, p.store.now_ms(), locked(tx, new)?, Report{by: "", state: "cancelled", headline: "its start was refused"}) })?
+    return Err("${new} was not started: ${x.start_note}. ${name} goes on as before")
+  }
+  Ok("${x.line(p.store.now_ms())}\n${if x.start == "running" { "${name} briefs it now, and leads\n" } else if x.start_note != "" { "the owner was not asked: ${x.start_note}\n" } else { "it starts as soon as the owner says yes on their phone. Until then ${name} goes on\n" }}")
+}
+
+/// Whether the session of `x` hears a message now.
+fn hears(x: Project) -> Bool { x.start == "running" && x.tabs == "open" && (!ended(x.state) || x.can_reopen()) }
+
+/// The new session is there: its lead is told to brief it, or, when it is gone, the new one leads.
+fn (p: Projects[fx]) handed(x: Project) -> () ! Str uses (sync, net.dial, fs, clock, fx) {
+  let s = p.store.query("SELECT s.id, s.wish FROM projects_starts s JOIN projects p ON p.id = s.project WHERE p.id = ? AND p.briefed_ms = 0 ORDER BY s.id DESC LIMIT 1", [sql.int(x.id)])?.first() ?? return Ok(())
+  let (start, wish) = (s.int("id").map_err(db_err)?, s.str("wish").map_err(db_err)?)
+  let now = p.store.now_ms()
+  let lead = p.get(x.part_of)?
+  if !hears(lead) || !p.ctx.has_service("messages:owner") {
+    return p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { promote(tx, now, locked(tx, x.name)?, "", "no session of ${lead.name} is there to brief it") })
+  }
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str { waits_for(tx, now, locked(tx, lead.name)?, x) })?
+  let said = if wish == "" { "" } else { " Your owner said about it: ${wish}" }
+  let body = "Your owner hands the work on ${lead.name} over to ${x.name}, a new session (${x.model}) in the same folder that knows nothing yet and waits for you.${said}\nStop working on it yourself, and brief it now, in one message: xw project tell ${x.name} \"...\"\nSay what the goal is, what is done and where, what is left, what your owner said that matters, and what to watch out for. Then stop: no report is needed.\nYou lead from now on. Answer its questions the same way. You are told when it is done: check its result, then report ${lead.name} done, or tell it what is missing."
+  let _ = p.ctx.call_service("messages:owner", ambient.jobj([("from", ambient.jstr(OURSELVES)), ("to", ambient.jstr(lead.runner())), ("project", ambient.jstr(lead.name)), ("body", ambient.jstr(body)), ("key", ambient.jstr("handover-${x.id}-${start}")), ("now", ambient.jbool(lead.state == "underway"))]))?
+  Ok(())
+}
+
+/// `x` waits for the work of `on`, from whatever state it is in.
+fn waits_for(tx: sql.Tx[fs], now: Int, x: Project, on: Project) -> () ! Str uses (net.dial, fs) {
+  if x.state == "waiting" && x.on_project == on.name { return Ok(()) }
+  if x.state != "underway" && x.state != "waiting" { enter(tx, now, x, Report{by: "", state: "underway", headline: "${on.name} goes on with it", again: true})? }
+  enter(tx, now, locked(tx, x.name)?, Report{by: "", state: "waiting", headline: "${on.name} (${on.model}) works on it", on_project: on.id})
+}
+
+/// The session of `x` leads, and the one that led works for it.
+fn promote(tx: sql.Tx[fs], now: Int, x: Project, by: Str, why: Str) -> () ! Str uses (net.dial, fs) {
+  if x.part_of == "" { return Err("${x.name} works for no other project, so it leads already") }
+  if ended(x.state) || x.start != "running" { return Err("no session works on ${x.name} now") }
+  let lead = locked(tx, x.part_of)?
+  if ended(lead.state) { return Err("${lead.name} is ${lead.state}") }
+  let _ = tx.exec("UPDATE projects SET part_of = ?1 WHERE part_of = ?2 OR id = ?2", [sql.int(x.id), sql.int(lead.id)]).map_err(db_err)?
+  let _ = tx.exec("UPDATE projects SET part_of = NULL, goal = ? WHERE id = ?", [sql.str(lead.goal), sql.int(x.id)]).map_err(db_err)?
+  // Not both waiting for each other.
+  enter(tx, now, x, Report{by: by, state: "underway", headline: commands.clip("${why}: ${x.name} leads and reports; xw project show ${lead.name} says how far it is", MAX_HEADLINE)})?
+  waits_for(tx, now, locked(tx, lead.name)?, locked(tx, x.name)?)
+}
+
+/// A session writes to another one of its team, and to nobody else.
+fn (p: Projects[fx]) tell(c: commands.Call, name: Str) -> Str ! Str uses (sync, net.dial, fs, clock, fx) {
+  if c.project == "" { return Err("only a session of a project writes to its team this way: use xw msg send") }
+  let me = p.get(c.project)?
+  let x = p.get(name)?
+  if !same_team(me, x) { return Err("${name} is not of the team of ${me.name}") }
+  let (to, _, _) = p.reach(name)?
+  let sent = p.ctx.call_service("messages:send", ambient.jobj([("from", ambient.jstr(c.who)), ("to", ambient.jstr(to)), ("body", ambient.jstr(c.args.rest("text").join(" "))), ("about", ambient.jstr("team:${name}:${me.name}"))]))?
+  if x.part_of == me.name {
+    p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+      let now = p.store.now_ms()
+      let _ = tx.exec("UPDATE projects SET briefed_ms = ? WHERE id = ?", [sql.int(now), sql.int(x.id)]).map_err(db_err)?
+      if x.state == "done" { enter(tx, now, locked(tx, name)?, Report{by: c.who, state: "underway", headline: "${me.name} wants more of it"})? }
+      let lead = locked(tx, me.name)?
+      // One that waits itself is only asked something.
+      if lead.state == "underway" && locked(tx, name)?.state == "underway" { waits_for(tx, now, lead, locked(tx, name)?)? }
+      Ok(())
+    })?
+  }
+  Ok("message #${ambient.get_int(sent, "id", 0)} sent to ${to}\n")
+}
+
+/// Leads that do not answer: whoever waits for them goes on without.
+fn (p: Projects[fx]) leaderless(now: Int) -> () ! Str uses (net.dial, fs, clock, sync) {
+  let unbriefed = "${SELECT} WHERE p.part_of IS NOT NULL AND p.briefed_ms = 0 AND p.state = 'underway' ORDER BY p.id"
+  let unchecked = "${SELECT} WHERE p.state = 'underway' AND r.by = '' AND r.headline LIKE '%${WAS_DONE}' AND p.since_ms < ? AND EXISTS (SELECT 1 FROM projects m WHERE m.part_of = p.id AND r.headline = m.name || '${WAS_DONE}') ORDER BY p.id"
+  if p.store.query(unbriefed, [])?.is_empty() && p.store.query(unchecked, [sql.int(now - CHECK_MS)])?.is_empty() { return Ok(()) }
+  p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
+    for x in read_all(tx.query(unbriefed, []).map_err(db_err)?)? {
+      let x = locked(tx, x.name)?
+      if x.start != "running" || x.part_of == "" { continue }
+      let there = hears(locked(tx, x.part_of)?)
+      if !there || x.since_ms < now - BRIEF_MS { promote(tx, now, x, "", if there { "${x.part_of} did not brief it in ${commands.ago(BRIEF_MS)}" } else { "no session of ${x.part_of} is there to brief it" })? }
+    }
+    for x in read_all(tx.query(unchecked, [sql.int(now - CHECK_MS)]).map_err(db_err)?)? {
+      enter(tx, now, x, Report{by: "", state: "done", headline: "${x.headline.trim_suffix(WAS_DONE)} did it, and its lead has not checked it"})?
+    }
+    Ok(())
+  })
+}
