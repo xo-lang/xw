@@ -13,6 +13,10 @@ const MAX_SHOWN = 40
 const MAX_REMARKS = 15
 
 /// What a machine says of a done project whose session is at work. The session need not hear it.
+/// The goal of a project whose owner gives its session the tasks, at its screen.
+pub const WAITS = "Wait for your tasks."
+/// How that one stands until the first task.
+pub const WAITING = "its session is open and waits for your tasks"
 pub const WORKS_AGAIN = "its session is working on it again"
 
 /// What a session of another program is told first.
@@ -187,7 +191,7 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) starts(c: commands.Call) -> Str
         mark(tx, "running", "")?
         let _ = tx.exec("UPDATE projects_starts SET runs = ?, model = ? WHERE id = ?", [sql.str(c.args.str("runs")), sql.str(asked.model), sql.int(id)]).map_err(db_err)?
         let _ = tx.exec("UPDATE projects SET workers = ? WHERE id = ?", [sql.json([agent]), sql.int(x.id)]).map_err(db_err)?
-        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else { "approved, and a session (${x.model}) works on it" }, again: true})
+        enter(tx, now, locked(tx, x.name)?, Report{by: c.who, state: "underway", headline: if asked.note != "" { commands.clip(asked.note, MAX_HEADLINE) } else if asked.goal == WAITS { WAITING } else { "approved, and a session (${x.model}) works on it" }, again: true})
       })?
       p.token(id, x, agent, c.who)
     }

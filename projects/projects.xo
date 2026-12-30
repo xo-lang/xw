@@ -243,7 +243,7 @@ fn project_command() -> cli.Command {
   cli.command("project", "work with a goal and an end, done by one session or by a lead with workers", commands: [
     cli.command("list", "every project that has not ended", flags: [cli.bool_flag("all", "also those that ended"), cli.bool_flag("json", "as JSON")]),
     cli.command("show", "one project with its reports", args: [name], flags: [cli.bool_flag("json", "as JSON")]),
-    cli.command("add", "plan a project (leads, the assistant)", args: [name, cli.rest("goal", "what is true when it is done", min: 1)], flags: flags),
+    cli.command("add", "plan a project (leads, the assistant)", args: [name, cli.rest("goal", "what is true when it is done")], flags: [cli.bool_flag("waits", "without a goal: its session opens, does nothing, and the owner gives it the tasks there themselves")] + flags),
     cli.command("set", "change a project (leads, the assistant); \"-\" empties --lead, --workers and --after", args: [name], flags: [cli.str_flag("goal", "another goal")] + flags),
     cli.command("start", "start a planned project, or let a blocked one go on, or one that a machine did and is done (leads, the assistant)", args: [name, cli.rest("note", "what the owner said or repaired")], flags: [cli.int_flag("wait", "answer when its session has said something, or after this many seconds (at most ${MAX_WAIT})")]),
     cli.command("wait", "answer when a project is done, blocked or cancelled", args: [name], flags: [cli.int_flag("seconds", "or after this long (at most ${MAX_WAIT})", default: MAX_WAIT)]),
@@ -427,7 +427,9 @@ fn (p: Projects[(net.dial, fs, clock, log, fx)]) command(c: commands.Call) -> St
     }
     "add" => {
       if !commands.is_agent_name(name) { return Err("'${name}' cannot name a project (a-z, 0-9, - and _)") }
-      let goal = sentence(c.args.rest("goal").join(" "), "goal", MAX_GOAL)?
+      let words = c.args.rest("goal").join(" ")
+      if c.args.bool("waits") && words.trim() != "" { return Err("a project that waits for its tasks has no goal: leave one out") }
+      let goal = if c.args.bool("waits") { WAITS } else { sentence(words, "goal", MAX_GOAL)? }
       p.store.tx(fn(tx: sql.Tx[fs]) -> () ! Str {
         if !tx.query("SELECT 1 FROM projects WHERE name = ?", [sql.str(name)]).map_err(db_err)?.is_empty() { return Err("there is a project '${name}' already") }
         let _ = tx.exec("INSERT INTO projects (name, goal, folder, state, since_ms, lead, workers, wait_hours, hours, sessions, by, created_ms) VALUES (?1, ?2, '', 'planned', ?3, '', '[]', ?4, ?6, ?7, ?5, ?3)", [sql.str(name), sql.str(goal), sql.int(now), sql.int(WAIT_HOURS), sql.str(c.who), sql.int(HOURS), sql.int(SESSIONS)]).map_err(db_err)?

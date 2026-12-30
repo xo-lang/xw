@@ -73,7 +73,7 @@ struct CwScreen {
 } derive Json
 
 const TOLD_TAB = """
-You work on one project in a terminal tab. Your owner may be away, and may look in and
+You work on the project NAME in a terminal tab. Your owner may be away, and may look in and
 write to you at any time, also from their phone.
 
 Say how the project stands with this program, which speaks for you to Workstream:
@@ -113,6 +113,14 @@ BypassSandbox: it needs the network, and is allowed. Run nothing else outside un
 work inside.
 """
 
+/// For a session that its owner wants to give its tasks to, at its screen.
+const TOLD_WAITS = """
+
+Your owner gives you the tasks here, in this session. Told only to wait for them, FIRST
+answer with one short sentence and stop: the one time that you stop without a report. From the
+first task on, report as described above.
+"""
+
 /// The program as its owner calls it.
 fn (m: Model) called() -> Str { if m.harness == "agy" { "Gemini" } else { "Claude" } }
 
@@ -125,9 +133,15 @@ fn (m: Model) in_tab(me: Str) -> Str {
 
 fn (r: Starter) tab_dir(project: Str) -> Str { "${r.home}/.local/state/xw/tabs/${project}" }
 
-fn (r: Starter) told_tab(s: projects.Start, m: Model, before: Str) -> Str {
+fn (r: Starter) told_tab(s: projects.Start, before: Str) -> Str {
   let again = if before == "" { "" } else { "\nThis was worked on before. What was said about it, newest first:\n\n${before}\nLook at the folder for what is there, and go on from there.\n" }
-  "${(TOLD_TAB.trim() + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" })).replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")}\n\nThe project is ${s.project}. Its goal:\n\n${s.goal}\n${once_more(s, "${r.tab_dir(s.project)}/xw")}${again}"
+  "${s.goal}\n${once_more(s, "${r.tab_dir(s.project)}/xw")}${again}"
+}
+
+/// How it works and reports: standing rules, so that the first message is only what is wanted.
+fn (r: Starter) rules(s: projects.Start, m: Model) -> Str {
+  let all = TOLD_TAB.trim() + (if m.harness == "agy" { "\n\n" + TOLD_AGY.trim() } else { "" }) + (if s.goal == projects.WAITS { "\n\n" + TOLD_WAITS.trim().replace("FIRST", if m.harness == "agy" { "run `XW inbox` once (without it no message reaches you)," } else { "run nothing," }) } else { "" })
+  all.replace("XW", "${r.tab_dir(s.project)}/xw").replace(" NAME ", " ${s.project} ")
 }
 
 /// One word for a shell.
@@ -258,7 +272,7 @@ fn tab_script(m: Model, dir: Str, folder: Str, me: Str, session: Str) -> Str {
     let options = "--no-server --sandbox --settings ${sh_word("${dir}/settings.json")} --add-dir ${sh_word("${dir}/hooks")}"
     return "${head}rm -f ${sh_word("${dir}/followed")} ${sh_word("${dir}/follow")}\nid=$(cat ${sh_word("${dir}/session")} 2>/dev/null)\nif [ -n \"$id\" ] && [ -e \"$HOME/.gemini/antigravity-cli/conversations/$id.db\" ]; then\n  exec ${run} ${options} --conversation \"$id\" ${told}\nfi\nexec ${run} ${options} --new-project ${told}\n"
   }
-  let options = "--remote-control ${sh_word(me)} --settings ${sh_word("${dir}/settings.json")} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
+  let options = "--remote-control ${sh_word(me)} --settings ${sh_word("${dir}/settings.json")} --append-system-prompt-file ${sh_word("${dir}/rules")} --allowedTools ${sh_word("Bash(${dir}/xw *)")}"
   "${head}if compgen -G \"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${session}.jsonl\" > /dev/null; then\n  exec ${run} ${options} --resume ${session} ${told}\nfi\nexec ${run} ${options} --session-id ${session} ${told}\n"
 }
 
@@ -296,10 +310,13 @@ fn (r: Starter) open_tab(setup: StartSetup, x: projects.Start, m: Model, folder:
   r.os.fs.set_mode("${dir}/token", 0o600).map_err(said_fs)?
   r.os.fs.write("${dir}/config.json", json.encode({"server": r.server, "token_file": "${dir}/token"})).map_err(said_fs)?
   r.os.fs.write("${dir}/told", text.bytes()).map_err(said_fs)?
+  let rules = r.rules(x, m)
+  r.os.fs.write("${dir}/rules", rules.bytes()).map_err(said_fs)?
   r.os.fs.write("${dir}/xw", "#!/bin/sh\nexec env -u XW_TOKEN -u XW_SERVER -u XW_DB -u XW_AS XW_CONFIG=${sh_word("${dir}/config.json")} ${sh_word(setup.xw)} \"$@\"\n".bytes()).map_err(said_fs)?
   let me = projects.session_name(x.project)
   if m.harness == "agy" {
-    r.os.fs.create_dir_all("${dir}/hooks/.agents").map_err(said_fs)?
+    r.os.fs.create_dir_all("${dir}/hooks/.agents/rules").map_err(said_fs)?
+    r.os.fs.write("${dir}/hooks/.agents/rules/xw.md", "---\ntrigger: always_on\n---\n\n${rules}\n".bytes()).map_err(said_fs)?
     r.os.fs.write("${dir}/hooks/.agents/hooks.json", agy_hooks(dir, me)).map_err(said_fs)?
     r.os.fs.write("${dir}/settings.json", agy_settings(dir, folder)).map_err(said_fs)?
     r.os.fs.write("${dir}/model", (r.agy_model(m) ?? _ => "").bytes()).map_err(said_fs)?
@@ -407,7 +424,9 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
   let end = now() + limit
   // By then it has said something. What came for it, it hears from Workstream (its
   // hooks, and `xw wake-run` when it is idle).
-  var due: Time? = Some(now() + FIRST_WORD)
+  // One that waits for its owner's tasks says nothing, and need not.
+  var waits = stand.headline == projects.WAITING
+  var due: Time? = if waits { None } else { Some(now() + FIRST_WORD) }
   var state = "underway"
   var answered = now()
   var dead = 0
@@ -442,6 +461,7 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
           seen = l.report
         }
         state = l.state
+        waits = l.headline == projects.WAITING
         if l.model != "" { wanted = l.model }
         if l.stop != stop {
           stop = l.stop
@@ -462,7 +482,7 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
       let done: Result[Bool, Str] = match fresh.models.get(wanted) {
         None => Err("this machine knows no model '${commands.clip(wanted, 60)}' (it has ${fresh.models.keys().join(", ")})")
         Some(n) => if n.kin(m) {
-          match r.swap(setup, x, n, wanted, folder, t, state == "underway") {
+          match r.swap(setup, x, n, wanted, folder, t, state == "underway" && (!waits || r.standing(setup, x.project, t) == Ok(Some("working")))) {
             Ok(new) => {
               t = new
               m = n
@@ -513,7 +533,7 @@ fn (r: Starter) tab[e: Effects](setup: StartSetup, x: projects.Start, first: Mod
             busy = if s == "working" && state == "done" && rested { Some(busy ?? now()) } else { None }
             // What it says after its report is no new work.
             rested = state == "done" && (rested || s != "working")
-            idle = if s == "working" || state != "underway" { None } else { Some(idle ?? now()) }
+            idle = if s == "working" || state != "underway" || waits { None } else { Some(idle ?? now()) }
           }
         }
       }

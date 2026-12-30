@@ -74,9 +74,9 @@ P
 cat >> "$t/bin/claude" <<'P'
 if [ "$1 $2" = "auth status" ]; then cat "$t/login"; grep -q true "$t/login"; exit; fi
 printf '%s\n' "$@" > "$t/args"; for a in "$@"; do told=$a; done
-all=("$@"); name=$(sed -n 's/^The project is \(.*\)\. Its goal:$/\1/p' <<< "$told"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' <<< "$told"); model=$(sed -n '/^--model$/{n;p;}' "$t/args"); quiet=
-# With another model it is told so, or nothing; its name is in its options.
-if [ -z "$name" ]; then name=$(sed -n '/^--remote-control$/{n;s/-1$//p;}' "$t/args"); me=$HOME/.local/state/xw/tabs/$name/xw; echo "$model" >> "$t/$name.models"; case $told in "I changed the model"*) ;; *) quiet=1 ;; esac; fi; pwd > "$t/$name.pwd"
+all=("$@"); name=$(sed -n '/^--remote-control$/{n;s/-1$//p;}' "$t/args"); me=$(sed -n 's/^  \(.*\/xw\)$/\1/p' "$(sed -n '/^--append-system-prompt-file$/{n;p;}' "$t/args")"); model=$(sed -n '/^--model$/{n;p;}' "$t/args"); quiet=
+# With another model it is told so, or nothing: the last word is then the value of an option.
+echo "$model" >> "$t/$name.models"; case ${all[$#-2]} in --*) quiet=1 ;; esac; [ "$told" != "Wait for your tasks." ] || quiet=1; pwd > "$t/$name.pwd"
 while [ $# -gt 0 ]; do case $1 in --session-id) mkdir -p "$HOME/.claude/projects/x"; echo > "$HOME/.claude/projects/x/$2.jsonl" ;; --resume) echo "$2" > "$t/$name.resumed" ;; esac; shift; done
 [ "$name" != trust ] || { echo 'Trust this folder?'; echo '❯ No, exit'; echo 'enter to confirm · esc to cancel'; read -r _; }
 ears() { python3 "$t/ears.py" "$t" "$socks" "$name" "$me" "${all[@]}"; }; ONLY=start ears
@@ -130,7 +130,7 @@ cat > "$t/bin/agy" <<P
 t = '$t'
 P
 cat >> "$t/bin/agy" <<'P'
-import http.server, json, os, re, subprocess, sys, threading, time, urllib.request, uuid
+import glob, http.server, json, os, re, subprocess, sys, threading, time, urllib.request, uuid
 a = sys.argv[1:]; get = lambda f: a[a.index(f) + 1]; home = os.path.expanduser('~/.gemini/antigravity-cli'); KEY = 'secret-agy'
 if a[:2] == ['login', '--status']: sys.exit(os.path.exists(t + '/agy.out'))
 if a == ['models']: print('Fetching...\ngemini-4-neon-high\tGemini Neon (High)'); sys.exit()
@@ -142,10 +142,8 @@ if a[0] == 'agentapi':
 C = {}
 class Conv:
     def __init__(c, id, told, hooks):
-        c.id = id; c.told(told); c.hooks = json.load(open(hooks + '/.agents/hooks.json'))['xw']; C[id] = c
+        c.id = id; c.name = hooks.split('/')[-2]; rules = open(hooks + '/.agents/rules/xw.md').read(); c.me = re.search(r'^  (.*/xw)$', rules, re.M)[1]; assert 'BypassSandbox' in rules and 'BypassSandbox' not in told and rules.startswith('---\ntrigger: always_on\n---\n'); c.hooks = json.load(open(hooks + '/.agents/hooks.json'))['xw']; C[id] = c
         c.log = f'{home}/brain/{id}/.system_generated/logs'; os.makedirs(c.log, exist_ok=True); os.makedirs(home + '/conversations', exist_ok=True); open(f'{home}/conversations/{id}.db', 'w')
-    def told(c, told):
-        c.name = re.search(r'^The project is (.*)\. Its goal:$', told, re.M)[1]; c.me = re.search(r'^  (.*/xw)$', told, re.M)[1]; assert 'BypassSandbox' in told
     def hook(c, event, **more):
         for h in c.hooks[event]: out = subprocess.run(h['command'], shell=True, input=json.dumps({'hookEventName': event, 'conversationId': c.id, 'rootConversationId': c.id} | more), capture_output=True, text=True).stdout
         # A subagent's step: nobody may take it for the session's.
@@ -180,10 +178,11 @@ class H(http.server.BaseHTTPRequestHandler):
         elif ok and m == 'CancelCascadeInvocation': open(t + '/agy.cancelled', 'a').write(b['cascadeId'] + '\n')
         elif ok and m == 'SendUserCascadeMessage':
             text = b['items'][0]['text']; c = C.get(b['cascadeId']); open(t + '/agy.models', 'a').write(f"{b['cascadeId']} {b.get('cascadeConfig', {'plannerConfig': {'requestedModel': {'model': '-'}}})['plannerConfig']['requestedModel']['model']} {text[:20]}\n")
-            if 'Its goal:' in text:
+            if not text.startswith(('xw: ', 'I changed', 'I stopped')):
                 # One that is on the disk is opened by it.
-                open(f'{t}/{re.search("The project is (.*)[.] Its", text)[1]}.resumed', 'w').write(b['cascadeId'])
-                go = lambda: Conv(b['cascadeId'], text, folders('xw-' + re.search("The project is (.*)[.] Its", text)[1])[1]).work(False)
+                n = next(f.split('/')[-2] for f in glob.glob(os.path.expanduser('~/.local/state/xw/tabs/*/session')) if open(f).read() == b['cascadeId'])
+                open(f'{t}/{n}.resumed', 'w').write(b['cascadeId'])
+                go = lambda: Conv(b['cascadeId'], text, folders('xw-' + n)[1]).work(False)
             elif c: go = c.turn
             else: ok = False
         elif m != 'Heartbeat': ok = False
@@ -249,6 +248,12 @@ wait_for "loose files" "phone brief | grep -q 'good on mac: 1 file is not commit
 new busy; wait_for "one in a long step" "is 'busy: underway .*reading'"; phone msg send busy "when you can" | grep -q 'after the step it is in' || fail "nobody says that it waits"; sleep 1; is 'busy: underway' || fail "it was stopped"; ! grep -q busy-1 "$t/cw/interrupted" 2> /dev/null || fail "a plain message stopped it"
 { "$xw" --as mac msg send busy no --now 2>&1 || true; } | grep -q 'only the owner' || fail "anyone may stop it"
 phone msg send --now busy "skip it" | grep -q 'is stopped' || fail "a message that stops"; wait_for "stopped for a message" "is 'busy: done .*heard: .*when you can'"; grep -q 'who stopped what you were doing.*skip it' "$t/busy.heard" && [ "$(grep -c busy-1 "$t/cw/interrupted")" = 1 ] || fail "how it was stopped"
+# One that waits for its owner's tasks: the prompt is that, and its silence is no trouble.
+g=$HOME/.local/state/xw/tabs/good; [ "$(head -1 "$g/told")" = 'goal of good' ] && ! grep -q 'Say how the project stands' "$g/told" && grep -q 'Say how the project stands' "$g/rules" || fail "the first message is not just the goal"
+phone project add idler --model claude --machine mac --folder "$app" --waits > /dev/null; phone project start idler > /dev/null; wait_for "one that waits" "is 'idler: underway .*waits for your tasks'"; wait_for "its tab" "has sessions idler-1"
+wait_for "what it is told" "grep -qx 'Wait for your tasks.' '$t/args'"; sleep 2; is 'idler: underway .*waits for your tasks' || fail "one that waits was taken for stuck"
+phone msg send idler "a task" > /dev/null; wait_for "its first task" "is 'idler: done .*heard'"
+! phone project add idler2 --waits "a goal" 2> /dev/null && ! phone project add idler3 2> /dev/null || fail "waits with a goal, or none at all"
 # Another model: in the same conversation, and of another program after a new approval.
 new swap; wait_for "one that gets another model" "is 'swap: underway .*reading'"; i=$(sed -n '/^--session-id$/{n;p;}' "$t/args"); n=$(wc -l < "$t/count")
 { phone project set swap --model none 2>&1 || true; } | grep -q "still has claude: this machine knows no model 'none'" || fail "a model that nobody has"

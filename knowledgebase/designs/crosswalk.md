@@ -82,6 +82,18 @@ always opens a tab.
    ([sessions-and-harnesses.md](sessions-and-harnesses.md)). That service must run on
    the machine. With a real session it took 4 to 10 seconds, also in auto mode (2026-12-29).
 
+## What it is told
+
+The first message is only the goal (and, later, what its owner wants now). How it works and reports are
+standing rules (`rules` in the tab's folder): `--append-system-prompt-file` for Claude Code, and for agy
+`hooks/.agents/rules/xw.md`, always on. A conversation that a person starts in the same agy project
+gets those rules too. The approval shows the message and the rules.
+
+`xw project add NAME --waits` has no goal: the session opens with "Wait for your tasks." and does nothing, and
+its owner gives it the tasks there. It is underway ("waits for your tasks"), and its silence is not taken for
+stuck until its first report. In agy it runs `xw inbox` once, without which no message could reach it.
+Only for a model in a tab. Tried with Claude and with agy, in a tab and in an open window, 2026-12-30.
+
 ## Stopping its step for a message
 
 A message waits for the step that the session is in, which can take minutes: hooks run only
